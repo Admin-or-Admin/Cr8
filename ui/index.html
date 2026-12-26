@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BetterDocker</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path fill='%230f5f8c' d='M1 4h14v8H1z'/><path stroke='%23fff' d='M4 6v4M8 6v4M12 6v4'/></svg>">
+<style>
+:root{color-scheme:light dark;--sea:light-dark(#dfe7ea,#16252d);--deck:light-dark(#f5f8f9,#1d2f39);--ink:light-dark(#12303f,#dce8ec);--dim:light-dark(#4f6975,#93abb5);--line:light-dark(#c3d0d6,#304650);--blue:light-dark(#0f5f8c,#6db8e0);--green:light-dark(#1d7350,#5fc39a);--ochre:light-dark(#8f5b00,#e8b04a);--red:light-dark(#a83224,#f0907f);--on:light-dark(#fff,#10212a)}
+*{box-sizing:border-box}
+body{margin:0;height:100vh;display:grid;grid-template:auto 1fr/1fr auto;background:var(--sea);color:var(--ink);font:15px/1.45 Bahnschrift,"DIN Alternate","Barlow","Noto Sans",sans-serif}
+header{grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:center;gap:4px 20px;padding:10px 20px;background:var(--deck);border-bottom:1px solid var(--line)}
+h1{font-size:19px;font-weight:600;margin:0 12px 0 0}
+nav{display:flex;flex-wrap:wrap;gap:2px;flex:1}
+button,input,textarea,select{font:inherit;color:inherit}
+button{border:1px solid var(--line);background:var(--deck);border-radius:3px;padding:4px 12px;cursor:pointer}
+button:hover{border-color:var(--blue)}
+button:disabled{opacity:.5;cursor:default}
+:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+nav button{white-space:nowrap;border-color:transparent;background:none;border-radius:0;border-bottom:3px solid transparent}
+nav button[aria-current=page]{border-bottom-color:var(--blue);color:var(--blue)}
+.go{background:var(--blue);border-color:var(--blue);color:var(--on)}
+.danger{color:var(--red)}
+#engine{color:var(--dim)}
+main{container-type:inline-size;overflow:auto;padding:18px 20px 40px;min-width:0}
+h2{font-size:22px;font-weight:600;margin:0 0 4px}
+h3{font-size:16px;font-weight:600;margin:22px 0 4px;display:flex;align-items:center;gap:10px}
+p{max-width:70ch;margin:4px 0 14px}
+.dim{color:var(--dim)}
+.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px}
+.bar input[type=search]{flex:0 1 280px}
+input,textarea,select{border:1px solid var(--line);background:var(--sea);border-radius:3px;padding:5px 8px}
+table{width:100%;border-collapse:collapse;background:var(--deck)}
+th{text-align:left;font-weight:400;color:var(--dim)}
+th,td{padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:middle;overflow-wrap:anywhere}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+table.fixed{table-layout:fixed}.fixed th:nth-child(2){width:120px}.fixed th:nth-child(3){width:150px}.fixed th:nth-child(4){width:15%}.fixed th:nth-child(5){width:80px}.fixed th:nth-child(6){width:100px}.fixed th:last-child{width:80px}
+tr.sel td{background:color-mix(in srgb,var(--blue) 12%,var(--deck))}
+.name{border:0;background:none;padding:0;text-align:left;color:var(--blue);font-weight:600}
+.name:hover{text-decoration:underline}
+.running{color:var(--green)}.starting,.paused{color:var(--ochre)}.failed{color:var(--red)}
+.ready{display:block;height:7px;min-width:3px;border-radius:0 2px 2px 0;background:var(--green)}
+.ready.mid{background:var(--ochre)}.ready.slow{background:var(--red)}
+a{color:var(--blue)}
+aside{width:min(520px,48vw);display:flex;flex-direction:column;background:var(--deck);border-left:1px solid var(--line);padding:16px 18px;min-height:0;overflow:auto}
+aside:empty{display:none}
+pre{flex:1;min-height:200px;margin:8px 0 0;overflow:auto;background:var(--sea);padding:10px;white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.5 "Cascadia Mono",Consolas,"DejaVu Sans Mono",monospace}
+dl{display:grid;grid-template-columns:auto 1fr;gap:4px 14px;margin:8px 0}dt{color:var(--dim)}dd{margin:0;overflow-wrap:anywhere}
+dialog{border:1px solid var(--line);border-radius:4px;background:var(--deck);color:var(--ink);width:min(540px,94vw);padding:20px}
+dialog::backdrop{background:#0a1a2288}
+dialog label{display:block;margin:10px 0 0}dialog label>*{display:block;width:100%;margin-top:3px}
+#note{position:fixed;left:20px;bottom:18px;max-width:min(640px,90vw);padding:10px 14px;border-radius:3px;background:var(--ink);color:var(--deck);white-space:pre-wrap}
+#note:empty{display:none}
+@media(max-width:820px){body{grid-template-columns:1fr;grid-template-rows:auto 1fr auto}aside{width:auto;max-height:55vh;border-left:0;border-top:1px solid var(--line)}nav{order:9;flex:1 0 100%;margin-left:-12px}}
+@container(max-width:800px){.wide{display:none}}
+</style>
+<header>
+  <h1>BetterDocker</h1>
+  <nav aria-label="Sections"></nav>
+  <span id="engine" role="status"></span>
+</header>
+<main id="main"></main>
+<aside id="side" aria-label="Container details"></aside>
+<dialog id="run" aria-labelledby="runh"></dialog>
+<div id="note" role="alert"></div>
+<script>
+const $=id=>document.getElementById(id);
+// Text always goes in as text, never as HTML: names and logs come from containers we do not trust.
+const h=(tag,props={},...kids)=>{const e=document.createElement(tag);for(const[k,v]of Object.entries(props))k in e&&!k.startsWith('aria')?e[k]=v:v!=null&&e.setAttribute(k,v);e.append(...kids.flat(9).filter(k=>k!=null&&k!==false));return e};
+let noteTimer;const note=t=>{$('note').textContent=t;clearTimeout(noteTimer);noteTimer=setTimeout(()=>$('note').textContent='',9000)};
+async function api(path,opt={}){
+  if(opt.json)opt={...opt,method:opt.method||'POST',body:JSON.stringify(opt.json),headers:{'Content-Type':'application/json'}};
+  const r=await fetch(path,opt);
+  if(!r.ok){let m=r.statusText;try{m=(await r.json()).message||m}catch{}const e=Error(m);e.status=r.status;throw e}
+  return r;
+}
+const getJSON=async p=>(await api(p)).json();
+const act=async(label,fn)=>{try{await fn();if(label)note(label)}catch(e){note(e.message)}finally{refresh()}};
+const size=n=>n>=1e9?(n/1e9).toFixed(2)+' GB':(n/1e6).toFixed(n>=1e7?0:1)+' MB';
+const plural=(n,w)=>`${n} ${w}${n==1?'':'s'}`;
+const nameOf=c=>(c.Names?.[0]||c.Id.slice(0,12)).replace(/^\//,'');
+
+const S={tab:'containers',list:[],ready:{},stats:{},sel:null,view:'log',filter:'',os:'linux'};
+const tabs={containers:['Containers',containers],images:['Images',images],volumes:['Volumes',volumes],clean:['Free up space',clean]};
+for(const[k,[label]]of Object.entries(tabs))document.querySelector('nav').append(h('button',{onclick:()=>{S.tab=k;S.sel=null;side();refresh()},id:'t-'+k},label));
+
+let drawing=0;
+async function refresh(){
+  const mine=++drawing;
+  for(const k in tabs)$('t-'+k).setAttribute('aria-current',k==S.tab?'page':'false');
+  let out;
+  try{out=await tabs[S.tab][1]();engineState(true)}
+  catch(e){engineState(false);out=[h('h2',{},'The engine is not answering'),h('p',{style:'white-space:pre-wrap'},e.message),h('button',{className:'go',onclick:()=>act('',()=>api('/docker/_bd/engine/start',{method:'POST'}))},'Start the engine')]}
+  if(mine!=drawing)return;
+  const had=document.activeElement?.id,pos=document.activeElement?.selectionStart;
+  $('main').replaceChildren(...out.flat());
+  if(had){const e=$(had);e?.focus();if(pos!=null)try{e.setSelectionRange(pos,pos)}catch{}}
+}
+async function engineState(up){
+  if(!up)return $('engine').textContent='Engine not answering';
+  if(!S.version){S.version=await getJSON('/docker/version');S.os=S.version.Os}
+  $('engine').textContent=`Engine ${S.version.Version}, ${S.os=='windows'?'Windows':'Linux'} containers`;
+}
+
+function state(c){
+  const health=/\((healthy|unhealthy|health: starting)\)/.exec(c.Status)?.[1];
+  if(c.State=='running')return health=='unhealthy'?['Unhealthy','failed']:health=='health: starting'?['Starting','starting']:[health?'Healthy':'Running','running'];
+  if(c.State=='restarting')return['Restarting','failed'];
+  if(c.State=='paused')return['Paused','paused'];
+  const code=/Exited \((\d+)\)/.exec(c.Status)?.[1];
+  return code&&code!='0'&&code!='137'&&code!='143'?[`Failed, exit code ${code}`,'failed']:['Stopped','dim'];
+}
+const command=(c,verb,done)=>act(`${done} ${nameOf(c)}`,()=>api(`/docker/containers/${c.Id}/${verb}`,{method:'POST'}));
+async function containers(){
+  [S.list,S.ready]=await Promise.all([getJSON('/docker/containers/json?all=1'),getJSON('/bd/ready')]);
+  const groups=new Map;
+  for(const c of S.list){if(!`${nameOf(c)} ${c.Image}`.toLowerCase().includes(S.filter))continue;const g=c.Labels['com.docker.compose.project']||'';groups.set(g,[...(groups.get(g)||[]),c])}
+  const longest=Math.max(1000,...S.list.map(c=>S.ready[c.Id]||0));
+  const row=c=>{
+    const[text,cls]=state(c),up=c.State=='running',ms=S.ready[c.Id],st=S.stats[c.Id];
+    const ports=[...new Map(c.Ports.filter(p=>p.PublicPort).map(p=>[p.PublicPort,p])).values()];
+    return h('tr',{className:S.sel==c.Id?'sel':''},
+      h('td',{},h('button',{className:'name',id:'c-'+c.Id,onclick:()=>{S.sel=c.Id;side();refresh()}},c.Labels['com.docker.compose.service']||nameOf(c)),h('div',{className:'dim'},c.Image)),
+      h('td',{className:cls},text),
+      h('td',{className:'wide'},up&&ms!=null?[(ms/1000).toFixed(1)+' s',h('span',{className:'ready'+(ms>1e4?' slow':ms>3e3?' mid':''),style:`width:${ms/longest*100}%`})]:''),
+      h('td',{},ports.map(p=>[p.Type=='tcp'?h('a',{href:`http://localhost:${p.PublicPort}`,target:'_blank',rel:'noreferrer'},p.PublicPort):p.PublicPort+'/udp',' '])),
+      h('td',{className:'num wide'},up&&st?st.cpu.toFixed(1)+' %':''),h('td',{className:'num wide'},up&&st?size(st.mem):''),
+      h('td',{className:'num'},up?h('button',{onclick:()=>command(c,'stop','Stopped'),'aria-label':'Stop '+nameOf(c)},'Stop'):h('button',{onclick:()=>command(c,'start','Started'),'aria-label':'Start '+nameOf(c)},'Start')));
+  };
+  const table=cs=>h('table',{className:'fixed'},h('thead',{},h('tr',{},['Name','State'].map(t=>h('th',{},t)),h('th',{className:'wide'},'Ready in'),h('th',{},'Ports'),h('th',{className:'num wide'},'CPU'),h('th',{className:'num wide'},'Memory'),h('th',{}))),h('tbody',{},cs.map(row)));
+  const out=[h('div',{className:'bar'},h('input',{type:'search',id:'filter',placeholder:'Find a container','aria-label':'Find a container',value:S.filter,oninput:e=>{S.filter=e.target.value.toLowerCase();refresh()}}),h('button',{className:'go',onclick:runDialog},'Run an image'))];
+  if(!S.list.length)return[...out,h('h2',{},'No containers yet'),h('p',{},'Run an image here, or use the command line. Whatever you start there shows up here at once.'),h('pre',{style:'flex:none;min-height:0'},S.os=='windows'?'bd run hello-world\nbd run -d -p 8222:8222 nats':'bd run -d -p 8080:80 nginx\nbd compose up -d')];
+  if(!groups.size)out.push(h('p',{},'No container matches that text.'));
+  for(const[g,cs]of[...groups].sort((a,b)=>!a[0]-!b[0]||a[0].localeCompare(b[0]))){
+    const all=(verb,done,list)=>act(`${done} ${g}`,()=>Promise.all(list.map(c=>api(`/docker/containers/${c.Id}/${verb}`,{method:'POST'}))));
+    const up=cs.filter(c=>c.State=='running'),down=cs.filter(c=>c.State!='running');
+    if(g||groups.size>1)out.push(h('h3',{},g||'Not part of a project',g&&down.length?h('button',{onclick:()=>all('start','Started',down)},'Start all'):null,g&&up.length?h('button',{onclick:()=>all('stop','Stopped',up)},'Stop all'):null));
+    out.push(table(cs));
+  }
+  return out;
+}
+
+let logs;
+async function side(){
+  logs?.abort();
+  const c=S.list.find(c=>c.Id==S.sel);
+  if(!c)return $('side').replaceChildren();
+  const view=(k,t)=>h('button',{'aria-pressed':S.view==k,className:S.view==k?'go':'',onclick:()=>{S.view=k;side()}},t),box=h('div',{style:'display:contents'});
+  $('side').replaceChildren(h('div',{className:'bar'},h('h2',{style:'flex:1;margin:0;overflow-wrap:anywhere'},nameOf(c)),h('button',{onclick:()=>{S.sel=null;side();refresh()}},'Close')),
+    h('div',{className:'bar'},view('log','Log'),view('start','Startup'),view('info','Settings'),h('span',{style:'flex:1'}),c.State=='running'?[h('button',{onclick:()=>act('',()=>api('/bd/shell/'+c.Id,{method:'POST'}))},'Open shell'),h('button',{onclick:()=>command(c,'restart','Restarted').then(side)},'Restart')]:h('button',{className:'danger',onclick:()=>{if(confirm(`Delete the container ${nameOf(c)}? Files saved inside it are lost. Its volumes stay.`)){S.sel=null;side();act('Deleted '+nameOf(c),()=>api('/docker/containers/'+c.Id,{method:'DELETE'}))}}},'Delete')),box);
+  try{await({log:showLog,start:showStart,info:showInfo})[S.view](c,box)}catch(e){if(e.name!='AbortError')box.append(h('p',{className:'failed'},e.message))}
+}
+async function showLog(c,box){
+  logs=new AbortController;const signal=logs.signal,pre=h('pre',{tabIndex:0,'aria-label':'Log'});box.append(pre);
+  const tty=(await getJSON(`/docker/containers/${c.Id}/json`)).Config.Tty;
+  const r=(await api(`/docker/containers/${c.Id}/logs?stdout=1&stderr=1&follow=1&tail=400`,{signal})).body.getReader();
+  let buf=new Uint8Array;const dec=new TextDecoder;
+  for(;;){
+    const{done,value}=await r.read();if(done){if(!pre.textContent)pre.textContent='This container has not written anything yet.';return}
+    let text='';
+    if(tty)text=dec.decode(value,{stream:true});
+    else{const b=new Uint8Array(buf.length+value.length);b.set(buf);b.set(value,buf.length);let i=0;for(;b.length-i>=8;){const n=new DataView(b.buffer).getUint32(i+4);if(b.length-i-8<n)break;text+=dec.decode(b.subarray(i+8,i+8+n),{stream:true});i+=8+n}buf=b.slice(i)}
+    const end=pre.scrollHeight-pre.scrollTop-pre.clientHeight<40;
+    pre.append(text.replace(/\x1b\[[\d;?]*[A-Za-z]/g,''));
+    while(pre.childNodes.length>3000)pre.firstChild.remove();
+    if(end)pre.scrollTop=pre.scrollHeight;
+  }
+}
+async function showStart(c,box){
+  const r=await getJSON('/bd/why/'+c.Id),s=ms=>(ms/1000).toFixed(2)+' s',max=Math.max(1,...r.phases.map(p=>p[0]),...r.gaps.map(g=>g[0]));
+  const bar=ms=>h('span',{className:'ready'+(ms>1e4?' slow':ms>3e3?' mid':''),style:`width:${ms/max*100}%`});
+  box.append(...r.phases.map(([ms,label])=>h('p',{},s(ms)+' '+label,bar(ms))));
+  if(r.gaps.length)box.append(h('h3',{},'Longest waits inside the container'),...r.gaps.map(([ms,a,b])=>h('p',{},s(ms),bar(ms),h('span',{className:'dim'},'after '),a,h('br'),h('span',{className:'dim'},'before '),b)));
+  box.append(h('h3',{},'What to change'),...(r.findings.length?r.findings:['No setting is slowing this container down. Any time left is the program itself.']).map(f=>h('p',{},f)));
+}
+async function showInfo(c,box){
+  const d=await getJSON(`/docker/containers/${c.Id}/json`);
+  const list=a=>a?.length?a.map(x=>h('div',{},x)):'none';
+  const env=h('button',{onclick:()=>env.replaceWith(...list(d.Config.Env))},'Show (may contain passwords)');
+  box.append(h('dl',{},...Object.entries({Image:c.Image,Command:[d.Path,...d.Args].join(' '),'Restart policy':d.HostConfig.RestartPolicy.Name||'no',Folders:list(d.Mounts.map(m=>`${m.Name||m.Source} at ${m.Destination}`)),Networks:Object.keys(d.NetworkSettings.Networks).join(', ')||'none',Environment:env}).flatMap(([k,v])=>[h('dt',{},k),h('dd',{},v)])));
+}
+
+async function images(){
+  const list=(await getJSON('/docker/images/json')).sort((a,b)=>b.Size-a.Size);
+  return[h('div',{className:'bar'},h('button',{className:'go',onclick:runDialog},'Run an image')),list.length?h('table',{},h('thead',{},h('tr',{},h('th',{},'Image'),h('th',{},'Created'),h('th',{className:'num'},'Size'),h('th',{}))),h('tbody',{},list.map(i=>{const tag=i.RepoTags?.[0];return h('tr',{},h('td',{},tag||'untagged '+i.Id.slice(7,19)),h('td',{},new Date(i.Created*1000).toLocaleDateString()),h('td',{className:'num'},size(i.Size)),h('td',{className:'num'},h('button',{className:'danger',onclick:()=>act('Deleted '+(tag||'the image'),()=>api('/docker/images/'+encodeURIComponent(tag||i.Id),{method:'DELETE'}))},'Delete')))}))):h('p',{},'No images yet. Running one downloads it.')];
+}
+async function volumes(){
+  const list=(await getJSON('/docker/volumes')).Volumes||[];
+  const rename=v=>{const to=prompt(`New name for the volume ${v.Name}`,v.Name);if(to&&to!=v.Name)act('Renamed to '+to,()=>api(`/docker/_bd/volumes/rename?from=${encodeURIComponent(v.Name)}&to=${encodeURIComponent(to)}`,{method:'POST'}))};
+  return[list.length?h('table',{},h('thead',{},h('tr',{},h('th',{},'Volume'),h('th',{className:'wide'},'Location'),h('th',{}))),h('tbody',{},list.map(v=>h('tr',{},h('td',{},v.Name),h('td',{className:'dim wide'},v.Mountpoint),h('td',{className:'num'},h('a',{href:'/docker/_bd/volumes/export?name='+encodeURIComponent(v.Name),download:v.Name+'.tar.gz'},'Back up'),' ',h('button',{onclick:()=>rename(v)},'Rename')))))):h('p',{},'No volumes yet. Volumes keep data when a container is deleted.')];
+}
+async function clean(){
+  const items=await getJSON('/bd/junk');
+  if(!items.length)return[h('h2',{},'Nothing to delete'),h('p',{},'Everything stored here is in use.')];
+  const boxes=items.map(j=>h('input',{type:'checkbox',checked:j.kind!='volume'&&(j.kind!='image'||j.name=='untagged image'),onchange:sum,'aria-label':`${j.kind} ${j.name}`}));
+  const picked=()=>items.filter((_,i)=>boxes[i].checked),go=h('button',{className:'go',onclick:async()=>{
+    const p=picked(),v=p.filter(j=>j.kind=='volume');
+    if(v.length&&!confirm(`This deletes the data in ${plural(v.length,'volume')} for good: ${v.map(j=>j.name).join(', ')}`))return;
+    go.disabled=true;act('',async()=>{const r=await(await api('/bd/junk',{json:p})).json();note([`Freed about ${size(r.freed)}.`,...r.problems].join('\n'))})}});
+  function sum(){const p=picked();go.disabled=!p.length;go.textContent=`Delete ${plural(p.length,'item')}, about ${size(p.reduce((s,j)=>s+j.size,0))}`}sum();
+  return[h('h2',{},'Free up space'),h('p',{},'Nothing here is used by a running container. Volumes hold your data, so they are never selected for you.'),h('div',{className:'bar'},go),h('table',{},h('tbody',{},items.map((j,i)=>h('tr',{},h('td',{style:'width:1%'},boxes[i]),h('td',{},j.name),h('td',{className:j.kind=='volume'?'starting':'dim'},j.kind),h('td',{className:'num'},size(j.size))))))];
+}
+
+function runDialog(){
+  const win=S.os=='windows',f={},field=(k,label,tag='input',p={})=>h('label',{},label,f[k]=h(tag,p)),msg=h('p',{role:'status',style:'white-space:pre-wrap'}),go=h('button',{className:'go',type:'submit'},'Run'),lines=k=>f[k].value.split('\n').map(s=>s.trim()).filter(Boolean);
+  const submit=async e=>{e.preventDefault();go.disabled=true;msg.className='';
+    try{
+      const image=f.image.value.trim(),ExposedPorts={},PortBindings={};
+      for(const p of lines('ports')){const m=/^(?:([\d.]+):)?(\d+):(\d+)(?:\/(tcp|udp))?$/.exec(p);if(!m)throw Error(`Write the port ${p} as 8080:80, this computer first.`);const k=`${m[3]}/${m[4]||'tcp'}`;ExposedPorts[k]={};(PortBindings[k]??=[]).push({HostIp:m[1]||'127.0.0.1',HostPort:m[2]})}
+      const body={Image:image,Env:lines('env'),ExposedPorts,HostConfig:{PortBindings,Binds:lines('binds'),RestartPolicy:{Name:f.restart.value}}};
+      const create=()=>api('/docker/containers/create'+(f.name.value.trim()?'?name='+encodeURIComponent(f.name.value.trim()):''),{json:body});
+      let r;msg.textContent='Creating the container';
+      try{r=await create()}catch(err){if(err.status!=404)throw err;await pull(image,t=>msg.textContent=t);r=await create()}
+      const{Id}=await r.json();msg.textContent='Starting';
+      await api(`/docker/containers/${Id}/start`,{method:'POST'});
+      $('run').close();S.tab='containers';await refresh();S.sel=Id;S.view='log';side();
+    }catch(err){msg.className='failed';msg.textContent=err.message}finally{go.disabled=false;refresh()}};
+  $('run').replaceChildren(h('form',{onsubmit:submit},h('h2',{id:'runh'},'Run an image'),field('image','Image','input',{required:true,placeholder:win?'hello-world':'nginx:latest'}),field('name','Name (optional)'),field('ports','Ports, one per line, this computer first','textarea',{rows:2,placeholder:'8080:80'}),field('env','Environment, one per line','textarea',{rows:2,placeholder:'KEY=value'}),field('binds','Folders and volumes, one per line, this computer first','textarea',{rows:2,placeholder:win?'C:\\site:C:\\app':'/home/me/site:/app'}),h('label',{},'Restart it',f.restart=h('select',{},h('option',{value:'no'},'never'),h('option',{value:'unless-stopped'},'always, unless I stop it'),h('option',{value:'on-failure'},'when it crashes'))),h('p',{className:'dim'},'Ports are open to this computer only. Write 0.0.0.0:8080:80 to let other computers in.'),msg,h('div',{className:'bar'},go,h('button',{type:'button',onclick:()=>$('run').close()},'Cancel'))));
+  $('run').showModal();
+}
+async function pull(image,show){
+  const tag=image.includes('@')||image.slice(image.lastIndexOf('/')+1).includes(':')?'':'&tag=latest';
+  const r=(await api('/docker/images/create?fromImage='+encodeURIComponent(image)+tag,{method:'POST'})).body.pipeThrough(new TextDecoderStream).getReader();
+  let rest='';const layers={};
+  for(;;){const{done,value}=await r.read();if(done)return;const ls=(rest+value).split('\n');rest=ls.pop();
+    for(const l of ls.filter(l=>l.trim())){const m=JSON.parse(l);if(m.error)throw Error(m.error);if(m.status=='Downloading')layers[m.id]=m.progressDetail;const v=Object.values(layers),sum=k=>v.reduce((s,d)=>s+(d[k]||0),0);show(v.length?`Downloading ${size(sum('current'))} of ${size(sum('total'))}`:'Looking up the image')}}
+}
+
+// Live updates come from the engine's event stream. Nothing is polled while the window is hidden.
+let live;
+async function watch(){
+  live?.abort();if(document.hidden)return;
+  const mine=live=new AbortController;refresh().then(()=>usage(mine.signal));
+  try{const r=(await api('/docker/events?filters='+encodeURIComponent('{"type":["container","image","volume"]}'),{signal:mine.signal})).body.pipeThrough(new TextDecoderStream).getReader();let t;
+    for(;;){const{done,value}=await r.read();if(done)break;if(/"Action":"(?!exec_|top|resize)/.test(value)&&S.tab!='clean'){clearTimeout(t);t=setTimeout(refresh,120)}}
+  }catch{}
+  if(!mine.signal.aborted)setTimeout(()=>{if(!mine.signal.aborted)watch()},2000);
+}
+async function usage(signal){
+  while(!signal.aborted){
+    if(S.tab=='containers'&&!document.querySelector('dialog[open]')){
+      await Promise.all(S.list.filter(c=>c.State=='running').map(async c=>{try{const s=await(await api(`/docker/containers/${c.Id}/stats?stream=0`,{signal})).json(),m=s.memory_stats,cpu=s.cpu_stats.cpu_usage.total_usage-s.precpu_stats.cpu_usage.total_usage;
+        const win=s.num_procs>0,span=win?(new Date(s.read)-new Date(s.preread))*1e4*s.num_procs:s.cpu_stats.system_cpu_usage-s.precpu_stats.system_cpu_usage;
+        S.stats[c.Id]={cpu:span>0?cpu/span*100*(win?1:s.cpu_stats.online_cpus||1):0,mem:m.privateworkingset??Math.max(0,(m.usage||0)-(m.stats?.inactive_file||0))}}catch{}}));
+      if(!signal.aborted&&S.tab=='containers')refresh();
+    }
+    await new Promise(r=>setTimeout(r,5000));
+  }
+}
+document.addEventListener('visibilitychange',watch);
+fetch('/bd/alive').then(async r=>{const b=r.body.getReader();while(!(await b.read()).done);}).catch(()=>{}).finally(()=>{$('engine').textContent='This window was closed. Open it again with: bd'});
+watch();
+</script>
+</html>
