@@ -1,129 +1,40 @@
-//! The background service: wakes the engine on demand, puts it to sleep when idle, speeds up health checks.
-#[cfg(unix)]
-use crate::{first, install_dir, tool_name};
-use crate::{Config, Res, http::*, platform};
+//! The background service: runs the engine or connects to one, and speeds up health checks.
+use crate::{Config, Res, http::*, insight, platform};
 use http_body_util::{BodyExt, Limited, channel::Channel};
 use hyper::{Method, Request, Response, StatusCode, Uri, body::Incoming, header};
 use serde_json::{Value, json};
-#[cfg(unix)]
-use std::path::PathBuf;
-use std::{
-    process::Stdio,
-    sync::{
-        Arc, Mutex as StdMutex,
-        atomic::{AtomicUsize, Ordering::SeqCst},
-    },
-    time::{Duration, Instant},
-};
+use std::{process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
-    sync::Mutex,
 };
-
-#[cfg(unix)]
-use tokio::process::Child;
 
 pub struct Engine {
     pub cfg: Config,
-    #[cfg(unix)]
-    child: Mutex<Option<Child>>,
-    #[cfg(windows)]
-    native: Mutex<Option<Arc<crate::native::Native>>>,
-    inflight: AtomicUsize,
-    last_use: StdMutex<Instant>,
+    #[cfg(not(target_os = "macos"))]
+    native: tokio::sync::Mutex<Option<Arc<crate::native::Native>>>,
 }
 
-/// Counts a request until its last byte is through.
-struct InUse(Arc<Engine>);
-impl Drop for InUse {
-    fn drop(&mut self) {
-        *self.0.last_use.lock().unwrap() = Instant::now();
-        self.0.inflight.fetch_sub(1, SeqCst);
-    }
-}
-
-#[cfg(unix)]
-fn alive(child: &mut Option<Child>) -> bool {
-    child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)))
-}
-
-/// Linux: Docker's engine runs as a separate program that we start and stop.
-#[cfg(unix)]
+/// macOS has no containers of its own, so there an engine that already runs does the work.
+#[cfg(target_os = "macos")]
 impl Engine {
-    fn socket(&self) -> String {
-        first(&self.cfg.attach, &platform::engine_socket()).to_owned()
-    }
-
-    fn log_path(&self) -> PathBuf {
-        self.cfg.data_root.join("engine.log")
-    }
-
     async fn running(&self) -> bool {
-        !self.cfg.attach.is_empty() || alive(&mut *self.child.lock().await)
+        true
+    }
+
+    pub async fn ensure(&self) -> Res<()> {
+        Ok(())
     }
 
     async fn dial(&self) -> Res<Box<dyn Io>> {
-        self.ensure().await?;
-        Ok(Box::new(platform::dial(&self.socket()).await?))
+        Ok(Box::new(platform::dial(&self.cfg.attach).await?))
     }
 
-    /// Starts the engine if it is asleep and waits until it answers.
-    pub async fn ensure(&self) -> Res<()> {
-        if !self.cfg.attach.is_empty() {
-            return Ok(());
-        }
-        let mut child = self.child.lock().await;
-        if alive(&mut child) {
-            return Ok(());
-        }
-        std::fs::create_dir_all(&self.cfg.data_root)?;
-        let log = std::fs::File::create(self.log_path())?;
-        let bin = install_dir().join("engine");
-        let mut path = vec![bin.clone()];
-        path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
-        let mut cmd = Command::new(bin.join(tool_name("dockerd")));
-        cmd.args(platform::engine_args(&self.cfg)).env("PATH", std::env::join_paths(path)?).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
-        platform::hide_window(&mut cmd);
-        let t0 = Instant::now();
-        *child = Some(cmd.spawn().map_err(|e| format!("the engine could not start: {e}"))?);
-        while t0.elapsed() < Duration::from_secs(60) {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            if !alive(&mut child) {
-                return Err(format!("the engine stopped while starting. Last log lines:\n{}", self.log_tail()).into());
-            }
-            if ping(&self.socket()).await {
-                eprintln!("engine ready in {:?}", t0.elapsed());
-                return Ok(());
-            }
-        }
-        child.as_mut().unwrap().kill().await?;
-        Err(format!("the engine did not answer within 60 seconds. Last log lines:\n{}", self.log_tail()).into())
-    }
-
-    fn log_tail(&self) -> String {
-        let text = String::from_utf8_lossy(&std::fs::read(self.log_path()).unwrap_or_default()).into_owned();
-        let lines: Vec<_> = text.trim().lines().collect();
-        lines[lines.len().saturating_sub(6)..].join("\n")
-    }
-
-    pub async fn stop(&self) {
-        let mut child = self.child.lock().await;
-        if !alive(&mut child) {
-            return;
-        }
-        let c = child.as_mut().unwrap();
-        platform::interrupt(c.id().unwrap());
-        if tokio::time::timeout(Duration::from_secs(20), c.wait()).await.is_err() {
-            let _ = c.kill().await;
-        }
-        *child = None;
-        eprintln!("engine stopped");
-    }
+    pub async fn stop(&self) {}
 }
 
-/// Windows: our own engine lives inside this service. It is small enough to stay awake.
-#[cfg(windows)]
+/// Windows and Linux: our own engine lives inside this service.
+#[cfg(not(target_os = "macos"))]
 impl Engine {
     async fn running(&self) -> bool {
         !self.cfg.attach.is_empty() || self.native.lock().await.is_some()
@@ -161,27 +72,7 @@ impl Engine {
 
 impl Engine {
     pub fn new(cfg: Config) -> Arc<Self> {
-        Arc::new(Engine { cfg, #[cfg(unix)] child: Mutex::new(None), #[cfg(windows)] native: Mutex::new(None), inflight: AtomicUsize::new(0), last_use: StdMutex::new(Instant::now()) })
-    }
-
-    /// Puts the engine to sleep when nothing runs and nobody is using it.
-    async fn idle_loop(self: Arc<Self>) {
-        let limit = Duration::from_secs(self.cfg.idle_minutes * 60);
-        if cfg!(windows) || limit.is_zero() || !self.cfg.attach.is_empty() {
-            return;
-        }
-        loop {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            let unused = || self.inflight.load(SeqCst) == 0 && self.last_use.lock().unwrap().elapsed() >= limit;
-            if !unused() || !self.running().await {
-                continue;
-            }
-            let Ok(info) = self.get("/info").await else { continue };
-            let busy = info["ContainersRunning"].as_u64() != Some(0) || info["ContainersPaused"].as_u64() != Some(0) || info["Swarm"]["LocalNodeState"] == "active";
-            if !busy && unused() {
-                self.stop().await;
-            }
-        }
+        Arc::new(Engine { cfg, #[cfg(not(target_os = "macos"))] native: Default::default() })
     }
 
     async fn call(&self, method: Method, path: &str, body: Value) -> Res<Response<Incoming>> {
@@ -196,11 +87,8 @@ impl Engine {
     pub async fn handle(self: Arc<Self>, req: Request<Incoming>) -> Response<Body> {
         let path = req.uri().path().to_owned();
         if path == "/_bd/status" {
-            // Looking at the status must not keep the engine awake.
-            return reply(&json!({ "EngineRunning": self.running().await, "DataRoot": self.cfg.data_root, "Attached": self.cfg.attach, "IdleMinutes": self.cfg.idle_minutes }));
+            return reply(&json!({ "EngineRunning": self.running().await, "DataRoot": self.cfg.data_root, "Attached": self.cfg.attach }));
         }
-        self.inflight.fetch_add(1, SeqCst);
-        let guard = InUse(self.clone());
         let done = |r: Res<()>| match r {
             Ok(()) => reply(&json!("ok")),
             Err(e) => fail(StatusCode::CONFLICT, e),
@@ -214,12 +102,17 @@ impl Engine {
             }
             ("POST", "/_bd/volumes/rename") => done(self.volume_rename(req.uri()).await),
             ("POST", "/_bd/volumes/import") => done(self.volume_import(req).await),
-            ("GET", "/_bd/volumes/export") => self.volume_export(req.uri(), guard).await.unwrap_or_else(|e| fail(StatusCode::CONFLICT, e)),
-            _ => self.pass(req, &path, guard).await.unwrap_or_else(|e| fail(StatusCode::BAD_GATEWAY, e)),
+            // For the window. These ask this same service for what they need.
+            ("GET", "/_bd/ready") => reply(&json!(insight::ready_times().await)),
+            ("GET", "/_bd/why") => insight::why(&query(req.uri(), "id")).await.map_or_else(|e| fail(StatusCode::CONFLICT, e), |r| reply(&json!(r))),
+            ("GET", "/_bd/junk") => insight::find_junk(true, true).await.map_or_else(|e| fail(StatusCode::BAD_GATEWAY, e), |j| reply(&json!(j))),
+            ("POST", "/_bd/junk") => remove_junk(req).await.unwrap_or_else(|e| fail(StatusCode::BAD_REQUEST, e)),
+            ("GET", "/_bd/volumes/export") => self.volume_export(req.uri()).await.unwrap_or_else(|e| fail(StatusCode::CONFLICT, e)),
+            _ => self.pass(req, &path).await.unwrap_or_else(|e| fail(StatusCode::BAD_GATEWAY, e)),
         }
     }
 
-    async fn pass(&self, req: Request<Incoming>, path: &str, guard: InUse) -> Res<Response<Body>> {
+    async fn pass(&self, req: Request<Incoming>, path: &str) -> Res<Response<Body>> {
         let (mut head, body) = req.into_parts();
         let body = if head.method == Method::POST && is_create(path) {
             let raw = Limited::new(body, 16 << 20).collect().await?.to_bytes();
@@ -237,7 +130,7 @@ impl Engine {
         } else {
             stream(body)
         };
-        forward(self.dial().await?, Request::from_parts(head, body), guard).await
+        forward(self.dial().await?, Request::from_parts(head, body)).await
     }
 
     /// Returns the folder of a plain local volume.
@@ -282,7 +175,7 @@ impl Engine {
         self.remove_volume(&from).await.map_err(|e| format!("the data is now in {to}, but the empty volume {from} could not be removed: {e}").into())
     }
 
-    async fn volume_export(&self, uri: &Uri, guard: InUse) -> Res<Response<Body>> {
+    async fn volume_export(&self, uri: &Uri) -> Res<Response<Body>> {
         let dir = mountpoint(&self.local_volume(&query(uri, "name"), false).await?)?;
         let mut cmd = Command::new(platform::TAR);
         cmd.args(["-czf", "-", "-C"]).arg(dir).arg(".").stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
@@ -291,7 +184,6 @@ impl Engine {
         let mut out = tar.stdout.take().unwrap();
         let (mut tx, body) = Channel::<_, crate::Error>::new(4);
         tokio::spawn(async move {
-            let _guard = guard;
             loop {
                 let mut buf = Vec::with_capacity(65536);
                 match out.read_buf(&mut buf).await {
@@ -337,6 +229,12 @@ impl Engine {
     }
 }
 
+async fn remove_junk(req: Request<Incoming>) -> Res<Response<Body>> {
+    let items: Vec<insight::Junk> = serde_json::from_slice(&Limited::new(req.into_body(), 4 << 20).collect().await?.to_bytes())?;
+    let (freed, problems) = insight::remove_junk(&items).await;
+    Ok(reply(&json!({ "freed": freed, "problems": problems })))
+}
+
 fn mountpoint(v: &Value) -> Res<String> {
     Ok(v["Mountpoint"].as_str().filter(|m| !m.is_empty()).ok_or("the engine did not say where the volume is")?.to_owned())
 }
@@ -346,7 +244,7 @@ fn valid_volume(name: &str) -> Res<()> {
     if ok { Ok(()) } else { Err(format!("{name:?} is not a valid volume name").into()) }
 }
 
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg(target_os = "macos")]
 pub async fn ping(socket: &str) -> bool {
     let probe = async {
         let res = send(platform::dial(socket).await?, request(Method::GET, "/_ping", empty())?).await?;
@@ -399,8 +297,7 @@ fn fast_health(req: &mut Value, inherited: &Value) -> bool {
 pub async fn serve(cfg: Config, stop: impl Future<Output = ()>) -> Res<()> {
     let engine = Engine::new(cfg);
     let mut listener = platform::Listener::bind(&crate::sock(), &engine.cfg.owner)?;
-    tokio::spawn(engine.clone().idle_loop());
-    // Containers with a restart policy must come back after a reboot; idle_loop stops the engine if there are none.
+    // Containers with a restart policy must come back after a reboot.
     let e = engine.clone();
     tokio::spawn(async move {
         if let Err(err) = e.ensure().await {
@@ -412,7 +309,11 @@ pub async fn serve(cfg: Config, stop: impl Future<Output = ()>) -> Res<()> {
             match listener.accept().await {
                 Ok(io) => {
                     let e = engine.clone();
-                    tokio::spawn(serve_connection(io, move |req| e.clone().handle(req)));
+                    tokio::spawn(serve_connection(io, move |req| {
+                        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                        give_back_memory();
+                        e.clone().handle(req)
+                    }));
                 }
                 Err(err) => {
                     eprintln!("accept: {err}");
@@ -424,6 +325,21 @@ pub async fn serve(cfg: Config, stop: impl Future<Output = ()>) -> Res<()> {
     tokio::select! { () = accept => {}, () = stop => {} }
     engine.stop().await;
     Ok(())
+}
+
+/// The C library keeps the memory that a busy moment needed. This returns it once the threads of that moment are gone.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn give_back_memory() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    static PLANNED: AtomicBool = AtomicBool::new(false);
+    if !PLANNED.swap(true, SeqCst) {
+        tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(12)).await; // tokio ends unused threads after 10
+            PLANNED.store(false, SeqCst);
+            // SAFETY: may be called at any time, by any thread.
+            unsafe { libc::malloc_trim(0) };
+        });
+    }
 }
 
 pub async fn serve_connection<F, Fut>(io: impl Io, handler: F)
@@ -516,7 +432,7 @@ mod tests {
                     }));
                 }
             });
-            let engine = Engine::new(Config { data_root: base.clone(), owner: owner.clone(), attach: path("engine"), idle_minutes: 0 });
+            let engine = Engine::new(Config { data_root: base.clone(), owner: owner.clone(), attach: path("engine") });
             let mut front = platform::Listener::bind(&path("front"), &owner).unwrap();
             assert!(platform::Listener::bind(&path("front"), &owner).is_err(), "two services must not share a socket");
             let e = engine.clone();
@@ -542,8 +458,6 @@ mod tests {
             let mut out = String::new();
             tokio::time::timeout(Duration::from_secs(10), io.read_to_string(&mut out)).await.expect("the end of input was lost").unwrap();
             assert_eq!(out, "got 300000");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            assert_eq!(engine.inflight.load(SeqCst), 0, "a finished request must not keep the engine awake");
             for n in ["engine", "front"] {
                 let _ = std::fs::remove_file(path(n)); // Unix sockets stay behind; pipes do not
             }

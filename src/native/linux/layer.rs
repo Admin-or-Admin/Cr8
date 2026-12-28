@@ -1,0 +1,516 @@
+//! Image layers as plain folders, stacked by the kernel's overlay file system, and the archives they come from.
+use super::sys::*;
+use crate::{Res, native::registry::hex};
+use flate2::read::MultiGzDecoder;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    fs::{File, Metadata},
+    io::{self, BufReader, BufWriter, Read, Seek, Write},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{
+            ffi::OsStrExt,
+            fs::{FileTypeExt, MetadataExt, PermissionsExt},
+        },
+    },
+    path::{Component, Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+/// A folder below every image with the few things a container needs mounted over,
+/// so they never end up in an image built from it.
+fn base(layers: &Path) -> PathBuf {
+    layers.join("base")
+}
+
+pub fn prepare(root: &Path) -> Res<()> {
+    let base = base(&root.join("layers"));
+    for d in ["proc", "sys", "dev", "etc", "tmp"] {
+        std::fs::create_dir_all(base.join(d))?;
+    }
+    std::fs::set_permissions(base.join("tmp"), std::fs::Permissions::from_mode(0o1777))?;
+    for f in ["hosts", "hostname", "resolv.conf"] {
+        File::create(base.join("etc").join(f))?;
+    }
+    Ok(())
+}
+
+pub fn create_writable(dir: &Path, _parents: &[PathBuf]) -> Res<()> {
+    for d in ["upper", "work", "merged"] {
+        std::fs::create_dir_all(dir.join(d))?;
+    }
+    Ok(())
+}
+
+/// Stacks the layers, nearest first, with the writable folder on top. Returns the place to use as root.
+pub fn mount(dir: &Path, parents: &[PathBuf]) -> Res<String> {
+    let merged = dir.join("merged");
+    let open = |p: &Path| -> Res<OwnedFd> {
+        let c = text(p)?;
+        // SAFETY: the path is NUL-terminated; the new descriptor is ours alone.
+        at(ok(unsafe { libc::open(c.as_ptr(), libc::O_PATH | libc::O_CLOEXEC | libc::O_DIRECTORY) }), p.display()).map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+    };
+    let layers = dir.ancestors().map(|d| d.join("layers")).find(|d| d.is_dir()).ok_or("the layers folder is missing")?;
+    let lower = parents.iter().map(|p| open(p)).chain([open(&base(&layers))]).collect::<Res<Vec<_>>>()?;
+    let (upper, work) = (open(&dir.join("upper"))?, open(&dir.join("work"))?);
+    // Open files as names keep the text short enough for any number of layers, and free of special characters.
+    let name = |fd: &OwnedFd| format!("/proc/self/fd/{}", fd.as_raw_fd());
+    let list = lower.iter().map(name).collect::<Vec<_>>().join(":");
+    // Without these, some kernels store changes in ways that only make sense together with the layers below.
+    let plain = if rootless() { "userxattr" } else { "index=off,metacopy=off,redirect_dir=off" };
+    // Device files in an image would open this computer's disks, so they are inert.
+    super::sys::mount("overlay", &merged, "overlay", libc::MS_NODEV, &format!("lowerdir={list},upperdir={},workdir={},{plain}", name(&upper), name(&work)))?;
+    Ok(merged.to_str().ok_or("the data folder name is not valid text")?.into())
+}
+
+pub fn unmount(dir: &Path) {
+    super::sys::unmount(&dir.join("merged"));
+}
+
+pub fn remove_tree(dir: &Path) -> Res<()> {
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(format!("{}: {e}", dir.display()).into()),
+        _ => Ok(()),
+    }
+}
+
+pub fn disk_size(dir: &Path) -> u64 {
+    super::api::folder_size(&dir.join("upper"))
+}
+
+/// Counts what is read and checksums it.
+struct Watched<R, F> {
+    from: R,
+    done: u64,
+    hash: Option<Sha256>,
+    tell: F,
+}
+impl<R: Read, F: FnMut(u64) -> bool> Read for Watched<R, F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.from.read(buf)?;
+        self.done += n as u64;
+        if let Some(h) = &mut self.hash {
+            h.update(&buf[..n]);
+        }
+        if (self.tell)(self.done) { Ok(n) } else { Err(io::Error::other("cancelled")) }
+    }
+}
+
+/// How an archive is packed, from its first bytes.
+fn unpacker(start: &[u8]) -> Option<&'static str> {
+    [(&b"\x1f\x8b"[..], "gzip"), (b"\x28\xb5\x2f\xfd", "zstd"), (b"BZh", "bzip2"), (b"\xfd7zXZ", "xz")].iter().find(|(m, _)| start.starts_with(m)).map(|m| m.1)
+}
+
+/// Undoes the compression of a file. gzip is built in; the rare others need their program.
+fn plain<'a>(mut file: File, tell: impl FnMut(u64) -> bool + Send + 'a) -> Res<Box<dyn Read + Send + 'a>> {
+    let mut start = Vec::new();
+    file.rewind()?;
+    (&mut file).take(6).read_to_end(&mut start)?;
+    file.rewind()?;
+    Ok(match unpacker(&start) {
+        None => Box::new(BufReader::with_capacity(1 << 18, Watched { from: file, done: 0, hash: None, tell })),
+        Some("gzip") => Box::new(MultiGzDecoder::new(BufReader::with_capacity(1 << 18, Watched { from: file, done: 0, hash: None, tell }))),
+        Some(program) => {
+            let child = Command::new(program).arg("-dc").stdin(file).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
+            Box::new(Finished(child.map_err(|e| format!("this archive is compressed with {program}, which could not start: {e}"))?))
+        }
+    })
+}
+
+/// The output of a program that has to succeed.
+struct Finished(std::process::Child);
+impl Read for Finished {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.0.stdout.as_mut().unwrap().read(buf)? {
+            0 if !buf.is_empty() && !self.0.wait()?.success() => Err(io::Error::other("the archive is damaged")),
+            n => Ok(n),
+        }
+    }
+}
+impl Drop for Finished {
+    fn drop(&mut self) {
+        let _ = (self.0.kill(), self.0.wait());
+    }
+}
+
+/// Unpacks a layer and checks it. Returns the size of its files.
+pub fn import(blob: File, dest: &Path, _parents: &[PathBuf], diff_id: &str, progress: impl FnMut(u64) -> bool + Send) -> Res<u64> {
+    let (size, got) = unpack_layer(blob, dest, progress)?;
+    if got != diff_id {
+        return Err("a layer does not match its checksum".into());
+    }
+    Ok(size)
+}
+
+/// Returns the size of the files, and the checksum of the archive without its compression.
+pub fn unpack_layer(blob: File, dest: &Path, progress: impl FnMut(u64) -> bool + Send) -> Res<(u64, String)> {
+    std::fs::create_dir_all(dest)?;
+    let from = plain(blob, progress)?;
+    inside(Root::Folder(dest), move || {
+        let mut from = Watched { from, done: 0, hash: Some(Sha256::new()), tell: |_| true };
+        let size = extract(&mut from, Path::new("/"), &How { layer: true, ..Default::default() })?;
+        io::copy(&mut from, &mut io::sink())?; // the checksum includes the padding at the end
+        Ok((size, format!("sha256:{}", hex(&from.hash.take().unwrap().finalize()))))
+    })
+}
+
+#[derive(Default, Clone)]
+pub struct How {
+    /// Translate between the overlay file system's marks for deleted files and those in image layers.
+    pub layer: bool,
+    /// Leave out times, so equal files give equal archives.
+    pub timeless: bool,
+    pub owner: Option<(u32, u32)>,
+    pub mode: Option<u32>,
+}
+
+fn opaque() -> &'static std::ffi::CStr {
+    if rootless() { c"user.overlay.opaque" } else { c"trusted.overlay.opaque" }
+}
+
+fn set_xattr(path: &Path, name: &std::ffi::CStr, value: &[u8]) -> io::Result<()> {
+    let p = text(path)?;
+    // SAFETY: both names are NUL-terminated and the length is the value's own.
+    ok(unsafe { libc::lsetxattr(p.as_ptr(), name.as_ptr(), value.as_ptr().cast(), value.len(), 0) }).map(drop)
+}
+
+fn xattrs(path: &Path) -> io::Result<Vec<(String, Vec<u8>)>> {
+    let p = text(path)?;
+    let mut names = vec![0u8; 65536];
+    // SAFETY: the buffer is as long as we say.
+    let n = match ok(unsafe { libc::llistxattr(p.as_ptr(), names.as_mut_ptr().cast(), names.len()) } as i64) {
+        Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => return Ok(vec![]),
+        n => n? as usize,
+    };
+    let mut out = vec![];
+    for name in names[..n].split(|b| *b == 0).filter(|n| !n.is_empty()) {
+        let Ok(name) = std::str::from_utf8(name) else { continue };
+        if name.starts_with("trusted.") || name.starts_with("user.overlay.") || name == "security.selinux" {
+            continue;
+        }
+        let (c, mut value) = (text(name)?, vec![0u8; 65536]);
+        // SAFETY: as above.
+        let n = ok(unsafe { libc::lgetxattr(p.as_ptr(), c.as_ptr(), value.as_mut_ptr().cast(), value.len()) } as i64)?;
+        value.truncate(n as usize);
+        out.push((name.to_owned(), value));
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// A name from an archive as a path below `to`, or nothing for the top folder itself.
+fn below(to: &Path, name: &Path) -> Res<Option<PathBuf>> {
+    let mut out = to.to_path_buf();
+    for c in name.components() {
+        match c {
+            Component::Normal(n) => out.push(n),
+            Component::ParentDir => return Err(format!("the archive contains an unsafe path: {}", name.display()).into()),
+            _ => {}
+        }
+    }
+    Ok(Some(out).filter(|o| o != to))
+}
+
+/// Unpacks an archive into a folder. Only to be used with a root folder that contains nothing else worth protecting.
+pub fn extract(from: impl Read, to: &Path, how: &How) -> Res<u64> {
+    let mut archive = tar::Archive::new(from);
+    archive.set_preserve_permissions(true);
+    archive.set_preserve_ownerships(true);
+    let (mut size, mut times) = (0, vec![]);
+    make_folders(to, how.owner)?;
+    for entry in archive.entries()? {
+        let mut e = entry?;
+        let Some(path) = below(to, &e.path()?)? else { continue };
+        let (parent, name) = (path.parent().unwrap().to_path_buf(), path.file_name().unwrap().as_bytes().to_vec());
+        make_folders(&parent, how.owner)?;
+        if how.layer && name.starts_with(b".wh.") {
+            if name == b".wh..wh..opq" {
+                at(set_xattr(&parent, opaque(), b"y"), parent.display())?;
+            } else if !name.starts_with(b".wh..wh.") {
+                let hidden = text(parent.join(std::ffi::OsStr::from_bytes(&name[4..])))?;
+                // SAFETY: the path is NUL-terminated. Device 0/0 is how overlayfs marks a deleted file.
+                at(ok(unsafe { libc::mknod(hidden.as_ptr(), libc::S_IFCHR, 0) }).or_else(|e| if e.kind() == io::ErrorKind::AlreadyExists { Ok(0) } else { Err(e) }), path.display())?;
+            }
+            continue;
+        }
+        let kind = e.header().entry_type();
+        let old = if how.layer { std::fs::symlink_metadata(&path) } else { std::fs::metadata(&path).or_else(|_| std::fs::symlink_metadata(&path)) }.ok();
+        match old {
+            Some(m) if m.is_dir() && kind.is_dir() && std::fs::symlink_metadata(&path)?.is_symlink() => continue, // a link to a folder stays
+            Some(m) if m.is_dir() && kind.is_dir() => {}
+            Some(m) if m.is_dir() && !how.layer => return Err(format!("cannot overwrite the folder {} with a file", path.display()).into()),
+            Some(m) if m.is_dir() => std::fs::remove_dir_all(&path)?,
+            Some(_) => std::fs::remove_file(&path)?,
+            None => {}
+        }
+        let mut extra = vec![];
+        if let Some(all) = e.pax_extensions()? {
+            for x in all {
+                let x = x?;
+                if let Some(name) = x.key().ok().and_then(|k| k.strip_prefix("SCHILY.xattr.")) {
+                    extra.push((name.to_owned(), x.value_bytes().to_vec()));
+                }
+            }
+        }
+        if kind.is_hard_link() {
+            let target = e.link_name()?.and_then(|l| below(to, &l).transpose()).ok_or("a link without a target")??;
+            at(std::fs::hard_link(&target, &path), path.display())?;
+            continue;
+        }
+        if kind.is_block_special() || kind.is_character_special() {
+            continue; // these would do nothing in a container anyway
+        }
+        let (owner, mode) = (how.owner.unwrap_or((e.header().uid()? as u32, e.header().gid()? as u32)), how.mode.unwrap_or(e.header().mode()?) & 0o7777);
+        if kind.is_fifo() {
+            let p = text(&path)?;
+            // SAFETY: the path is NUL-terminated.
+            ok(unsafe { libc::mkfifo(p.as_ptr(), 0o600) })?;
+        } else {
+            size += e.size();
+            at(e.unpack(&path), path.display())?;
+        }
+        if kind.is_dir() || kind.is_symlink() {
+            times.push((path.clone(), e.header().mtime()?));
+        }
+        if kind.is_fifo() || how.owner.is_some() || how.mode.is_some() {
+            std::os::unix::fs::lchown(&path, Some(owner.0), Some(owner.1))?;
+            if !kind.is_symlink() && !(kind.is_dir() && how.mode.is_some()) {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?; // after the owner, which resets some bits
+            }
+        }
+        for (name, value) in extra {
+            if let Err(e) = set_xattr(&path, &text(&name)?, &value) {
+                eprintln!("{}: the attribute {name} was not kept: {e}", path.display());
+            }
+        }
+    }
+    // Last, because every file written into a folder changes the folder's time.
+    for (path, time) in times {
+        let (p, t) = (text(&path)?, libc::timespec { tv_sec: time as i64, tv_nsec: 0 });
+        // SAFETY: the path is NUL-terminated and two times are passed. A later entry may have replaced the path, so failing is fine.
+        unsafe { libc::utimensat(libc::AT_FDCWD, p.as_ptr(), [t, t].as_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
+    }
+    Ok(size)
+}
+
+fn make_folders(path: &Path, owner: Option<(u32, u32)>) -> Res<()> {
+    if path.is_dir() {
+        return Ok(());
+    }
+    if let Some(up) = path.parent() {
+        make_folders(up, owner)?;
+    }
+    at(std::fs::create_dir(path), path.display())?;
+    if let Some((u, g)) = owner {
+        std::os::unix::fs::chown(path, Some(u), Some(g))?;
+    }
+    Ok(())
+}
+
+/// Writes files and folders, each under the given name, as an archive.
+pub fn pack(out: impl Write, items: &[(PathBuf, PathBuf)], how: &How) -> Res<()> {
+    let mut b = tar::Builder::new(BufWriter::with_capacity(1 << 16, out));
+    let mut links = HashMap::new();
+    for (path, name) in items {
+        pack_one(&mut b, path, name, how, &mut links)?;
+    }
+    b.into_inner()?.flush()?;
+    Ok(())
+}
+
+fn pack_one(b: &mut tar::Builder<impl Write>, path: &Path, name: &Path, how: &How, links: &mut HashMap<(u64, u64), PathBuf>) -> Res<()> {
+    let m = at(std::fs::symlink_metadata(path), path.display())?;
+    let kind = m.file_type();
+    let mut h = tar::Header::new_gnu();
+    h.set_metadata(&m);
+    if how.timeless {
+        h.set_mtime(0);
+    }
+    if kind.is_socket() {
+        return Ok(());
+    }
+    if how.layer && kind.is_char_device() && m.rdev() == 0 {
+        let mut mark = std::ffi::OsString::from(".wh.");
+        mark.push(name.file_name().unwrap_or_default());
+        return Ok(b.append_data(&mut empty(&h), name.with_file_name(mark), io::empty())?);
+    }
+    if !m.is_dir() && m.nlink() > 1 {
+        if let Some(first) = links.get(&(m.dev(), m.ino())) {
+            h.set_entry_type(tar::EntryType::Link);
+            h.set_size(0);
+            return Ok(b.append_link(&mut h, name, first)?);
+        }
+        links.insert((m.dev(), m.ino()), name.to_owned());
+    }
+    let extra = xattrs(path)?;
+    let extra: Vec<_> = extra.iter().map(|(k, v)| (format!("SCHILY.xattr.{k}"), v)).collect();
+    if !extra.is_empty() {
+        b.append_pax_extensions(extra.iter().map(|(k, v)| (k.as_str(), v.as_slice())))?;
+    }
+    if m.is_dir() {
+        if name.as_os_str().is_empty() {
+            // The top folder itself has no name in an archive.
+        } else {
+            b.append_data(&mut h, name, io::empty())?;
+        }
+        if how.layer && is_opaque(path)? {
+            b.append_data(&mut empty(&h), name.join(".wh..wh..opq"), io::empty())?;
+        }
+        let mut list = std::fs::read_dir(path)?.map(|e| e.map(|e| e.file_name())).collect::<io::Result<Vec<_>>>()?;
+        list.sort();
+        for n in list {
+            pack_one(b, &path.join(&n), &name.join(&n), how, links)?;
+        }
+        return Ok(());
+    }
+    if kind.is_symlink() {
+        return Ok(b.append_link(&mut h, name, std::fs::read_link(path)?)?);
+    }
+    if kind.is_file() {
+        let f = at(File::open(path), path.display())?;
+        // The size is already written, so a file that changes meanwhile is cut or filled up.
+        return Ok(b.append_data(&mut h, name, f.chain(io::repeat(0)).take(m.len()))?);
+    }
+    device(&mut h, &m)?;
+    Ok(b.append_data(&mut h, name, io::empty())?)
+}
+
+fn empty(like: &tar::Header) -> tar::Header {
+    let mut h = like.clone();
+    h.set_entry_type(tar::EntryType::Regular);
+    h.set_mode(0o600);
+    h.set_size(0);
+    h
+}
+
+fn device(h: &mut tar::Header, m: &Metadata) -> Res<()> {
+    h.set_size(0);
+    h.set_device_major(libc::major(m.rdev()))?;
+    Ok(h.set_device_minor(libc::minor(m.rdev()))?)
+}
+
+fn is_opaque(path: &Path) -> Res<bool> {
+    let (p, mut v) = (text(path)?, [0u8; 1]);
+    // SAFETY: the buffer is as long as we say.
+    Ok(unsafe { libc::lgetxattr(p.as_ptr(), opaque().as_ptr(), v.as_mut_ptr().cast(), 1) } == 1 && v[0] == b'y')
+}
+
+/// The checksum a folder has as a layer, and the size of its files.
+pub fn checksum(dir: &Path) -> Res<String> {
+    struct Sum(Sha256);
+    impl Write for Sum {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.0.update(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut sum = Sum(Sha256::new());
+    pack(&mut sum, &[(dir.to_owned(), PathBuf::new())], &How { layer: true, ..Default::default() })?;
+    Ok(format!("sha256:{}", hex(&sum.0.finalize())))
+}
+
+/// What a container changed: 0 = modified, 1 = added, 2 = deleted.
+/// shortcut: a new file below a folder that was deleted and made again counts as modified; follow opaque marks if that matters
+pub fn changes(disk: &Path, parents: &[PathBuf]) -> Res<Vec<(u8, PathBuf)>> {
+    fn gone(m: &Metadata) -> bool {
+        m.file_type().is_char_device() && m.rdev() == 0
+    }
+    fn walk(upper: &Path, at: &Path, parents: &[PathBuf], out: &mut Vec<(u8, PathBuf)>) -> Res<()> {
+        let mut list = std::fs::read_dir(upper.join(at))?.collect::<io::Result<Vec<_>>>()?;
+        list.sort_by_key(|e| e.file_name());
+        for e in list {
+            let (m, path) = (e.metadata()?, at.join(e.file_name()));
+            let before = parents.iter().find_map(|p| std::fs::symlink_metadata(p.join(&path)).ok()).is_some_and(|m| !gone(&m));
+            out.push((if gone(&m) { 2 } else { !before as u8 }, path.clone()));
+            if m.is_dir() {
+                walk(upper, &path, parents, out)?;
+            }
+        }
+        Ok(())
+    }
+    let mut out = vec![];
+    walk(&disk.join("upper"), Path::new(""), parents, &mut out)?;
+    Ok(out)
+}
+
+/// Copies between two places that each have their own idea of "/".
+pub fn transfer(from: Root, items: &[(PathBuf, PathBuf)], to: Root, folder: &Path, how: &How) -> Res<()> {
+    let (r, w) = io::pipe()?;
+    std::thread::scope(|s| {
+        let reading = s.spawn(move || inside(from, move || pack(w, items, how)));
+        let written = inside(to, move || extract(BufReader::with_capacity(1 << 16, r), folder, how));
+        // The first problem on the reading side is usually the cause of any on the other.
+        reading.join().map_err(|_| "copying ended unexpectedly")??;
+        written.map(drop)
+    })
+}
+
+/// Unpacks an archive the user gave us, whatever its compression.
+pub fn unpack_archive(file: File, to: Root, folder: &Path, how: &How) -> Res<()> {
+    let from = plain(file, |_| true)?;
+    inside(to, move || extract(from, folder, how)).map(drop)
+}
+
+pub fn is_archive(path: &Path) -> bool {
+    let mut start = vec![];
+    let _ = File::open(path).and_then(|f| f.take(512).read_to_end(&mut start));
+    unpacker(&start).is_some() || start.get(257..262) == Some(b"ustar")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An archive as an attacker would write it: the tar library itself refuses to make such names.
+    fn archive(entries: &[(&str, tar::EntryType, &str)]) -> Vec<u8> {
+        let mut out = vec![];
+        for (name, kind, link) in entries {
+            let mut h = tar::Header::new_ustar();
+            h.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+            h.as_old_mut().linkname[..link.len()].copy_from_slice(link.as_bytes());
+            h.set_entry_type(*kind);
+            h.set_mode(if *kind == tar::EntryType::Directory { 0o755 } else { 0o644 });
+            // SAFETY: plain calls.
+            h.set_uid(unsafe { libc::getuid() } as u64);
+            h.set_gid(unsafe { libc::getgid() } as u64);
+            h.set_size(0);
+            h.set_mtime(1000);
+            h.set_cksum();
+            out.extend(h.as_bytes());
+        }
+        out.extend([0; 1024]);
+        out
+    }
+
+    #[test]
+    fn archives_cannot_leave_their_folder() {
+        let dir = std::env::temp_dir().join(format!("bd-layer-{}", std::process::id()));
+        let to = dir.join("to");
+        let unpack = |e: &[(&str, tar::EntryType, &str)]| extract(&archive(e)[..], &to, &How::default()).map_err(|e| e.to_string());
+        use tar::EntryType::{Directory, Link, Regular, Symlink};
+        assert!(unpack(&[("../out", Regular, "")]).unwrap_err().contains("unsafe path"));
+        assert!(unpack(&[("a/../../out", Regular, "")]).unwrap_err().contains("unsafe path"));
+        assert!(unpack(&[("x", Link, "../../etc/passwd")]).unwrap_err().contains("unsafe path"));
+        unpack(&[("/abs", Regular, ""), ("d/e", Regular, ""), ("s", Symlink, "/etc"), ("h", Link, "abs"), ("d", Directory, ""), ("d/late", Regular, "")]).unwrap();
+        assert!(to.join("abs").is_file() && to.join("d/e").is_file() && !dir.join("out").exists());
+        assert_eq!(std::fs::metadata(to.join("h")).unwrap().ino(), std::fs::metadata(to.join("abs")).unwrap().ino());
+        assert!(unpack(&[("d", Regular, "")]).unwrap_err().contains("cannot overwrite the folder"));
+
+        // Packing what was unpacked keeps links together and gives the same bytes every time.
+        let mut one = vec![];
+        pack(&mut one, &[(to.clone(), PathBuf::new())], &How::default()).unwrap();
+        let mut names = vec![];
+        for e in tar::Archive::new(&one[..]).entries().unwrap() {
+            let e = e.unwrap();
+            assert_eq!(e.header().mtime().unwrap(), 1000, "{:?}", e.path());
+            names.push(format!("{}{}", e.path().unwrap().display(), e.link_name().unwrap().map_or(String::new(), |l| format!(">{}", l.display()))));
+        }
+        assert_eq!(names, ["abs", "d", "d/e", "d/late", "h>abs", "s>/etc"]);
+        assert_eq!(checksum(&to).unwrap(), checksum(&to).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

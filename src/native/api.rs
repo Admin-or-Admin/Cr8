@@ -6,7 +6,10 @@ use hyper::{Method, Request, Response, body::Incoming, header};
 use hyper_util::rt::TokioIo;
 
 const VERSION: &str = "1.47";
-const ROOM: usize = 32;
+pub const ROOM: usize = 32;
+/// How messages about missing features start.
+const ENGINE: &str = if cfg!(windows) { "BetterDocker's Windows engine" } else { "BetterDocker's Linux engine" };
+const DRIVER: &str = if cfg!(windows) { "windowsfilter" } else { "overlay2" };
 
 /// A response body fed from elsewhere. The sender notices when the reader is gone.
 struct Feed(mpsc::Receiver<Bytes>);
@@ -17,11 +20,11 @@ impl hyper::body::Body for Feed {
         self.0.poll_recv(cx).map(|b| b.map(|b| Ok(hyper::body::Frame::data(b))))
     }
 }
-fn feed() -> (mpsc::Sender<Bytes>, Body) {
+pub fn feed() -> (mpsc::Sender<Bytes>, Body) {
     let (tx, rx) = mpsc::channel(ROOM);
     (tx, Feed(rx).boxed_unsync())
 }
-fn streaming(kind: &str, body: Body) -> Response<Body> {
+pub fn streaming(kind: &str, body: Body) -> Response<Body> {
     Response::builder().header(header::CONTENT_TYPE, kind).body(body).unwrap()
 }
 fn raw_type(tty: bool) -> &'static str {
@@ -45,7 +48,7 @@ fn frame(stream: u8, data: &[u8]) -> Bytes {
     out.into()
 }
 
-async fn json_in(req: Request<Incoming>) -> Api<Value> {
+pub async fn json_in(req: Request<Incoming>) -> Api<Value> {
     let raw = Limited::new(req.into_body(), 16 << 20).collect().await.map_err(bad)?.to_bytes();
     if raw.is_empty() { Ok(Value::Null) } else { Ok(serde_json::from_slice(&raw)?) }
 }
@@ -63,16 +66,29 @@ impl Filters {
         self.0.get(key).is_none_or(|l| l.is_empty() || l.iter().any(|w| f(w)))
     }
     fn labels(&self, labels: &Value) -> bool {
-        self.0.get("label").is_none_or(|l| {
-            l.iter().all(|w| match w.split_once('=') {
-                Some((k, v)) => labels[k] == v,
-                None => labels.get(w).is_some(),
-            })
-        })
+        let has = |w: &String| match w.split_once('=') {
+            Some((k, v)) => labels[k] == v,
+            None => labels.get(w).is_some(),
+        };
+        self.0.get("label").is_none_or(|l| l.iter().all(has)) && !self.0.get("label!").is_some_and(|l| l.iter().any(has))
+    }
+    /// For deleting: a condition we do not know must not end up deleting more than was asked for.
+    fn only(self, known: &[&str]) -> Api<Self> {
+        match self.0.keys().find(|k| !["label", "label!"].contains(&k.as_str()) && !known.contains(&k.as_str())) {
+            Some(k) => Err(bad(format!("invalid filter '{k}'"))),
+            None => Ok(self),
+        }
+    }
+    /// The moment from "until=24h", "until=1712345678" or "until=2026-01-31T00:00:00Z", in nanoseconds.
+    fn until(&self) -> Api<i64> {
+        let Some(t) = self.0.get("until").and_then(|l| l.first()) else { return Ok(i64::MAX) };
+        let since = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_nanos() as i64);
+        let found = humantime::parse_duration(t).ok().map(|d| now() - d.as_nanos() as i64).or_else(|| moment(t)).or_else(|| humantime::parse_rfc3339_weak(t).ok().and_then(since));
+        found.ok_or_else(|| bad(format!("invalid time '{t}': write it like 24h")))
     }
 }
 
-fn is_on(req: &Request<Incoming>, key: &str) -> bool {
+pub fn is_on(req: &Request<Incoming>, key: &str) -> bool {
     matches!(query(req.uri(), key).as_str(), "1" | "true" | "True")
 }
 
@@ -82,19 +98,7 @@ fn moment(s: &str) -> Option<i64> {
 }
 
 fn ago(nanos: i64) -> String {
-    let s = nanos.max(0) / 1_000_000_000;
-    match s {
-        0 => "Less than a second".into(),
-        1 => "1 second".into(),
-        2..60 => format!("{s} seconds"),
-        60..120 => "About a minute".into(),
-        120..3600 => format!("{} minutes", s / 60),
-        3600..7200 => "About an hour".into(),
-        7200..172_800 => format!("{} hours", s / 3600),
-        172_800..1_209_600 => format!("{} days", s / 86_400),
-        1_209_600..5_184_000 => format!("{} weeks", s / 604_800),
-        _ => format!("{} months", s / 2_592_000),
-    }
+    crate::http::ago(nanos / 1_000_000_000)
 }
 
 fn status(m: &Meta) -> (&'static str, String) {
@@ -110,6 +114,15 @@ fn status(m: &Meta) -> (&'static str, String) {
     if m.finished == 0 { ("created", "Created".into()) } else { ("exited", format!("Exited ({}) {} ago", m.exit_code, ago(now() - m.finished))) }
 }
 
+#[cfg(target_os = "linux")]
+fn network(m: &Meta) -> Value {
+    match m.host["NetworkMode"].as_str().unwrap_or("") {
+        mode @ ("host" | "none") => json!({ mode: { "NetworkID": mode, "IPAddress": "", "Gateway": "", "MacAddress": "", "Aliases": null } }),
+        _ => m.nets.clone().into(),
+    }
+}
+
+#[cfg(windows)]
 fn network(m: &Meta) -> Value {
     if m.host["NetworkMode"] == "none" {
         return json!({ "none": {} });
@@ -125,7 +138,7 @@ impl Native {
         let mut r = self.route(req).await.unwrap_or_else(|Fail(status, text)| if status == StatusCode::NOT_MODIFIED { code(status) } else { fail(status, text) });
         let h = r.headers_mut();
         h.insert("Api-Version", VERSION.parse().unwrap());
-        h.insert("Ostype", "windows".parse().unwrap());
+        h.insert("Ostype", OS.parse().unwrap());
         h.insert("Builder-Version", "1".parse().unwrap());
         h.insert("Docker-Experimental", "false".parse().unwrap());
         r
@@ -166,9 +179,9 @@ impl Native {
                 Ok(created(&json!({ "Id": c.id, "Warnings": [] })))
             }
             ("POST", ["containers", "prune"]) => {
-                let f = Filters::read(&req)?;
-                let (mut gone, mut freed) = (vec![], 0);
-                for c in self.list().iter().filter(|c| !c.running() && f.labels(&c.meta().config["Labels"])) {
+                let f = Filters::read(&req)?.only(&["until"])?;
+                let (mut gone, mut freed, until) = (vec![], 0, f.until()?);
+                for c in self.list().iter().filter(|c| !c.running() && c.meta().created < until && f.labels(&c.meta().config["Labels"])) {
                     let size = disk_size(c);
                     if self.remove(c, false).await.is_ok() {
                         gone.push(c.id.clone());
@@ -176,6 +189,16 @@ impl Native {
                     }
                 }
                 Ok(reply(&json!({ "ContainersDeleted": gone, "SpaceReclaimed": freed })))
+            }
+            ("POST", ["_bd", "containers", id, "edit"]) => {
+                let c = self.find(id)?;
+                self.edit(&c, &json_in(req).await?).await?;
+                Ok(reply(&json!("ok")))
+            }
+            #[cfg(target_os = "linux")]
+            (_, ["containers", id, "archive"]) if ["GET", "HEAD", "PUT"].contains(&req.method().as_str()) => {
+                let c = self.find(id)?;
+                self.archive(req, c).await
             }
             (_, ["containers", id, rest @ ..]) => {
                 let c = self.find(id)?;
@@ -204,19 +227,32 @@ impl Native {
             ("GET", ["images", "json"]) => {
                 let f = Filters::read(&req)?;
                 let images = self.images.lock().unwrap().clone();
-                let hit = |i: &Image| f.any("reference", |w| i.tags.iter().any(|t| t == w || t.split(':').next() == Some(w))) && f.any("dangling", |w| (w == "true" || w == "1") == i.tags.is_empty()) && f.labels(&i.config["config"]["Labels"]);
-                Ok(reply(&json!(images.iter().filter(|i| hit(i)).map(|i| self.image_summary(i, false)).collect::<Vec<_>>())))
+                let named = |t: &str, w: &str| t == w || t.rsplit_once(':').is_some_and(|(name, _)| name == w);
+                let hit = |i: &Image| f.any("reference", |w| i.tags.iter().any(|t| named(t, w))) && f.any("dangling", |w| (w == "true" || w == "1") == i.tags.is_empty()) && f.labels(&i.config["config"]["Labels"]);
+                let shown = images.iter().filter(|i| hit(i)).map(|i| {
+                    let mut v = self.image_summary(i, false);
+                    // Someone who asks for a name wants only that name.
+                    v["RepoTags"] = json!(i.tags.iter().filter(|t| f.any("reference", |w| named(t, w))).collect::<Vec<_>>());
+                    v
+                });
+                Ok(reply(&json!(shown.collect::<Vec<_>>())))
             }
             ("POST", ["images", "create"]) => {
                 let (name, tag) = (q("fromImage"), q("tag"));
+                #[cfg(target_os = "linux")]
+                if name.is_empty() {
+                    return self.import_files(req).await;
+                }
+                #[cfg(windows)]
                 if name.is_empty() {
                     return Err(bad("importing an image from a file is not supported yet"));
                 }
+                let platform = q("platform");
+                if !platform.is_empty() && !platform.starts_with(&format!("{OS}/{ARCH}")) && platform != OS && platform != ARCH {
+                    return Err(bad(format!("this engine runs images for {OS}/{ARCH} only, not {platform}")));
+                }
                 let full_name = if tag.is_empty() || name.contains('@') { name } else if tag.starts_with("sha256:") { format!("{name}@{tag}") } else { format!("{name}:{tag}") };
-                let login = match req.headers().get("X-Registry-Auth").and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty()) {
-                    Some(v) => login(&serde_json::from_slice(&registry::base64_decode(v)?).unwrap_or_default())?,
-                    None => String::new(),
-                };
+                let login = login_in(&req)?;
                 let name = Ref::parse(&full_name).map_err(bad)?;
                 let (tx, body) = feed();
                 let n = self.clone();
@@ -229,18 +265,38 @@ impl Native {
                 Ok(streaming("application/json", body))
             }
             ("POST", ["images", "prune"]) => {
-                let everything = !Filters::read(&req)?.any("dangling", |w| w == "true" || w == "1");
+                let f = Filters::read(&req)?.only(&["dangling", "until"])?;
+                let (everything, until) = (!f.any("dangling", |w| w == "true" || w == "1"), f.until()?);
                 let before = self.layers_size();
                 let mut out = vec![];
                 let images = self.images.lock().unwrap().clone();
                 for i in images {
                     let used = self.list().iter().any(|c| c.meta.lock().unwrap().image_id == i.id);
-                    if !used && (everything || i.tags.is_empty()) {
+                    if !used && (everything || i.tags.is_empty()) && created_at(&i) * 1_000_000_000 < until && f.labels(&i.config["config"]["Labels"]) {
                         out.extend(self.remove_image(&i.id, true).await.unwrap_or_default());
                     }
                 }
                 Ok(reply(&json!({ "ImagesDeleted": out, "SpaceReclaimed": before.saturating_sub(self.layers_size()) })))
             }
+            #[cfg(target_os = "linux")]
+            ("GET", ["images", "get"]) => self.save_archive(req.uri().query().unwrap_or("").split('&').filter_map(|kv| kv.strip_prefix("names=")).flat_map(|n| dec(n).split(',').map(str::to_owned).collect::<Vec<_>>()).collect()),
+            #[cfg(target_os = "linux")]
+            ("GET", ["images", name @ .., "get"]) => self.save_archive(vec![name.join("/")]),
+            #[cfg(target_os = "linux")]
+            ("POST", ["images", "load"]) => self.load(req).await,
+            #[cfg(target_os = "linux")]
+            ("POST", ["images", name @ .., "push"]) => self.push(&name.join("/"), &q("tag"), login_in(&req)?),
+            #[cfg(target_os = "linux")]
+            ("POST", ["_bd", "build-gift"]) => {
+                let gift = serde_json::from_value(json_in(req).await?)?;
+                Ok(reply(&json!({ "token": self.cache.accept(gift)? })))
+            }
+            #[cfg(target_os = "linux")]
+            ("POST", ["build"]) => self.build(req).await,
+            #[cfg(target_os = "linux")]
+            ("POST", ["build", "prune"]) => Ok(reply(&self.cache_prune().await?)),
+            #[cfg(target_os = "linux")]
+            ("POST", ["commit"]) => Ok(created(&self.commit(req).await?)),
             ("GET", ["images", name @ .., "json"]) => {
                 let i = self.image(&name.join("/"))?;
                 Ok(reply(&image_details(&i)))
@@ -286,12 +342,13 @@ impl Native {
                 Ok(created(&self.make_volume(&name, &v["Labels"])?))
             }
             ("POST", ["volumes", "prune"]) => {
-                let all = Filters::read(&req)?.0.contains_key("all");
+                let f = Filters::read(&req)?.only(&["all"])?;
+                let all = f.0.contains_key("all");
                 let (mut gone, mut freed) = (vec![], 0);
                 for v in self.volumes() {
                     // Without --all only unnamed volumes go, as docker does it.
                     let name = v["Name"].as_str().unwrap_or("");
-                    if !all && v["Labels"].get("com.docker.volume.anonymous").is_none() {
+                    if !all && v["Labels"].get("com.docker.volume.anonymous").is_none() || !f.labels(&v["Labels"]) {
                         continue;
                     }
                     let size = folder_size(Path::new(v["Mountpoint"].as_str().unwrap_or("")));
@@ -308,16 +365,50 @@ impl Native {
                 r => r.map(|()| code(StatusCode::NO_CONTENT)),
             },
 
+            #[cfg(target_os = "linux")]
+            ("GET", ["networks"]) => {
+                let f = Filters::read(&req)?;
+                let text = |n: &Value, k: &str| n[k].as_str().unwrap_or("").to_owned();
+                Ok(reply(&json!(self.network_list().into_iter().filter(|n| f.any("name", |w| text(n, "Name").contains(w.trim_start_matches('^').trim_end_matches('$'))) && f.any("id", |w| text(n, "Id").starts_with(w)) && f.any("driver", |w| n["Driver"] == w) && f.labels(&n["Labels"])).collect::<Vec<_>>())))
+            }
+            #[cfg(target_os = "linux")]
+            ("POST", ["networks", "create"]) => Ok(created(&self.clone().network_create(&json_in(req).await?)?)),
+            #[cfg(target_os = "linux")]
+            ("POST", ["networks", "prune"]) => {
+                let f = Filters::read(&req)?.only(&["until"])?;
+                let until = f.until()?;
+                Ok(reply(&json!({ "NetworksDeleted": self.network_prune(|labels, created| created < until && f.labels(labels)) })))
+            }
+            #[cfg(target_os = "linux")]
+            ("GET", ["networks", name]) => Ok(reply(&self.network_named(name)?)),
+            #[cfg(target_os = "linux")]
+            ("DELETE", ["networks", name]) => self.network_remove(name).map(|()| code(StatusCode::NO_CONTENT)),
+            #[cfg(target_os = "linux")]
+            ("POST", ["networks", name, verb @ ("connect" | "disconnect")]) => {
+                let v = json_in(req).await?;
+                let (c, n, name, join) = (self.find(v["Container"].as_str().unwrap_or(""))?, self.clone(), name.to_string(), *verb == "connect");
+                let _busy = if c.running() { None } else { Some(c.busy.clone().lock_owned().await) };
+                spawn_blocking(move || if join { n.network_connect(&name, &c, &v["EndpointConfig"]) } else { n.network_disconnect(&name, &c) }).await.map_err(|e| Fail::from(crate::Error::from(e)))??;
+                Ok(code(StatusCode::OK))
+            }
+            #[cfg(windows)]
             ("GET", ["networks"]) => {
                 let f = Filters::read(&req)?;
                 Ok(reply(&json!(["nat", "none"].iter().filter(|n| f.any("name", |w| n.contains(w))).map(|n| self.network(n)).collect::<Vec<_>>())))
             }
+            #[cfg(windows)]
             ("GET", ["networks", name]) if ["nat", "none", NETWORK_ID].contains(name) => Ok(reply(&self.network(if *name == "none" { name } else { "nat" }))),
+            #[cfg(windows)]
             ("GET", ["networks", name]) => Err(missing(format!("network {name} not found"))),
+            #[cfg(windows)]
             ("POST", ["networks", "prune"]) => Ok(reply(&json!({ "NetworksDeleted": null }))),
+            #[cfg(windows)]
             ("POST", ["networks", "create"]) => Err(Fail(StatusCode::NOT_IMPLEMENTED, "BetterDocker's Windows engine cannot make extra networks yet. In compose files, use the existing one: networks: { default: { name: nat, external: true } }".into())),
+            #[cfg(target_os = "linux")]
+            ("POST", ["session" | "grpc"]) => Err(Fail(StatusCode::NOT_IMPLEMENTED, "BuildKit is not part of BetterDocker. Build with 'bd build', or set DOCKER_BUILDKIT=0".into())),
+            #[cfg(windows)]
             ("POST", ["build", ..] | ["commit"] | ["session"]) => Err(Fail(StatusCode::NOT_IMPLEMENTED, "BetterDocker's Windows engine cannot build images yet; it runs images that are already built".into())),
-            _ => Err(missing(format!("BetterDocker's Windows engine does not support this yet: {} /{}", req.method(), parts.join("/")))),
+            _ => Err(missing(format!("{ENGINE} does not support this yet: {} /{}", req.method(), parts.join("/")))),
         }
     }
 
@@ -330,13 +421,27 @@ impl Native {
                 ["json"] => Ok(reply(&details(&c))),
                 ["logs"] => self.logs(&req, c),
                 ["stats"] => self.stats(&req, c).await,
+                #[cfg(target_os = "linux")]
+                ["export"] => Ok(streaming("application/x-tar", self.send_files(c, "/".into()))),
+                #[cfg(target_os = "linux")]
+                ["changes"] => {
+                    let (disk, parents) = (c.disk(), self.layer_dirs(&c.meta().layers));
+                    let list = blocking(move || layer::changes(&disk, &parents)).await?;
+                    Ok(reply(&json!(list.iter().map(|(kind, path)| json!({ "Kind": kind, "Path": format!("/{}", path.display()) })).collect::<Vec<_>>())))
+                }
+                #[cfg(target_os = "linux")]
+                ["top"] => {
+                    let (system, options) = (c.run.lock().unwrap().as_ref().map(|r| r.system.clone()).ok_or_else(not_running)?, q("ps_args"));
+                    Ok(reply(&blocking(move || setup::top(&system.processes(), &options)).await?))
+                }
+                #[cfg(windows)]
                 ["top"] => {
                     let system = c.run.lock().unwrap().as_ref().map(|r| r.system.clone()).ok_or_else(not_running)?;
                     let list = blocking(move || system.processes()).await?;
                     let rows: Vec<Value> = list.as_array().into_iter().flatten().map(|p| json!([p["ImageName"].as_str().unwrap_or(""), p["ProcessId"].to_string(), format!("{:.2} s", (p["KernelTime100ns"].as_f64().unwrap_or(0.0) + p["UserTime100ns"].as_f64().unwrap_or(0.0)) / 1e7), format!("{:.1} MB", p["MemoryWorkingSetPrivateBytes"].as_f64().unwrap_or(0.0) / 1e6)])).collect();
                     Ok(reply(&json!({ "Titles": ["Name", "PID", "CPU", "Private Working Set"], "Processes": rows })))
                 }
-                _ => Err(Fail(StatusCode::NOT_IMPLEMENTED, "BetterDocker's Windows engine does not support this yet".into())),
+                _ => Err(Fail(StatusCode::NOT_IMPLEMENTED, format!("{ENGINE} does not support this yet"))),
             };
         }
         match (req.method().as_str(), rest) {
@@ -347,15 +452,14 @@ impl Native {
             }
             ("POST", ["restart"]) => {
                 let t = seconds(&q("t"), &c);
-                self.halt(&c, t).await;
-                match self.start(&c).await {
-                    // A restart policy may have been faster.
-                    Ok(()) | Err(Fail(StatusCode::NOT_MODIFIED, _)) => {}
-                    Err(e) => return Err(e),
-                }
-                self.container_event(&c, "restart", Value::Null);
+                self.restart(&c, t).await.and_then(|()| done())
+            }
+            #[cfg(target_os = "linux")]
+            ("POST", ["kill"]) => {
+                self.send_signal(&c, &q("signal")).await?;
                 done()
             }
+            #[cfg(windows)]
             ("POST", ["kill"]) => {
                 if !c.running() {
                     return Err(not_running());
@@ -392,6 +496,12 @@ impl Native {
                 self.container_event(&c, "rename", json!({ "oldName": old }));
                 done()
             }
+            #[cfg(target_os = "linux")]
+            ("POST", ["update"]) => {
+                self.update(&c, &json_in(req).await?)?;
+                Ok(reply(&json!({ "Warnings": [] })))
+            }
+            #[cfg(windows)]
             ("POST", ["update"]) => {
                 let v = json_in(req).await?;
                 if v["RestartPolicy"]["Name"].as_str().is_some_and(|n| !n.is_empty()) {
@@ -415,7 +525,9 @@ impl Native {
                 tokio::spawn(follow(c.clone(), Wanted { stdout: is_on(&req, "stdout"), stderr: is_on(&req, "stderr"), follow: true, live: true, ..Default::default() }, tx));
                 // Give the reader its place in the log before the caller starts the container.
                 tokio::task::yield_now().await;
-                Ok(hijack(req, rx, stdin, c.tty()))
+                // Leaving a container that others may still type into does not end its input.
+                let ends = c.meta().config["StdinOnce"] == true;
+                Ok(hijack(req, rx, stdin, ends, c.tty()))
             }
             ("POST", ["exec"]) => {
                 let config = json_in(req).await?;
@@ -425,11 +537,17 @@ impl Native {
                 if strings(&config["Cmd"]).is_empty() {
                     return Err(bad("No exec command specified"));
                 }
+                if c.meta().paused {
+                    return Err(conflict(format!("Container {} is paused, unpause the container before exec", c.meta().name)));
+                }
+                if config["Privileged"] == true {
+                    return Err(bad("exec --privileged is not supported; give the container itself the rights it needs"));
+                }
                 let e = Arc::new(Exec { id: new_id()?, container: c.clone(), config, state: Default::default(), process: Mutex::new(None) });
                 self.execs.lock().unwrap().insert(e.id.clone(), e.clone());
                 Ok(created(&json!({ "Id": e.id })))
             }
-            _ => Err(Fail(StatusCode::NOT_IMPLEMENTED, "BetterDocker's Windows engine does not support this yet".into())),
+            _ => Err(Fail(StatusCode::NOT_IMPLEMENTED, format!("{ENGINE} does not support this yet"))),
         }
     }
 
@@ -450,7 +568,7 @@ impl Native {
         }
         let text = |k: &str, default: String| e.config[k].as_str().filter(|s| !s.is_empty()).map_or(default, str::to_owned);
         let tty = e.config["Tty"] == true;
-        let spec = Spec { command_line: command_line(&strings(&e.config["Cmd"])), user: text("User", main.user), dir: text("WorkingDir", main.dir), env, tty, stdin: e.config["AttachStdin"] == true && !detached, size: main.size };
+        let spec = Spec { command_line: run::line(&strings(&e.config["Cmd"]), false), user: text("User", main.user), dir: text("WorkingDir", main.dir), env, tty, stdin: e.config["AttachStdin"] == true && !detached, size: main.size };
         let (process, pipes) = blocking(move || system.run(&spec)).await.map_err(bad)?;
         let process = Arc::new(process);
         *e.process.lock().unwrap() = Some(process.clone());
@@ -484,11 +602,11 @@ impl Native {
         }
         let (n, e2) = (self.clone(), e.clone());
         tokio::spawn(async move {
-            let _tx = tx; // the caller's connection stays open until the exit code is known
             let code = spawn_blocking(move || process.wait()).await.unwrap_or(255);
             let _ = tokio::time::timeout(Duration::from_secs(2), async { while output.join_next().await.is_some() {} }).await;
             *e2.state.lock().unwrap() = (false, Some(code), 0);
             n.container_event(&e2.container, "exec_die", json!({ "execID": e2.id, "exitCode": code.to_string() }));
+            drop(tx); // only now, so that the caller's connection stays open until the exit code is known
             // Kept for a while, because the CLI asks for the exit code afterwards.
             tokio::time::sleep(Duration::from_secs(300)).await;
             n.execs.lock().unwrap().remove(&e2.id);
@@ -499,7 +617,7 @@ impl Native {
         if !wants_upgrade {
             return Ok(streaming(raw_type(tty), Feed(rx).boxed_unsync()));
         }
-        tokio::spawn(connect(upgrade, rx, Some(stdin)));
+        tokio::spawn(connect(upgrade, rx, Some(stdin), true));
         Ok(switched(tty))
     }
 
@@ -513,7 +631,7 @@ impl Native {
             && f.any("health", |w| w == m.health["Status"].as_str().unwrap_or("none"))
             && f.any("volume", |w| m.mounts.iter().any(|v| v["Name"] == w || v["Destination"] == w))
             && f.any("ancestor", |w| m.image == w || self.image(w).is_ok_and(|i| i.id == m.image_id))
-            && f.any("network", |w| w == "nat" || w == NETWORK_ID)
+            && f.any("network", |w| if cfg!(windows) { w == "nat" || w == NETWORK_ID } else { m.nets.iter().any(|(k, n)| k == w || n["NetworkID"] == w) || m.host["NetworkMode"] == w })
             && f.any("exited", |w| !m.running && w == m.exit_code.to_string())
             && f.labels(&m.config["Labels"])
     }
@@ -543,6 +661,10 @@ impl Native {
                         && let Ok(v) = blocking(move || s.statistics()).await
                     {
                         out["read"] = json!(stamp(now()));
+                        if cfg!(target_os = "linux") {
+                            out.as_object_mut().unwrap().extend(v.as_object().cloned().unwrap_or_default());
+                            return out;
+                        }
                         out["cpu_stats"] = json!({ "cpu_usage": { "total_usage": v["Processor"]["TotalRuntime100ns"], "usage_in_kernelmode": v["Processor"]["RuntimeKernel100ns"], "usage_in_usermode": v["Processor"]["RuntimeUser100ns"] } });
                         out["memory_stats"] = json!({ "commitbytes": v["Memory"]["MemoryUsageCommitBytes"], "commitpeakbytes": v["Memory"]["MemoryUsageCommitPeakBytes"], "privateworkingset": v["Memory"]["MemoryUsagePrivateWorkingSetBytes"] });
                         out["storage_stats"] = json!({ "read_count_normalized": v["Storage"]["ReadCountNormalized"], "read_size_bytes": v["Storage"]["ReadSizeBytes"], "write_count_normalized": v["Storage"]["WriteCountNormalized"], "write_size_bytes": v["Storage"]["WriteSizeBytes"] });
@@ -633,22 +755,21 @@ impl Native {
         dirs.filter_map(|d| self.volume(&d.file_name().to_string_lossy()).ok()).collect()
     }
 
+    #[cfg(windows)]
     fn network(&self, name: &str) -> Value {
         let members: Map<String, Value> = self.list().iter().map(|c| (c.id.clone(), c.meta())).filter(|(_, m)| m.running && name == "nat" && m.host["NetworkMode"] != "none").map(|(id, m)| (id, json!({ "Name": m.name, "MacAddress": m.address.2, "IPv4Address": format!("{}/{}", m.address.0, m.address.3) }))).collect();
         json!({ "Name": name, "Id": if name == "nat" { NETWORK_ID } else { "none" }, "Driver": if name == "nat" { "nat" } else { "null" }, "Scope": "local", "Created": "0001-01-01T00:00:00Z", "EnableIPv6": false, "Internal": false, "Attachable": false, "Ingress": false, "IPAM": { "Driver": "windows", "Options": null, "Config": [] }, "Containers": members, "Options": {}, "Labels": {} })
     }
 
     fn layers_size(&self) -> u64 {
-        let used: HashSet<String> = self.images.lock().unwrap().iter().flat_map(|i| i.layers.clone()).collect();
-        used.iter().map(|l| self.layer_size(l)).sum()
+        self.layers_in_use().iter().map(|l| self.layer_size(l)).sum()
     }
 
     fn image_summary(&self, i: &Image, shared: bool) -> Value {
-        let created = i.config["created"].as_str().and_then(|t| humantime::parse_rfc3339(t).ok()).and_then(|t| Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs())).unwrap_or(0);
         let others: HashSet<String> = if shared { self.images.lock().unwrap().iter().filter(|o| o.id != i.id).flat_map(|o| o.layers.clone()).collect() } else { HashSet::new() };
         let common: i64 = if shared { i.layers.iter().filter(|l| others.contains(*l)).map(|l| self.layer_size(l) as i64).sum() } else { -1 };
         let users = if shared { self.list().iter().filter(|c| c.meta.lock().unwrap().image_id == i.id).count() as i64 } else { -1 };
-        json!({ "Id": i.id, "ParentId": "", "RepoTags": i.tags, "RepoDigests": i.digests, "Created": created, "Size": i.size, "VirtualSize": i.size, "SharedSize": common, "Containers": users, "Labels": i.config["config"]["Labels"] })
+        json!({ "Id": i.id, "ParentId": "", "RepoTags": i.tags, "RepoDigests": i.digests, "Created": created_at(i), "Size": i.size, "VirtualSize": i.size, "SharedSize": common, "Containers": users, "Labels": i.config["config"]["Labels"], "LastUsed": i.used / 1_000_000_000 })
     }
 
     fn usage(&self) -> Value {
@@ -661,9 +782,15 @@ impl Native {
         let containers: Vec<Value> = self.list().iter().map(|c| {
             let mut v = summary(c);
             v["SizeRw"] = json!(disk_size(c));
+            let m = c.meta();
+            v["LastUsed"] = json!(m.finished.max(m.created) / 1_000_000_000);
             v
         }).collect();
-        json!({ "LayersSize": self.layers_size(), "Images": images.iter().map(|i| self.image_summary(i, true)).collect::<Vec<_>>(), "Containers": containers, "Volumes": volumes, "BuildCache": [] })
+        #[cfg(windows)]
+        let cache: Vec<Value> = vec![];
+        #[cfg(target_os = "linux")]
+        let cache = self.cache_list();
+        json!({ "LayersSize": self.layers_size(), "Images": images.iter().map(|i| self.image_summary(i, true)).collect::<Vec<_>>(), "Containers": containers, "Volumes": volumes, "BuildCache": cache })
     }
 
     fn info(&self) -> Value {
@@ -671,19 +798,26 @@ impl Native {
         let count = |s: &str| list.iter().filter(|c| status(&c.meta()).0 == s).count();
         let (running, paused) = (count("running"), count("paused"));
         json!({ "ID": NETWORK_ID, "Containers": list.len(), "ContainersRunning": running, "ContainersPaused": paused, "ContainersStopped": list.len() - running - paused, "Images": self.images.lock().unwrap().len(),
-            "Driver": "windowsfilter", "DriverStatus": [["Windows", ""]], "Plugins": { "Volume": ["local"], "Network": ["nat"], "Authorization": null, "Log": ["json-file"] }, "NCPU": std::thread::available_parallelism().map_or(1, |n| n.get()), "MemTotal": platform::memory_total(),
-            "DockerRootDir": self.root, "Name": std::env::var("COMPUTERNAME").unwrap_or_default(), "ServerVersion": env!("CARGO_PKG_VERSION"), "OSType": "windows", "Architecture": "x86_64", "OperatingSystem": "BetterDocker on Windows", "KernelVersion": format!("10.0 {}", platform::build_number()), "OSVersion": format!("10.0.{}", platform::build_number()),
-            "Isolation": "process", "LoggingDriver": "json-file", "IndexServerAddress": "https://index.docker.io/v1/", "Swarm": { "LocalNodeState": "inactive" }, "LiveRestoreEnabled": false, "Warnings": null, "Labels": [], "SecurityOptions": [], "RegistryConfig": { "IndexConfigs": {}, "InsecureRegistryCIDRs": ["127.0.0.0/8"], "Mirrors": [] } })
+            "Driver": DRIVER, "DriverStatus": [["BetterDocker", env!("CARGO_PKG_VERSION")]], "Plugins": { "Volume": ["local"], "Network": [if cfg!(windows) { "nat" } else { "bridge" }], "Authorization": null, "Log": ["json-file"] }, "NCPU": std::thread::available_parallelism().map_or(1, |n| n.get()), "MemTotal": platform::memory_total(),
+            "DockerRootDir": self.root, "Name": platform::computer_name(), "ServerVersion": env!("CARGO_PKG_VERSION"), "SystemTime": stamp(now()), "OSType": OS, "Architecture": std::env::consts::ARCH, "OperatingSystem": if cfg!(windows) { "BetterDocker on Windows" } else { "BetterDocker on Linux" }, "KernelVersion": platform::kernel_version(), "OSVersion": platform::kernel_version(),
+            "Isolation": if cfg!(windows) { "process" } else { "" }, "CgroupDriver": if cfg!(windows) { "" } else { "cgroupfs" }, "CgroupVersion": if cfg!(windows) { "" } else { "2" }, "MemoryLimit": true, "SwapLimit": true, "CpuCfsPeriod": true, "CpuCfsQuota": true, "CPUShares": true, "CPUSet": true, "PidsLimit": true, "IPv4Forwarding": true, "InitBinary": "bd", "LoggingDriver": "json-file", "IndexServerAddress": "https://index.docker.io/v1/", "Swarm": { "LocalNodeState": "inactive" }, "LiveRestoreEnabled": false, "Warnings": null, "Labels": [], "SecurityOptions": [], "RegistryConfig": { "IndexConfigs": {}, "InsecureRegistryCIDRs": ["127.0.0.0/8"], "Mirrors": [] } })
     }
 }
 
 fn version() -> Value {
-    json!({ "Version": env!("CARGO_PKG_VERSION"), "ApiVersion": VERSION, "MinAPIVersion": "1.24", "Os": "windows", "Arch": "amd64", "KernelVersion": format!("10.0 {}", platform::build_number()), "GitCommit": "", "GoVersion": "none (Rust)", "BuildTime": "", "Platform": { "Name": "BetterDocker" },
-        "Components": [{ "Name": "Engine", "Version": env!("CARGO_PKG_VERSION"), "Details": { "ApiVersion": VERSION, "MinAPIVersion": "1.24", "Os": "windows", "Arch": "amd64", "GitCommit": "", "GoVersion": "none (Rust)" } }] })
+    json!({ "Version": env!("CARGO_PKG_VERSION"), "ApiVersion": VERSION, "MinAPIVersion": "1.24", "Os": OS, "Arch": ARCH, "KernelVersion": platform::kernel_version(), "GitCommit": "", "GoVersion": "none (Rust)", "BuildTime": "", "Platform": { "Name": "BetterDocker" },
+        "Components": [{ "Name": "Engine", "Version": env!("CARGO_PKG_VERSION"), "Details": { "ApiVersion": VERSION, "MinAPIVersion": "1.24", "Os": OS, "Arch": ARCH, "GitCommit": "", "GoVersion": "none (Rust)" } }] })
+}
+
+fn login_in(req: &Request<Incoming>) -> Api<String> {
+    match req.headers().get("X-Registry-Auth").and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty()) {
+        Some(v) => login(&serde_json::from_slice(&registry::base64_decode(v)?).unwrap_or_default()),
+        None => Ok(String::new()),
+    }
 }
 
 /// "user:password" in base64, from what the docker CLI sends.
-fn login(v: &Value) -> Api<String> {
+pub fn login(v: &Value) -> Api<String> {
     let (user, password) = (v["username"].as_str().unwrap_or(""), v["password"].as_str().unwrap_or(""));
     if v["identitytoken"].as_str().is_some_and(|t| !t.is_empty()) {
         return Err(bad("sign in with a user name and an access token: bd login -u NAME"));
@@ -692,14 +826,14 @@ fn login(v: &Value) -> Api<String> {
 }
 
 fn seconds(t: &str, c: &Container) -> u64 {
-    t.parse::<i64>().ok().map(|t| if t < 0 { 86_400 } else { t as u64 }).or_else(|| c.meta().config["StopTimeout"].as_u64()).unwrap_or(10)
+    t.parse::<i64>().ok().map(|t| if t < 0 { 86_400 } else { t as u64 }).unwrap_or_else(|| c.stop_time())
 }
 
 fn disk_size(c: &Container) -> u64 {
-    std::fs::metadata(c.disk().join("sandbox.vhdx")).map_or(0, |m| m.len())
+    layer::disk_size(&c.disk())
 }
 
-fn folder_size(dir: &Path) -> u64 {
+pub fn folder_size(dir: &Path) -> u64 {
     let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
     entries.filter_map(|e| Some((e.path(), e.metadata().ok()?))).map(|(p, m)| if m.is_dir() { folder_size(&p) } else { m.len() }).sum()
 }
@@ -729,7 +863,7 @@ fn summary(c: &Container) -> Value {
 fn details(c: &Container) -> Value {
     let m = c.meta();
     let args = arguments(&m.config);
-    let mut state = json!({ "Status": status(&m).0, "Running": m.running, "Paused": m.paused, "Restarting": false, "OOMKilled": false, "Dead": false, "Pid": m.pid, "ExitCode": m.exit_code, "Error": m.error, "StartedAt": stamp(m.started), "FinishedAt": stamp(m.finished) });
+    let mut state = json!({ "Status": status(&m).0, "Running": m.running, "Paused": m.paused, "Restarting": false, "OOMKilled": m.starved, "Dead": false, "Pid": m.pid, "ExitCode": m.exit_code, "Error": m.error, "StartedAt": stamp(m.started), "FinishedAt": stamp(m.finished) });
     if !m.health.is_null() {
         state["Health"] = m.health.clone();
     }
@@ -747,18 +881,25 @@ fn details(c: &Container) -> Value {
         }
     }
     let networks = network(&m);
+    // The old single fields only ever described the default network.
+    let main = &networks[if cfg!(windows) { "nat" } else { "bridge" }];
     let mut config = m.config.clone();
     if config["Hostname"].as_str().unwrap_or("").is_empty() {
         config["Hostname"] = json!(c.id[..12]);
     }
-    json!({ "Id": c.id, "Created": stamp(m.created), "Path": args.first(), "Args": args.get(1..), "State": state, "Image": m.image_id, "Name": format!("/{}", m.name), "RestartCount": m.restarts, "Driver": "windowsfilter", "Platform": "windows", "LogPath": "", "MountLabel": "", "ProcessLabel": "", "ExecIDs": null,
-        "HostConfig": m.host, "GraphDriver": { "Name": "windowsfilter", "Data": { "dir": c.disk() } }, "Mounts": m.mounts, "Config": config,
-        "NetworkSettings": { "Ports": ports, "IPAddress": networks["nat"]["IPAddress"], "Gateway": networks["nat"]["Gateway"], "MacAddress": networks["nat"]["MacAddress"], "Networks": networks } })
+    json!({ "Id": c.id, "Created": stamp(m.created), "Path": args.first(), "Args": args.get(1..), "State": state, "Image": m.image_id, "Name": format!("/{}", m.name), "RestartCount": m.restarts, "Driver": DRIVER, "Platform": OS, "LogPath": "", "MountLabel": "", "ProcessLabel": "", "ExecIDs": null,
+        "HostConfig": m.host, "GraphDriver": { "Name": DRIVER, "Data": { "dir": c.disk() } }, "Mounts": m.mounts, "Config": config,
+        "NetworkSettings": { "Ports": ports, "IPAddress": main["IPAddress"], "Gateway": main["Gateway"], "MacAddress": main["MacAddress"], "Networks": networks } })
+}
+
+/// When the image was built, in seconds.
+fn created_at(i: &Image) -> i64 {
+    i.config["created"].as_str().and_then(|t| humantime::parse_rfc3339(t).ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |t| t.as_secs() as i64)
 }
 
 fn image_details(i: &Image) -> Value {
     json!({ "Id": i.id, "RepoTags": i.tags, "RepoDigests": i.digests, "Parent": "", "Comment": "", "Created": i.config["created"], "Author": "", "Config": i.config["config"], "Architecture": i.config["architecture"], "Os": i.config["os"], "OsVersion": i.config["os.version"], "Size": i.size, "VirtualSize": i.size,
-        "GraphDriver": { "Name": "windowsfilter", "Data": {} }, "RootFS": { "Type": "layers", "Layers": i.config["rootfs"]["diff_ids"] }, "Metadata": { "LastTagTime": "0001-01-01T00:00:00Z" } })
+        "GraphDriver": { "Name": DRIVER, "Data": {} }, "RootFS": { "Type": "layers", "Layers": i.config["rootfs"]["diff_ids"] }, "Metadata": { "LastTagTime": "0001-01-01T00:00:00Z" } })
 }
 
 async fn resize(p: Option<Arc<Process>>, h: u64, w: u64) -> Api<Response<Body>> {
@@ -791,19 +932,19 @@ fn wait(c: &Arc<Container>, condition: &str) -> Response<Body> {
 }
 
 #[derive(Default)]
-struct Wanted {
-    stdout: bool,
-    stderr: bool,
-    follow: bool,
+pub struct Wanted {
+    pub stdout: bool,
+    pub stderr: bool,
+    pub follow: bool,
     /// Only what comes from now on, and wait for the start if it is not running yet.
-    live: bool,
-    times: bool,
-    tail: Option<usize>,
-    since: Option<i64>,
-    until: Option<i64>,
+    pub live: bool,
+    pub times: bool,
+    pub tail: Option<usize>,
+    pub since: Option<i64>,
+    pub until: Option<i64>,
 }
 
-async fn follow(c: Arc<Container>, want: Wanted, tx: mpsc::Sender<Bytes>) {
+pub async fn follow(c: Arc<Container>, want: Wanted, tx: mpsc::Sender<Bytes>) {
     let (tty, mut life, mut changed) = (c.tty(), c.life.subscribe(), c.log.changed.subscribe());
     let exits = life.borrow().exits;
     let waits = want.follow && (want.live || c.running());
@@ -860,16 +1001,16 @@ fn switched(tty: bool) -> Response<Body> {
     Response::builder().status(StatusCode::SWITCHING_PROTOCOLS).header(header::CONNECTION, "Upgrade").header(header::UPGRADE, "tcp").header(header::CONTENT_TYPE, raw_type(tty)).body(empty()).unwrap()
 }
 
-fn hijack(mut req: Request<Incoming>, output: mpsc::Receiver<Bytes>, stdin: Option<mpsc::Sender<Bytes>>, tty: bool) -> Response<Body> {
+fn hijack(mut req: Request<Incoming>, output: mpsc::Receiver<Bytes>, stdin: Option<mpsc::Sender<Bytes>>, ends: bool, tty: bool) -> Response<Body> {
     if !req.headers().contains_key(header::UPGRADE) {
         return streaming(raw_type(tty), Feed(output).boxed_unsync());
     }
-    tokio::spawn(connect(hyper::upgrade::on(&mut req), output, stdin));
+    tokio::spawn(connect(hyper::upgrade::on(&mut req), output, stdin, ends));
     switched(tty)
 }
 
 /// Joins a raw connection with a process: its output one way, input the other.
-async fn connect(upgrade: hyper::upgrade::OnUpgrade, mut output: mpsc::Receiver<Bytes>, stdin: Option<mpsc::Sender<Bytes>>) {
+async fn connect(upgrade: hyper::upgrade::OnUpgrade, mut output: mpsc::Receiver<Bytes>, stdin: Option<mpsc::Sender<Bytes>>, ends: bool) {
     let Ok(io) = upgrade.await else { return };
     let (mut from, mut to) = tokio::io::split(TokioIo::new(io));
     let input = async {
@@ -879,6 +1020,9 @@ async fn connect(upgrade: hyper::upgrade::OnUpgrade, mut output: mpsc::Receiver<
             let Some(stdin) = &stdin else {
                 if n == 0 { break } else { continue }
             };
+            if n == 0 && !ends {
+                break;
+            }
             if stdin.send(buf.into()).await.is_err() || n == 0 {
                 break; // the empty message passed on the end of the input
             }

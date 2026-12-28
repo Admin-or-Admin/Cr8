@@ -518,6 +518,10 @@ pub fn mount(dir: &Path, parents: &[PathBuf]) -> Res<String> {
     }
 }
 
+pub fn disk_size(dir: &Path) -> u64 {
+    std::fs::metadata(dir.join("sandbox.vhdx")).map_or(0, |m| m.len())
+}
+
 pub fn unmount(dir: &Path) {
     let (id, info) = (wide(dir), driver());
     // SAFETY: strings are NUL-terminated. Both calls fail harmlessly if the layer is not mounted.

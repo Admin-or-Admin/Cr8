@@ -18,9 +18,11 @@ serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["rt", "net", "process", "signal", "io-util", "io-std", "time", "sync", "macros", "fs"] }
 
-[target.'cfg(windows)'.dependencies]
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 tar = { version = "0.4", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
 windows-service = "0.8"
 windows-sys = { version = "0.61", features = [
   "Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Networking_WinHttp", "Win32_System_HostComputeNetwork",
@@ -40,6 +42,11 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# The work that takes time: unpacking and checking layers.
+[profile.release.package]
+zlib-rs.opt-level = 3
+sha2.opt-level = 3
 
 [profile.dev.package."*"]
 opt-level = 3

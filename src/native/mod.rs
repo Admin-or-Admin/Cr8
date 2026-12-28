@@ -1,20 +1,51 @@
-//! BetterDocker's own engine for Windows containers. No virtual machine and no Docker code:
-//! images come straight from the registry, and Windows itself isolates the processes.
+//! BetterDocker's own engine. No virtual machine and no Docker code: images come straight from the registry,
+//! and the system itself isolates the processes. Windows runs Windows containers, Linux runs Linux containers.
 //! `api.rs` answers in the Docker Engine format, so docker, compose and the window all work with it.
+//! What differs between the systems has the same names on both: `run`, `layer`, `net` and `web`.
 mod api;
-mod hcs;
+#[cfg_attr(target_os = "linux", path = "linux/layer.rs")]
 mod layer;
 mod log;
+#[cfg_attr(target_os = "linux", path = "linux/net.rs")]
 mod net;
 mod registry;
+#[cfg_attr(windows, path = "hcs.rs")]
+#[cfg_attr(target_os = "linux", path = "linux/run.rs")]
+mod run;
+#[cfg_attr(target_os = "linux", path = "linux/web.rs")]
+mod web;
 
+#[cfg(target_os = "linux")]
+#[path = "linux/build.rs"]
+mod build;
+#[cfg(target_os = "linux")]
+#[path = "linux/child.rs"]
+mod child;
+#[cfg(target_os = "linux")]
+#[path = "linux/images.rs"]
+mod images;
+#[cfg(target_os = "linux")]
+#[path = "linux/netlink.rs"]
+mod netlink;
+#[cfg(target_os = "linux")]
+#[path = "linux/setup.rs"]
+mod setup;
+#[cfg(target_os = "linux")]
+#[path = "linux/sys.rs"]
+mod sys;
+
+#[cfg(windows)]
 pub use net::remove_network;
+#[cfg(target_os = "linux")]
+pub use run::container_main;
+#[cfg(target_os = "linux")]
+pub use web::fetch_main;
 
 use crate::{Res, platform};
-use hcs::{Process, Spec, System};
 use hyper::{StatusCode, body::Bytes};
 use log::Log;
 use registry::{Ref, Registry, hex};
+use run::{Process, Spec, System};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -23,13 +54,12 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     },
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::windows::named_pipe::NamedPipeClient,
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     sync::{OwnedMutexGuard, broadcast, mpsc, watch},
     task::{AbortHandle, spawn_blocking},
 };
@@ -74,7 +104,7 @@ fn conflict(e: impl ToString) -> Fail {
     Fail(StatusCode::CONFLICT, e.to_string())
 }
 
-/// Runs a slow Windows call without holding up everything else.
+/// Runs a slow system call without holding up everything else.
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Res<T> + Send + 'static) -> Res<T> {
     spawn_blocking(f).await?
 }
@@ -95,6 +125,9 @@ struct Image {
     size: u64,
     tags: Vec<String>,
     digests: Vec<String>,
+    /// When a container last started or ended with it, or when it arrived. At most an hour behind.
+    #[serde(default = "now")]
+    used: i64,
 }
 
 /// What is remembered about a container across restarts.
@@ -117,12 +150,18 @@ struct Meta {
     finished: i64,
     exit_code: i64,
     error: String,
+    /// The system ended it because it used too much memory.
+    starved: bool,
     restarts: u64,
     /// Stopped on purpose, so a restart policy leaves it alone.
     stopped: bool,
     health: Value,
     address: (String, String, String, u64),
+    /// Linux: the networks it belongs to, with its addresses there while it runs.
+    nets: Map<String, Value>,
     pid: u32,
+    /// Its folders were changed, so new volumes get the image's files at the next start.
+    fill: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -178,6 +217,10 @@ impl Container {
     fn tty(&self) -> bool {
         self.meta.lock().unwrap().config["Tty"] == true
     }
+    /// How long it gets to end by itself, in seconds.
+    fn stop_time(&self) -> u64 {
+        self.meta.lock().unwrap().config["StopTimeout"].as_u64().unwrap_or(10)
+    }
     fn disk(&self) -> PathBuf {
         self.dir.join("disk")
     }
@@ -201,6 +244,10 @@ pub struct Native {
     pulling: tokio::sync::Mutex<()>,
     /// Set while the engine shuts down, so nothing is restarted.
     closing: AtomicBool,
+    #[cfg(target_os = "linux")]
+    nets: net::Nets,
+    #[cfg(target_os = "linux")]
+    cache: build::Cache,
 }
 
 fn new_id() -> Res<String> {
@@ -209,12 +256,16 @@ fn new_id() -> Res<String> {
 
 impl Native {
     pub fn open(root: PathBuf) -> Res<Arc<Self>> {
+        #[cfg(target_os = "linux")]
+        setup::prepare(&root)?;
         // Loading these first gives a readable error instead of a crash on the first call.
+        #[cfg(windows)]
         for dll in ["vmcompute.dll", "computecore.dll", "computenetwork.dll"] {
             if !platform::system_library_exists(dll) {
                 return Err("Windows' container support is off. Run bd install, then restart Windows.".into());
             }
         }
+        #[cfg(windows)]
         layer::enable_privileges()?;
         for d in ["layers", "containers", "volumes", "downloads"] {
             std::fs::create_dir_all(root.join(d))?;
@@ -232,6 +283,7 @@ impl Native {
             let (dir, id) = (f.path(), f.file_name().to_string_lossy().into_owned());
             // Whatever a crash left behind is released before anything starts.
             layer::unmount(&dir.join("disk"));
+            #[cfg(windows)]
             net::disconnect(&id);
             match read(dir.join("container.json")).and_then(|b| serde_json::from_slice::<Meta>(&b).ok()) {
                 Some(meta) => containers.push(Container::new(id, dir, meta)),
@@ -242,7 +294,9 @@ impl Native {
             }
         }
         containers.sort_by_key(|c| c.meta.lock().unwrap().created);
-        let n = Arc::new(Native { root, containers: Mutex::new(containers), images: Mutex::new(images), execs: Default::default(), past: Default::default(), events: broadcast::channel(256).0, pulling: Default::default(), closing: AtomicBool::new(false) });
+        #[cfg(target_os = "linux")]
+        let nets = net::Nets::open(&root)?;
+        let n = Arc::new(Native { #[cfg(target_os = "linux")] nets, #[cfg(target_os = "linux")] cache: build::Cache::open(&root), root, containers: Mutex::new(containers), images: Mutex::new(images), execs: Default::default(), past: Default::default(), events: broadcast::channel(256).0, pulling: Default::default(), closing: AtomicBool::new(false) });
         for c in n.list() {
             let was_running = c.running();
             if was_running {
@@ -278,6 +332,18 @@ impl Native {
             all.spawn(async move { n.halt(&c, 10).await });
         }
         while all.join_next().await.is_some() {}
+        #[cfg(target_os = "linux")]
+        self.nets.clear();
+    }
+
+    #[cfg(windows)]
+    fn leave_networks(&self, id: &str) {
+        net::disconnect(id);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn leave_networks(&self, id: &str) {
+        self.nets.leave(id, None);
     }
 
     fn list(&self) -> Vec<Arc<Container>> {
@@ -338,11 +404,20 @@ impl Native {
         found.cloned().ok_or_else(|| missing(format!("No such image: {key}")))
     }
 
+    /// Notes that an image is in use now. Written at most once an hour, because this happens with every start.
+    fn touch_image(&self, id: &str) {
+        let hour = 3600 * 1_000_000_000;
+        let stale = self.images.lock().unwrap().iter_mut().find(|i| i.id == id && now() - i.used > hour).map(|i| i.used = now()).is_some();
+        if stale && let Err(e) = self.save_images() {
+            eprintln!("saving the images: {e}");
+        }
+    }
+
     fn layer_dir(&self, chain: &str) -> PathBuf {
         self.root.join("layers").join(chain)
     }
 
-    /// Nearest layer first, which is the order Windows wants.
+    /// Nearest layer first, which is the order both systems want.
     fn layer_dirs(&self, layers: &[String]) -> Vec<PathBuf> {
         layers.iter().rev().map(|l| self.layer_dir(l)).collect()
     }
@@ -359,14 +434,24 @@ impl Native {
         tell(json!({ "status": format!("Pulling from {}", name.repo), "id": name.tag }));
         let mut reg = Registry::new(name, login);
         let (mut manifest, digest) = reg.manifest(&name.tag)?;
+        let have = |chain: &String| self.root.join("layers").join(format!("{chain}.json")).exists();
+        let same = |i: &&Image| i.digests.iter().any(|d| d.ends_with(&format!("@{digest}"))) && i.layers.iter().all(have);
+        let known = self.images.lock().unwrap().iter().find(same).cloned();
+        if let Some(i) = known {
+            // The digest stands for everything below it, so there is nothing more to ask.
+            return self.pulled(name, &digest, i, true, &tell);
+        }
         if let Some(list) = manifest["manifests"].as_array() {
+            #[cfg(windows)]
             let best = choose(list, platform::build_number())?;
+            #[cfg(target_os = "linux")]
+            let best = choose(list, ARCH)?;
             manifest = reg.manifest(&best)?.0;
         }
         let id = manifest["config"]["digest"].as_str().ok_or("this image has no configuration")?.to_owned();
         let config = reg.config(&id)?;
-        if config["os"] != "windows" {
-            return Err(format!("{} is made for {}, and this engine runs Windows images only", name.full(), config["os"].as_str().unwrap_or("another system")).into());
+        if config["os"] != OS || cfg!(target_os = "linux") && config["architecture"] != ARCH {
+            return Err(format!("{} is made for {} on {}, and this engine only runs images for {OS} on {ARCH}", name.full(), config["os"].as_str().unwrap_or("another system"), config["architecture"].as_str().unwrap_or("another processor")).into());
         }
         let layers = manifest["layers"].as_array().ok_or("this image has no layers")?.clone();
         let diffs: Vec<String> = config["rootfs"]["diff_ids"].as_array().into_iter().flatten().filter_map(|d| d.as_str().map(str::to_owned)).collect();
@@ -378,66 +463,93 @@ impl Native {
         let chains = chain_ids(&diffs);
 
         let short = |l: &Value| l["digest"].as_str().unwrap_or("").trim_start_matches("sha256:").get(..12).unwrap_or("").to_owned();
-        let have = |chain: &str| self.root.join("layers").join(format!("{chain}.json")).exists();
         let stop = AtomicBool::new(false);
         let complete = chains.iter().all(|c| have(c)) && self.images.lock().unwrap().iter().any(|i| i.id == id);
-        let result = std::thread::scope(|scope| -> Res<()> {
-            let mut downloads = Vec::new();
-            for (l, chain) in layers.iter().zip(&chains) {
-                let label = short(l);
-                if have(chain) {
-                    tell(json!({ "status": "Already exists", "progressDetail": {}, "id": label }));
-                    downloads.push(None);
-                    continue;
+        let download = |i: usize| -> Res<std::fs::File> {
+            let (l, label) = (&layers[i], short(&layers[i]));
+            let total = l["size"].as_u64().unwrap_or(0);
+            let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(self.root.join("downloads").join(&chains[i]))?;
+            let mut last = Instant::now();
+            reg.clone().layer(l, &mut f, |done| {
+                if last.elapsed() < Duration::from_millis(100) && done != total {
+                    return !stop.load(SeqCst);
                 }
-                let (stop, tell, path) = (&stop, &tell, self.root.join("downloads").join(chain));
-                let mut reg = reg.clone();
-                downloads.push(Some(scope.spawn(move || -> Res<std::fs::File> {
-                    let total = l["size"].as_u64().unwrap_or(0);
-                    let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path)?;
-                    let mut last = Instant::now();
-                    reg.layer(l, &mut f, |done| {
-                        if last.elapsed() < Duration::from_millis(100) && done != total {
-                            return !stop.load(SeqCst);
-                        }
-                        last = Instant::now();
-                        tell(json!({ "status": "Downloading", "progressDetail": { "current": done, "total": total }, "progress": bar(done, total), "id": label })) && !stop.load(SeqCst)
-                    })?;
-                    tell(json!({ "status": "Download complete", "progressDetail": {}, "id": label }));
-                    Ok(f)
-                })));
+                last = Instant::now();
+                tell(json!({ "status": "Downloading", "progressDetail": { "current": done, "total": total }, "progress": bar(done, total), "id": label })) && !stop.load(SeqCst)
+            })?;
+            tell(json!({ "status": "Download complete", "progressDetail": {}, "id": label }));
+            Ok(f)
+        };
+        let unpack = |i: usize, file: std::fs::File| -> Res<()> {
+            let (label, dir) = (short(&layers[i]), self.layer_dir(&chains[i]));
+            let total = file.metadata()?.len();
+            layer::remove_tree(&dir)?; // a half-finished one from an interrupted download
+            let mut last = Instant::now();
+            let size = layer::import(file, &dir, &self.layer_dirs(&chains[..i]), &diffs[i], |done| {
+                if last.elapsed() < Duration::from_millis(100) {
+                    return !stop.load(SeqCst);
+                }
+                last = Instant::now();
+                tell(json!({ "status": "Extracting", "progressDetail": { "current": done, "total": total }, "progress": bar(done, total), "id": label })) && !stop.load(SeqCst)
+            });
+            let _ = std::fs::remove_file(self.root.join("downloads").join(&chains[i]));
+            if size.is_err() {
+                let _ = layer::remove_tree(&dir);
             }
-            let unpack = || -> Res<()> {
-                for (i, job) in downloads.into_iter().enumerate() {
-                    let Some(job) = job else { continue };
-                    let (label, dir) = (short(&layers[i]), self.layer_dir(&chains[i]));
-                    let file = job.join().map_err(|_| "a download failed unexpectedly")?.map_err(|e| format!("layer {label}: {e}"))?;
-                    let total = file.metadata()?.len();
-                    layer::remove_tree(&dir)?; // a half-finished one from an interrupted download
-                    let mut last = Instant::now();
-                    let size = layer::import(file, &dir, &self.layer_dirs(&chains[..i]), &diffs[i], |done| {
-                        if last.elapsed() < Duration::from_millis(100) {
-                            return true;
+            save(&self.root.join("layers").join(format!("{}.json", chains[i])), &json!({ "size": size? }))?;
+            tell(json!({ "status": "Pull complete", "progressDetail": {}, "id": label }));
+            Ok(())
+        };
+        let mut missing = vec![];
+        for (i, chain) in chains.iter().enumerate() {
+            if have(chain) {
+                tell(json!({ "status": "Already exists", "progressDetail": {}, "id": short(&layers[i]) }));
+            } else {
+                missing.push(i);
+            }
+        }
+        let (layers, next) = (&layers, AtomicUsize::new(0));
+        let (tx, finished) = std::sync::mpsc::channel();
+        let result = std::thread::scope(|scope| -> Res<()> {
+            for _ in 0..missing.len().min(4) {
+                let (next, missing, download, unpack, tx) = (&next, &missing, &download, &unpack, tx.clone());
+                scope.spawn(move || {
+                    while let Some(&i) = missing.get(next.fetch_add(1, SeqCst)) {
+                        // Linux layers do not depend on each other, so each is unpacked as soon as it is here.
+                        let file = download(i).and_then(|f| if cfg!(windows) { Ok(Some(f)) } else { unpack(i, f).map(|()| None) });
+                        if tx.send((i, file.map_err(|e| format!("layer {}: {e}", short(&layers[i]))))).is_err() {
+                            return;
                         }
-                        last = Instant::now();
-                        tell(json!({ "status": "Extracting", "progressDetail": { "current": done, "total": total }, "progress": bar(done, total), "id": label }))
-                    });
-                    let _ = std::fs::remove_file(self.root.join("downloads").join(&chains[i]));
-                    if size.is_err() {
-                        let _ = layer::remove_tree(&dir);
                     }
-                    save(&self.root.join("layers").join(format!("{}.json", chains[i])), &json!({ "size": size? }))?;
-                    tell(json!({ "status": "Pull complete", "progressDetail": {}, "id": label }));
+                });
+            }
+            drop(tx);
+            let work = || -> Res<()> {
+                let (mut order, mut waiting) = (missing.iter().peekable(), HashMap::new());
+                while let Ok((i, file)) = finished.recv() {
+                    waiting.insert(i, file?);
+                    while let Some(file) = order.peek().and_then(|i| waiting.remove(i)) {
+                        let i = *order.next().unwrap();
+                        file.map_or(Ok(()), |f| unpack(i, f))?;
+                    }
                 }
-                Ok(())
+                if order.peek().is_some() { Err("a download failed unexpectedly".into()) } else { Ok(()) }
             };
-            let r = unpack();
-            stop.store(true, SeqCst);
+            let r = work();
+            if r.is_err() {
+                stop.store(true, SeqCst);
+                next.store(usize::MAX / 2, SeqCst);
+            }
             r
         });
         result?;
 
         let size = chains.iter().map(|c| self.layer_size(c)).sum();
+        self.pulled(name, &digest, Image { id, config, layers: chains, size, tags: vec![], digests: vec![], used: now() }, complete, &tell)
+    }
+
+    /// Gives an image that is complete its name.
+    fn pulled(&self, name: &Ref, digest: &str, image: Image, complete: bool, tell: &dyn Fn(Value) -> bool) -> Res<()> {
         let by_digest = format!("{}@{digest}", name.name());
         {
             let mut images = self.images.lock().unwrap();
@@ -445,14 +557,15 @@ impl Native {
             for i in images.iter_mut() {
                 i.tags.retain(|t| Some(t) != tag.as_ref());
             }
-            match images.iter_mut().find(|i| i.id == id) {
-                Some(i) => {
-                    i.tags.extend(tag);
-                    if !i.digests.contains(&by_digest) {
-                        i.digests.push(by_digest);
-                    }
-                }
-                None => images.push(Image { id: id.clone(), config, layers: chains, size, tags: tag.into_iter().collect(), digests: vec![by_digest] }),
+            let at = images.iter().position(|i| i.id == image.id).unwrap_or(images.len());
+            if at == images.len() {
+                images.push(image);
+            }
+            let i = &mut images[at];
+            i.tags.extend(tag);
+            i.used = now();
+            if !i.digests.contains(&by_digest) {
+                i.digests.push(by_digest);
             }
         }
         self.save_images()?;
@@ -465,6 +578,15 @@ impl Native {
     fn layer_size(&self, chain: &str) -> u64 {
         let raw = std::fs::read(self.root.join("layers").join(format!("{chain}.json"))).unwrap_or_default();
         serde_json::from_slice::<Value>(&raw).ok().and_then(|v| v["size"].as_u64()).unwrap_or(0)
+    }
+
+    /// Layers of images, and on Linux also those kept for the next build.
+    fn layers_in_use(&self) -> HashSet<String> {
+        #[allow(unused_mut)]
+        let mut used: HashSet<String> = self.images.lock().unwrap().iter().flat_map(|i| i.layers.clone()).collect();
+        #[cfg(target_os = "linux")]
+        used.extend(self.cached_layers());
+        used
     }
 
     async fn remove_image(self: &Arc<Self>, key: &str, force: bool) -> Api<Vec<Value>> {
@@ -490,19 +612,23 @@ impl Native {
         self.save_images()?;
         out.extend(image.tags.iter().chain(&image.digests).map(|t| json!({ "Untagged": t })));
         out.push(json!({ "Deleted": image.id }));
-        let used: HashSet<String> = self.images.lock().unwrap().iter().flat_map(|i| i.layers.clone()).collect();
+        let used = self.layers_in_use();
         for l in image.layers.iter().rev().filter(|l| !used.contains(*l)) {
-            let (dir, note) = (self.layer_dir(l), self.root.join("layers").join(format!("{l}.json")));
-            // The note goes first: without it a half-deleted layer is never used again.
-            blocking(move || {
-                std::fs::remove_file(note)?;
-                layer::remove_tree(&dir)
-            })
-            .await?;
+            self.delete_layer(l).await?;
             out.push(json!({ "Deleted": format!("sha256:{l}") }));
         }
         self.event("image", "delete", &image.id, json!({ "name": image.tags.first() }));
         Ok(out)
+    }
+
+    async fn delete_layer(&self, l: &str) -> Res<()> {
+        let (dir, note) = (self.layer_dir(l), self.root.join("layers").join(format!("{l}.json")));
+        // The note goes first: without it a half-deleted layer is never used again.
+        blocking(move || {
+            std::fs::remove_file(note)?;
+            layer::remove_tree(&dir)
+        })
+        .await
     }
 
     // ---- Volumes ----
@@ -553,39 +679,40 @@ impl Native {
         }
         let mut host = body["HostConfig"].as_object().cloned().unwrap_or_default();
         host.entry("RestartPolicy").or_insert(json!({ "Name": "no", "MaximumRetryCount": 0 }));
+        #[cfg(windows)]
         host.insert("Isolation".into(), json!("process"));
         let host = Value::Object(host);
+        #[cfg(target_os = "linux")]
+        let nets = {
+            setup::check(&host)?;
+            self.wanted_networks(&body)?
+        };
+        #[cfg(windows)]
+        let nets = Map::new();
+        #[cfg(windows)]
         if body["HostConfig"]["Isolation"] == "hyperv" {
             return Err(bad("BetterDocker does not use virtual machines, so --isolation=hyperv is not available"));
         }
+        #[cfg(windows)]
         match host["NetworkMode"].as_str().unwrap_or("") {
             "" | "default" | "nat" | "bridge" | "none" => {}
             other => return Err(missing(format!("network {other} not found. BetterDocker's Windows engine has one network, nat"))),
         }
-        let ports = wanted_ports(&config, &host)?;
+        let ports = if shares_network(&host) { vec![] } else { wanted_ports(&config, &host)? };
 
         let id = new_id()?;
         let name = name.trim_start_matches('/');
         let name = if name.is_empty() { self.free_name()? } else { name.to_owned() };
         self.check_name(&name)?;
-        let mut mounts = Vec::new();
-        for spec in wanted_mounts(&config, &host)? {
-            mounts.push(match spec {
-                Mount { source: None, target, .. } => {
-                    let v = self.make_volume(&new_id()?, &json!({ "com.docker.volume.anonymous": "" }))?;
-                    json!({ "Type": "volume", "Name": v["Name"], "Source": v["Mountpoint"], "Destination": target, "Driver": "local", "Mode": "", "RW": true, "Propagation": "" })
+        let mut mounts = self.make_mounts(&config, &host, &[])?;
+        for from in strings(&host["VolumesFrom"]) {
+            let (from, mode) = from.split_once(':').unwrap_or((&from, ""));
+            for mut m in self.find(from)?.meta().mounts {
+                if !mounts.iter().any(|o: &Value| o["Destination"] == m["Destination"]) {
+                    m["RW"] = json!(m["RW"] == true && mode != "ro");
+                    mounts.push(m);
                 }
-                Mount { source: Some(s), target, read_only } if s.contains(['\\', '/', ':']) => {
-                    if !Path::new(&s).is_absolute() || !Path::new(&s).exists() {
-                        return Err(bad(format!("invalid mount config for type \"bind\": bind source path does not exist: {s}")));
-                    }
-                    json!({ "Type": "bind", "Source": s, "Destination": target, "Mode": if read_only { "ro" } else { "" }, "RW": !read_only, "Propagation": "" })
-                }
-                Mount { source: Some(s), target, read_only } => {
-                    let v = self.make_volume(&s, &Value::Null)?;
-                    json!({ "Type": "volume", "Name": s, "Source": v["Mountpoint"], "Destination": target, "Driver": "local", "Mode": "", "RW": !read_only, "Propagation": "" })
-                }
-            });
+            }
         }
         let dir = self.root.join("containers").join(&id);
         std::fs::create_dir(&dir)?;
@@ -594,7 +721,7 @@ impl Native {
             let _ = std::fs::remove_dir_all(&dir);
             return Err(e.into());
         }
-        let c = Container::new(id, dir, Meta { name: name.clone(), created: now(), image: key, image_id: image.id, layers: image.layers, config, host, mounts, ports, ..Default::default() });
+        let c = Container::new(id, dir, Meta { name: name.clone(), created: now(), image: key, image_id: image.id, layers: image.layers, config, host, mounts, ports, nets, ..Default::default() });
         {
             let mut all = self.containers.lock().unwrap();
             // Someone may have taken the name while the disk was made.
@@ -608,8 +735,98 @@ impl Native {
             self.check_name(&name)?;
         }
         c.change(|_| {});
+        self.touch_image(&c.meta().image_id);
         self.container_event(&c, "create", Value::Null);
         Ok(c)
+    }
+
+    /// Turns the folders and volumes that are wanted into real ones. `old`: what the container had before.
+    fn make_mounts(&self, config: &Value, host: &Value, old: &[Value]) -> Api<Vec<Value>> {
+        let mut mounts = Vec::new();
+        for spec in wanted_mounts(config, host)? {
+            // A volume without a name can only be told apart by its place, and its data must stay.
+            let same = |m: &&Value| m["Destination"] == spec.target && spec.source.is_none() && m["Type"] == "volume";
+            if let Some(m) = old.iter().find(same) {
+                mounts.push(m.clone());
+                continue;
+            }
+            mounts.push(match spec {
+                Mount { source: None, target, .. } => {
+                    let v = self.make_volume(&new_id()?, &json!({ "com.docker.volume.anonymous": "" }))?;
+                    json!({ "Type": "volume", "Name": v["Name"], "Source": v["Mountpoint"], "Destination": target, "Driver": "local", "Mode": "", "RW": true, "Propagation": "" })
+                }
+                Mount { source: Some(s), target, read_only, mode, create, propagation } if s.contains(['\\', '/', ':']) => {
+                    if create && Path::new(&s).is_absolute() && !Path::new(&s).exists() {
+                        #[cfg(target_os = "linux")]
+                        setup::make_folder(Path::new(&s))?;
+                        #[cfg(windows)]
+                        std::fs::create_dir_all(&s)?;
+                    }
+                    if !Path::new(&s).is_absolute() || !Path::new(&s).exists() {
+                        return Err(bad(format!("invalid mount config for type \"bind\": bind source path does not exist: {s}")));
+                    }
+                    json!({ "Type": "bind", "Source": s, "Destination": target, "Mode": mode, "RW": !read_only, "Propagation": propagation })
+                }
+                Mount { source: Some(s), target, read_only, mode, .. } => {
+                    let v = self.make_volume(&s, &Value::Null)?;
+                    json!({ "Type": "volume", "Name": s, "Source": v["Mountpoint"], "Destination": target, "Driver": "local", "Mode": mode, "RW": !read_only, "Propagation": "" })
+                }
+            });
+        }
+        Ok(mounts)
+    }
+
+    /// Changes a container's ports, folders, variables and labels, which Docker cannot. It keeps its id, name and
+    /// everything saved inside. If it does not start any more, it gets its old settings back.
+    async fn edit(self: &Arc<Self>, c: &Arc<Container>, v: &Value) -> Api<()> {
+        let old = c.meta();
+        if old.host["AutoRemove"] == true && old.running {
+            return Err(conflict("this container was started with --rm: changing it means stopping it, and then it would be deleted"));
+        }
+        let (mut config, mut host) = (old.config.clone(), old.host.clone());
+        if v["Env"].is_array() {
+            let image = self.image(&old.image_id).map(|i| i.config["config"]["Env"].clone()).unwrap_or_default();
+            config["Env"] = merge(&json!({ "Env": v["Env"] }), &json!({ "Env": image }))["Env"].clone();
+        }
+        for (k, value) in v["Labels"].as_object().into_iter().flatten() {
+            config["Labels"][k] = value.clone();
+        }
+        if v["RestartPolicy"].is_object() {
+            host["RestartPolicy"] = v["RestartPolicy"].clone();
+        }
+        if let Some(ports) = v["PortBindings"].as_object() {
+            host["PortBindings"] = v["PortBindings"].clone();
+            host["PublishAllPorts"] = json!(false);
+            for k in ports.keys() {
+                config["ExposedPorts"][k] = json!({});
+            }
+        }
+        if v["Binds"].is_array() {
+            host["Binds"] = v["Binds"].clone();
+            host["VolumesFrom"] = Value::Null; // these are in the list as well
+            host["Mounts"] = json!(host["Mounts"].as_array().into_iter().flatten().filter(|m| m["Type"] == "tmpfs").collect::<Vec<_>>());
+        }
+        // Everything that can be wrong is found before the container is touched.
+        let ports = if shares_network(&host) { vec![] } else { wanted_ports(&config, &host)? };
+        let mounts = if v["Binds"].is_array() { self.make_mounts(&config, &host, &old.mounts)? } else { old.mounts.clone() };
+        if old.running {
+            c.change(|m| m.stopped = true);
+            self.halt(c, c.stop_time()).await;
+        }
+        {
+            let _busy = c.busy.lock().await;
+            c.change(|m| (m.config, m.host, m.ports, m.mounts, m.fill) = (config, host, ports, mounts, true));
+        }
+        if old.running
+            && let Err(Fail(status, e)) = self.start(c).await
+            && status != StatusCode::NOT_MODIFIED
+        {
+            c.change(|m| (m.config, m.host, m.ports, m.mounts) = (old.config, old.host, old.ports, old.mounts));
+            let back = self.start(c).await.map_or_else(|e| format!(", and it does not start with its old settings either: {}", e.1), |()| ". It runs with its old settings again".into());
+            return Err(conflict(format!("not changed: {e}{back}")));
+        }
+        self.container_event(c, "update", Value::Null);
+        Ok(())
     }
 
     fn check_name(&self, name: &str) -> Api<()> {
@@ -642,9 +859,11 @@ impl Native {
         if c.running() {
             return Err(Fail(StatusCode::NOT_MODIFIED, String::new()));
         }
-        let r = self.launch(c, busy).await.map_err(|e| if platform::restart_needed() { "Windows needs one restart to finish turning on its Containers feature. After that this will work.".into() } else { e });
+        let r = self.launch(c, busy).await;
+        #[cfg(windows)]
+        let r = r.map_err(|e| if platform::restart_needed() { "Windows needs one restart to finish turning on its Containers feature. After that this will work.".into() } else { e });
         if let Err(e) = &r {
-            c.change(|m| (m.running, m.error, m.exit_code, m.finished) = (false, e.to_string(), 128, now()));
+            c.change(|m| (m.running, m.error, m.exit_code, m.finished) = (false, e.to_string(), start_failure(&e.to_string()), now()));
             if c.meta().host["AutoRemove"] == true {
                 // docker run --rm waits for this, also when the start failed.
                 let _ = self.remove(c, false).await;
@@ -657,18 +876,33 @@ impl Native {
         let t0 = Instant::now();
         let mut m = c.meta();
         let mut listeners = Vec::new();
+        #[cfg(target_os = "linux")]
+        let mut packets = Vec::new();
         for (proto, ip, host, _) in &mut m.ports {
             if proto == "tcp" {
-                let l = tokio::net::TcpListener::bind((crate::first(ip, "0.0.0.0"), *host)).await.map_err(|e| {
-                    let who = platform::port_blocked(*host).unwrap_or_else(|| e.to_string());
-                    format!("Bind for {}:{host} failed: port is already allocated. {who}", crate::first(ip, "0.0.0.0"))
-                })?;
+                // Without an address, Linux listens for both kinds of addresses, unless it has no IPv6.
+                let both = if cfg!(target_os = "linux") && ip.is_empty() { tokio::net::TcpListener::bind(("::", *host)).await.ok() } else { None };
+                let l = match both {
+                    Some(l) => l,
+                    None => tokio::net::TcpListener::bind((crate::first(ip, "0.0.0.0"), *host)).await.map_err(|e| {
+                        let who = platform::port_blocked(*host).unwrap_or_else(|| e.to_string());
+                        format!("Bind for {}:{host} failed: port is already allocated. {who}", crate::first(ip, "0.0.0.0"))
+                    })?,
+                };
                 *host = l.local_addr()?.port();
                 listeners.push(l);
             }
+            #[cfg(target_os = "linux")]
+            if proto == "udp" {
+                let s = tokio::net::UdpSocket::bind((crate::first(ip, "0.0.0.0"), *host)).await.map_err(|e| format!("Bind for {}:{host}/udp failed: port is already allocated. {e}", crate::first(ip, "0.0.0.0")))?;
+                *host = s.local_addr()?.port();
+                packets.push(s);
+            }
         }
         let (disk, parents, id) = (c.disk(), self.layer_dirs(&m.layers), c.id.clone());
+        #[cfg(windows)]
         let network = m.host["NetworkMode"] != "none";
+        #[cfg(windows)]
         let udp: Vec<_> = m.ports.iter().filter(|p| p.0 == "udp").cloned().collect();
         // The disk and the network do not depend on each other, so they are prepared side by side.
         let (volume, address) = tokio::join!(
@@ -677,15 +911,23 @@ impl Native {
                 move || layer::mount(&disk, &parents)
             }),
             blocking({
-                let id = id.clone();
-                move || if network { net::connect(&id, &udp).map(Some) } else { Ok(None) }
+                #[cfg(windows)]
+                {
+                    let id = id.clone();
+                    move || if network { net::connect(&id, &udp).map(Some) } else { Ok(None) }
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let (n, c, m) = (self.clone(), c.clone(), m.clone());
+                    move || n.join(&c, &m)
+                }
             })
         );
         let undo = {
-            let (disk, id) = (disk.clone(), id.clone());
+            let (n, disk, id) = (self.clone(), disk.clone(), id.clone());
             move || {
                 layer::unmount(&disk);
-                net::disconnect(&id);
+                n.leave_networks(&id);
             }
         };
         let ready = match (volume, address) {
@@ -695,12 +937,17 @@ impl Native {
                 return Err(e);
             }
         };
-        let (volume, address) = ready;
+        #[allow(unused_mut)]
+        let (volume, mut address) = ready;
         let prepared = t0.elapsed();
-        let doc = self.system_config(c, &m, &volume, address.is_some())?;
         let spec = main_process(&m.config, &m.host);
+        let doc = self.system_config(c, &m, &volume, address.as_ref());
+        #[cfg(target_os = "linux")]
+        let volumes = if m.started == 0 || m.fill { m.mounts.clone() } else { vec![] };
         let started = blocking(move || {
-            let system = System::start(&id, &doc)?;
+            #[cfg(target_os = "linux")]
+            setup::fill_volumes(&volumes, Path::new(&volume))?;
+            let system = System::start(&id, doc?)?;
             let up = t0.elapsed();
             match system.run(&spec) {
                 Ok((process, pipes)) => Ok((system, process, pipes, up)),
@@ -722,9 +969,22 @@ impl Native {
 
         let (system, process) = (Arc::new(system), Arc::new(process));
         let mut helpers = Vec::new();
+        #[cfg(target_os = "linux")]
+        if let Some(a) = &mut address {
+            helpers.extend(self.answer_names(c, a)?);
+            for (s, port) in packets.into_iter().zip(m.ports.iter().filter(|p| p.0 == "udp").map(|p| p.3)) {
+                helpers.push(tokio::spawn(net::forward_udp(self.clone(), s, a.ip.clone(), port, a.answers)).abort_handle());
+            }
+        }
         if let Some(a) = &address {
             for (l, port) in listeners.into_iter().zip(m.ports.iter().filter(|p| p.0 == "tcp").map(|p| p.3)) {
-                helpers.push(tokio::spawn(forward_port(l, a.ip.clone(), port)).abort_handle());
+                helpers.push(tokio::spawn(forward_port(l, {
+                    #[cfg(windows)]
+                    let to = (a.ip.clone(), port);
+                    #[cfg(target_os = "linux")]
+                    let to = net::Goal::new(self, a, port);
+                    to
+                })).abort_handle());
             }
         }
         // Input: the queue was made before the start, and the next run needs a new one.
@@ -769,10 +1029,17 @@ impl Native {
             n.error.clear();
             n.pid = process.id;
             n.ports = m.ports.clone();
-            n.address = address.map(|a| (a.ip, a.gateway, a.mac, a.prefix)).unwrap_or_default();
+            (n.starved, n.fill) = (false, false);
+            #[cfg(windows)]
+            {
+                n.address = address.map(|a| (a.ip, a.gateway, a.mac, a.prefix)).unwrap_or_default();
+            }
+            #[cfg(target_os = "linux")]
+            n.nets.extend(address.map(|a| a.nets).unwrap_or_default());
             n.health = Value::Null;
         });
         *c.run.lock().unwrap() = Some(Run { system: system.clone(), process: process.clone(), helpers });
+        self.touch_image(&m.image_id);
         self.container_event(c, "start", Value::Null);
         if has_health(&m.config) {
             let h = tokio::spawn(self.clone().watch_health(c.clone(), system.clone(), m.config["Healthcheck"].clone())).abort_handle();
@@ -803,7 +1070,17 @@ impl Native {
             let (tx, rx) = mpsc::channel(16);
             *c.stdin.lock().unwrap() = (tx, Some(rx));
         }
-        c.change(|m| (m.running, m.paused, m.finished, m.exit_code, m.pid) = (false, false, now(), code, 0));
+        #[cfg(windows)]
+        let starved = false;
+        #[cfg(target_os = "linux")]
+        let starved = system.out_of_memory();
+        c.change(|m| {
+            (m.running, m.paused, m.finished, m.exit_code, m.pid, m.starved) = (false, false, now(), code, 0, starved);
+            for end in m.nets.values_mut() {
+                (end["IPAddress"], end["Gateway"], end["IPPrefixLen"]) = (json!(""), json!(""), json!(0));
+            }
+        });
+        self.touch_image(&c.meta().image_id);
         self.container_event(&c, "die", json!({ "exitCode": code.to_string() }));
         // Tell everyone who waits right away; the cleanup below is not their concern.
         c.life.send_modify(|l| (l.exits, l.exit_code) = (l.exits + 1, code));
@@ -843,14 +1120,15 @@ impl Native {
         })
     }
 
-    fn system_config(&self, c: &Container, m: &Meta, volume: &str, network: bool) -> Res<Value> {
+    #[cfg(windows)]
+    fn system_config(&self, c: &Container, m: &Meta, volume: &str, network: Option<&net::Address>) -> Res<Value> {
         let layers = self.layer_dirs(&m.layers).iter().map(|l| Ok(json!({ "Id": layer::layer_id(l)?, "Path": l }))).collect::<Res<Vec<_>>>()?;
         let mut doc = json!({
             "GuestOs": { "HostName": m.config["Hostname"].as_str().filter(|h| !h.is_empty()).unwrap_or(&c.id[..12]) },
             "Storage": { "Layers": layers, "Path": format!("{}\\", volume.trim_end_matches('\\')) },
             "MappedDirectories": m.mounts.iter().map(|v| json!({ "HostPath": v["Source"], "ContainerPath": v["Destination"], "ReadOnly": v["RW"] == false })).collect::<Vec<_>>(),
         });
-        if network {
+        if network.is_some() {
             doc["Networking"] = json!({ "AllowUnqualifiedDnsQuery": true, "Namespace": net::namespace(&c.id) });
         }
         if let Some(b) = m.host["Memory"].as_u64().filter(|b| *b > 0) {
@@ -881,7 +1159,12 @@ impl Native {
         let mut life = c.life.subscribe();
         let before = life.borrow().exits;
         if c.running() {
-            let asked = seconds > 0 && spawn_blocking(move || process.ask_to_stop()).await.unwrap_or(false);
+            let m = c.meta();
+            if cfg!(target_os = "linux") && m.paused && seconds > 0 {
+                let _ = system.pause(false); // a frozen process cannot react
+            }
+            let signal = m.config["StopSignal"].as_str().unwrap_or("").to_owned();
+            let asked = seconds > 0 && spawn_blocking(move || process.ask_to_stop(&signal)).await.unwrap_or(false);
             let ended = asked && tokio::time::timeout(Duration::from_secs(seconds), life.wait_for(|l| l.exits > before)).await.is_ok();
             if !ended {
                 let _ = spawn_blocking(move || system.end()).await;
@@ -889,6 +1172,36 @@ impl Native {
             }
         }
         drop(c.busy.lock().await);
+    }
+
+    async fn restart(self: &Arc<Self>, c: &Arc<Container>, seconds: u64) -> Api<()> {
+        self.halt(c, seconds).await;
+        match self.start(c).await {
+            // A restart policy may have been faster.
+            Ok(()) | Err(Fail(StatusCode::NOT_MODIFIED, _)) => {}
+            Err(e) => return Err(e),
+        }
+        self.container_event(c, "restart", Value::Null);
+        Ok(())
+    }
+
+    /// For a container that hangs: its program still runs, so no restart policy would ever notice.
+    /// Boxed, because the start in here watches the container's health again.
+    fn restart_unhealthy(self: Arc<Self>, c: Arc<Container>) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(async move {
+        eprintln!("{} is unhealthy and is restarted", c.meta().name);
+        self.halt(&c, c.stop_time()).await;
+        // Someone may have stopped it in the meantime, and that counts.
+        if c.meta().stopped || c.gone.load(SeqCst) || self.closing.load(SeqCst) {
+            return;
+        }
+        c.change(|m| m.restarts += 1);
+        if let Err(Fail(status, e)) = self.restart(&c, 0).await
+            && status != StatusCode::NOT_FOUND
+        {
+            eprintln!("restarting {}: {e}", c.meta().name);
+        }
+        })
     }
 
     async fn remove(self: &Arc<Self>, c: &Arc<Container>, force: bool) -> Api<()> {
@@ -951,12 +1264,16 @@ impl Native {
             c.change(|m| m.health = json!({ "Status": status, "FailingStreak": failures, "Log": history }));
             if status != old {
                 self.container_event(&c, &format!("health_status: {status}"), Value::Null);
+                if status == "unhealthy" && wants_restart(&meta) {
+                    // On its own, because this task ends together with the container.
+                    tokio::spawn(self.clone().restart_unhealthy(c.clone()));
+                }
             }
         }
     }
 
-    async fn probe(&self, system: &Arc<System>, config: &Value, command: &str, timeout: Duration) -> (i64, String) {
-        let spec = Spec { command_line: command.into(), tty: false, stdin: false, ..main_process(config, &Value::Null) };
+    async fn probe(&self, system: &Arc<System>, config: &Value, command: &run::Line, timeout: Duration) -> (i64, String) {
+        let spec = Spec { command_line: command.clone(), tty: false, stdin: false, ..main_process(config, &Value::Null) };
         let s = system.clone();
         let (process, pipes) = match blocking(move || s.run(&spec)).await {
             Ok(p) => p,
@@ -988,7 +1305,7 @@ impl Native {
 }
 
 /// Reads a pipe to its end. `take` returns false to stop early.
-async fn read_all<F: Future<Output = bool>>(mut pipe: NamedPipeClient, mut take: impl FnMut(Bytes) -> F) {
+async fn read_all<F: Future<Output = bool>>(mut pipe: impl AsyncRead + Unpin, mut take: impl FnMut(Bytes) -> F) {
     loop {
         let mut buf = Vec::with_capacity(32 << 10);
         match pipe.read_buf(&mut buf).await {
@@ -1002,22 +1319,25 @@ async fn read_all<F: Future<Output = bool>>(mut pipe: NamedPipeClient, mut take:
     }
 }
 
-/// Listens on this computer and passes connections to the container. Done here and not by Windows' own
-/// address translation, because that cannot keep a port private to this computer.
-async fn forward_port(listener: tokio::net::TcpListener, ip: String, port: u16) {
+/// Listens on this computer and passes connections to the container. Done here and not by the system's address
+/// translation: on Windows that cannot keep a port private to this computer, on Linux it goes around the firewall.
+async fn forward_port(listener: tokio::net::TcpListener, #[cfg(windows)] to: (String, u16), #[cfg(target_os = "linux")] to: net::Goal) {
     let mut open = tokio::task::JoinSet::new(); // dropped with this task, which ends the connections
     loop {
         tokio::select! {
             r = listener.accept() => match r {
+                #[cfg(windows)]
                 Ok((mut a, _)) => {
-                    let ip = ip.clone();
+                    let to = to.clone();
                     open.spawn(async move {
-                        if let Ok(mut b) = tokio::net::TcpStream::connect((ip.as_str(), port)).await {
+                        if let Ok(mut b) = tokio::net::TcpStream::connect((to.0.as_str(), to.1)).await {
                             let _ = (a.set_nodelay(true), b.set_nodelay(true));
                             let _ = tokio::io::copy_bidirectional_with_sizes(&mut a, &mut b, 65536, 65536).await;
                         }
                     });
                 }
+                #[cfg(target_os = "linux")]
+                Ok((a, visitor)) => drop(open.spawn(to.clone().serve(a, visitor))),
                 Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
             },
             Some(_) = open.join_next() => {}
@@ -1042,8 +1362,32 @@ fn chain_ids(diffs: &[String]) -> Vec<String> {
     out
 }
 
+#[cfg(windows)]
+const OS: &str = "windows";
+#[cfg(target_os = "linux")]
+const OS: &str = "linux";
+const ARCH: &str = if cfg!(target_arch = "aarch64") { "arm64" } else { "amd64" };
+
+/// Picks the image for this kind of processor.
+#[cfg(target_os = "linux")]
+fn choose(list: &[Value], arch: &str) -> Res<String> {
+    let best = list.iter().find(|m| m["platform"]["os"] == OS && m["platform"]["architecture"] == arch);
+    let offered = || list.iter().filter_map(|m| Some(format!("{}/{}", m["platform"]["os"].as_str()?, m["platform"]["architecture"].as_str()?))).filter(|p| !p.contains("unknown")).collect::<Vec<_>>().join(", ");
+    Ok(best.and_then(|m| m["digest"].as_str()).ok_or_else(|| format!("no matching manifest for {OS}/{arch}: this image is only made for {}", offered()))?.to_owned())
+}
+
+/// The exit code docker reports for a container that could not start.
+fn start_failure(e: &str) -> i64 {
+    match e {
+        _ if e.contains("not found in $PATH") || e.contains("no such file or directory") => 127,
+        _ if e.contains("permission denied") => 126,
+        _ => 128,
+    }
+}
+
 /// Picks the image that fits this Windows: containers share its kernel, so newer images do not run,
 /// and images older than Windows Server 2022 are not compatible with later versions.
+#[cfg(windows)]
 fn choose(list: &[Value], build: u32) -> Res<String> {
     let fits = |m: &&Value| m["platform"]["os"] == "windows" && m["platform"]["architecture"] == "amd64";
     let of = |m: &Value| m["platform"]["os.version"].as_str().and_then(|v| v.split('.').nth(2)?.parse::<u32>().ok()).unwrap_or(0);
@@ -1087,7 +1431,10 @@ fn merge(body: &Value, image: &Value) -> Value {
         }
     }
     c.insert("Healthcheck".into(), if health.is_empty() { Value::Null } else { health.into() });
-    let key = |e: &Value| e.as_str().unwrap_or("").split('=').next().unwrap_or("").to_uppercase();
+    let key = |e: &Value| {
+        let k = e.as_str().unwrap_or("").split('=').next().unwrap_or("");
+        if cfg!(windows) { k.to_uppercase() } else { k.to_owned() }
+    };
     let mut env = c.get("Env").and_then(Value::as_array).cloned().unwrap_or_default();
     let set: HashSet<String> = env.iter().map(key).collect();
     env.extend(image["Env"].as_array().into_iter().flatten().filter(|e| !set.contains(&key(e))).cloned());
@@ -1137,10 +1484,9 @@ fn main_process(config: &Value, host: &Value) -> Spec {
     let env: Map<String, Value> = strings(&config["Env"]).iter().filter_map(|e| e.split_once('=')).map(|(k, v)| (k.to_owned(), json!(v))).collect();
     let size = |i: usize, default| host["ConsoleSize"][i].as_u64().filter(|n| *n > 0).unwrap_or(default);
     Spec {
-        // Some images carry a command line that is already quoted.
-        command_line: if config["ArgsEscaped"] == true { args.join(" ") } else { command_line(&args) },
+        command_line: run::line(&args, config["ArgsEscaped"] == true),
         user: config["User"].as_str().unwrap_or("").into(),
-        dir: config["WorkingDir"].as_str().filter(|d| !d.is_empty()).unwrap_or("C:\\").replace('/', "\\"),
+        dir: slashes(config["WorkingDir"].as_str().filter(|d| !d.is_empty()).unwrap_or(if cfg!(windows) { "C:\\" } else { "/" })),
         env: env.into(),
         tty: config["Tty"] == true,
         stdin: config["OpenStdin"] == true,
@@ -1148,20 +1494,36 @@ fn main_process(config: &Value, host: &Value) -> Spec {
     }
 }
 
+/// `--label betterdocker.restart-unhealthy=true`, or the label the well-known autoheal container looks for.
+fn wants_restart(m: &Meta) -> bool {
+    ["betterdocker.restart-unhealthy", "autoheal"].iter().any(|l| m.config["Labels"][l] == "true") && m.host["AutoRemove"] != true
+}
+
+/// Without a network of its own there is nothing to publish.
+fn shares_network(host: &Value) -> bool {
+    host["NetworkMode"].as_str().is_some_and(|m| m == "host" || m == "none" || m.starts_with("container:"))
+}
+
 fn has_health(config: &Value) -> bool {
     config["Healthcheck"]["Test"][0].as_str().is_some_and(|t| t != "NONE")
 }
 
-fn health_command(h: &Value, config: &Value) -> String {
+fn health_command(h: &Value, config: &Value) -> run::Line {
     let test = strings(&h["Test"]);
     if test[0] == "CMD-SHELL" {
         let mut shell = strings(&config["Shell"]);
         if shell.is_empty() {
-            shell = ["cmd", "/S", "/C"].map(String::from).into();
+            shell = if cfg!(windows) { vec!["cmd", "/S", "/C"] } else { vec!["/bin/sh", "-c"] }.into_iter().map(String::from).collect();
         }
-        return format!("{} {}", shell.join(" "), test[1..].join(" "));
+        shell.push(test[1..].join(" "));
+        return run::line(&shell, true);
     }
-    command_line(&test[1..])
+    run::line(&test[1..], false)
+}
+
+/// Paths inside a container the way its system writes them.
+fn slashes(path: &str) -> String {
+    if cfg!(windows) { path.replace('/', "\\") } else { path.to_owned() }
 }
 
 fn wanted_ports(config: &Value, host: &Value) -> Api<Vec<(String, String, u16, u16)>> {
@@ -1184,10 +1546,10 @@ fn wanted_ports(config: &Value, host: &Value) -> Api<Vec<(String, String, u16, u
                 "" => 0,
                 p => p.parse().map_err(|_| bad(format!("invalid port {p}")))?,
             };
-            if proto == "udp" && outside == 0 {
+            if cfg!(windows) && proto == "udp" && outside == 0 {
                 return Err(bad("a UDP port needs a fixed number on this computer, like 5353:53/udp"));
             }
-            if proto == "udp" && ip.parse::<std::net::IpAddr>().is_ok_and(|a| !a.is_unspecified()) {
+            if cfg!(windows) && proto == "udp" && ip.parse::<std::net::IpAddr>().is_ok_and(|a| !a.is_unspecified()) {
                 return Err(bad("UDP ports cannot be limited to one address yet. Write 0.0.0.0:PORT:PORT/udp to open it to the network"));
             }
             out.push((proto.clone(), ip.to_owned(), outside, inside));
@@ -1196,7 +1558,7 @@ fn wanted_ports(config: &Value, host: &Value) -> Api<Vec<(String, String, u16, u
     if host["PublishAllPorts"] == true {
         for k in config["ExposedPorts"].as_object().into_iter().flatten().map(|(k, _)| k) {
             let (proto, inside) = split(k)?;
-            if proto == "tcp" && !out.iter().any(|p| p.3 == inside && p.0 == proto) {
+            if (proto == "tcp" || cfg!(target_os = "linux")) && !out.iter().any(|p| p.3 == inside && p.0 == proto) {
                 out.push((proto, String::new(), 0, inside));
             }
         }
@@ -1204,12 +1566,17 @@ fn wanted_ports(config: &Value, host: &Value) -> Api<Vec<(String, String, u16, u
     Ok(out)
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Default)]
 struct Mount {
     /// A folder, a volume name, or none for a new unnamed volume.
     source: Option<String>,
     target: String,
     read_only: bool,
+    /// The options as they were written.
+    mode: String,
+    /// Make the folder on this computer if it is missing, which docker only does for the short form.
+    create: bool,
+    propagation: String,
 }
 
 /// Reads "C:\site:C:\app:ro" and friends, where a colon can also belong to a drive.
@@ -1217,13 +1584,15 @@ fn bind(spec: &str) -> Api<Mount> {
     let mut parts: Vec<String> = Vec::new();
     for p in spec.split(':') {
         match parts.last_mut() {
-            Some(last) if last.len() == 1 && last.as_bytes()[0].is_ascii_alphabetic() && p.starts_with(['\\', '/']) => *last = format!("{last}:{p}"),
+            Some(last) if cfg!(windows) && last.len() == 1 && last.as_bytes()[0].is_ascii_alphabetic() && p.starts_with(['\\', '/']) => *last = format!("{last}:{p}"),
             _ => parts.push(p.into()),
         }
     }
-    let read_only = parts.len() == 3 && parts[2].split(',').any(|o| o == "ro");
+    let mode = parts.get(2).cloned().unwrap_or_default();
+    let read_only = mode.split(',').any(|o| o == "ro");
+    let propagation = mode.split(',').find(|o| ["shared", "slave", "private"].iter().any(|p| o.ends_with(p))).unwrap_or("").to_owned();
     match &parts[..] {
-        [source, target] | [source, target, _] if !source.is_empty() && !target.is_empty() => Ok(Mount { source: Some(source.clone()), target: target.replace('/', "\\"), read_only }),
+        [source, target] | [source, target, _] if !source.is_empty() && !target.is_empty() => Ok(Mount { source: Some(source.clone()), target: slashes(target), read_only, mode, create: cfg!(target_os = "linux"), propagation }),
         _ => Err(bad(format!("invalid volume specification: '{spec}'"))),
     }
 }
@@ -1232,19 +1601,22 @@ fn wanted_mounts(config: &Value, host: &Value) -> Api<Vec<Mount>> {
     let mut out: Vec<Mount> = strings(&host["Binds"]).iter().map(|b| bind(b)).collect::<Api<_>>()?;
     for m in host["Mounts"].as_array().into_iter().flatten() {
         let (kind, source) = (m["Type"].as_str().unwrap_or(""), m["Source"].as_str().unwrap_or(""));
-        if kind != "bind" && kind != "volume" {
+        if cfg!(target_os = "linux") && kind == "tmpfs" {
+            continue; // has no source, so it is set up at the start
+        }
+        if kind != "bind" && kind != "volume" || m["VolumeOptions"]["Subpath"].as_str().is_some_and(|s| !s.is_empty()) {
             return Err(bad(format!("mounts of type {kind} are not supported")));
         }
         let source = if kind == "bind" { std::path::absolute(source)?.to_string_lossy().into_owned() } else { source.to_owned() };
-        out.push(Mount { source: Some(source).filter(|s| !s.is_empty()), target: m["Target"].as_str().unwrap_or("").replace('/', "\\"), read_only: m["ReadOnly"] == true });
+        out.push(Mount { source: Some(source).filter(|s| !s.is_empty()), target: slashes(m["Target"].as_str().unwrap_or("")), read_only: m["ReadOnly"] == true, mode: if m["VolumeOptions"]["NoCopy"] == true { "nocopy".into() } else { String::new() }, create: m["BindOptions"]["CreateMountpoint"] == true, propagation: m["BindOptions"]["Propagation"].as_str().unwrap_or("").into() });
     }
-    for t in config["Volumes"].as_object().into_iter().flatten().map(|(k, _)| k.replace('/', "\\")) {
-        if !out.iter().any(|m| m.target.eq_ignore_ascii_case(&t)) {
-            out.push(Mount { source: None, target: t, read_only: false });
+    for t in config["Volumes"].as_object().into_iter().flatten().map(|(k, _)| slashes(k)) {
+        if !out.iter().any(|m| if cfg!(windows) { m.target.eq_ignore_ascii_case(&t) } else { m.target.trim_end_matches('/') == t.trim_end_matches('/') }) {
+            out.push(Mount { target: t, ..Default::default() });
         }
     }
     if let Some(m) = out.iter().find(|m| !Path::new(&m.target).is_absolute()) {
-        return Err(bad(format!("invalid mount path: '{}' must be absolute, like C:\\data", m.target)));
+        return Err(bad(format!("invalid mount path: '{}' must be absolute, like {}", m.target, slashes(if cfg!(windows) { "C:/data" } else { "/data" }))));
     }
     Ok(out)
 }
@@ -1254,6 +1626,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(windows)]
     fn docker_rules_for_defaults() {
         let image = json!({ "Entrypoint": ["app"], "Cmd": ["--default"], "Env": ["PATH=x", "A=1"], "Labels": { "a": "1" }, "WorkingDir": "C:\\app" });
         let args = |body: Value| arguments(&merge(&body, &image)).join(" ");
@@ -1274,6 +1647,24 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn linux_rules() {
+        let image = json!({ "Env": ["PATH=x", "A=1"], "StopSignal": "SIGQUIT", "Healthcheck": { "Test": ["CMD-SHELL", "test -f /a b"] } });
+        let c = merge(&json!({ "Cmd": ["x"], "Env": ["a=2", "PATH=y"] }), &image);
+        assert_eq!((&c["Env"], &c["StopSignal"]), (&json!(["a=2", "PATH=y", "A=1"]), &json!("SIGQUIT")));
+        assert_eq!(health_command(&c["Healthcheck"], &c), ["/bin/sh", "-c", "test -f /a b"]);
+        let m = |s: &str| bind(s).map(|m| format!("{} > {} {} {}", m.source.unwrap(), m.target, m.read_only, m.propagation)).unwrap_or("bad".into());
+        assert_eq!(m("/site:/app"), "/site > /app false ");
+        assert_eq!(m("a:/x/y:ro,rslave"), "a > /x/y true rslave");
+        assert_eq!(m("a"), "bad");
+        assert!(wanted_mounts(&Value::Null, &json!({ "Binds": ["a:b"] })).is_err());
+        let list = [("windows", "amd64", "w"), ("linux", "arm64", "a"), ("unknown", "unknown", "u"), ("linux", "amd64", "x")].map(|(os, arch, d)| json!({ "digest": d, "platform": { "os": os, "architecture": arch } }));
+        assert_eq!(choose(&list, "amd64").unwrap(), "x");
+        assert_eq!(choose(&list[..3], "amd64").unwrap_err().to_string(), "no matching manifest for linux/amd64: this image is only made for windows/amd64, linux/arm64");
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn volumes() {
         let m = |s: &str| bind(s).map(|m| format!("{} > {} {}", m.source.unwrap(), m.target, m.read_only)).unwrap_or("bad".into());
         assert_eq!(m(r"C:\site:C:\app"), r"C:\site > C:\app false");
@@ -1284,6 +1675,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn picks_a_version_that_runs_here() {
         let m = |os: &str, v: &str, d: &str| json!({ "digest": d, "platform": { "os": os, "architecture": "amd64", "os.version": v } });
         let list = [m("linux", "", "l"), m("windows", "10.0.17763.1", "2019"), m("windows", "10.0.20348.1", "2022"), m("windows", "10.0.26100.1", "2025")];

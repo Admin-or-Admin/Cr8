@@ -44,14 +44,12 @@ pub async fn send(io: impl Io, req: Request<Body>) -> Res<Response<Incoming>> {
 }
 
 /// Passes a request on, including `docker exec` style connections that turn into raw streams.
-/// `guard` lives until the last byte is through.
-pub async fn forward(io: impl Io, mut req: Request<Body>, guard: impl Send + 'static) -> Res<Response<Body>> {
+pub async fn forward(io: impl Io, mut req: Request<Body>) -> Res<Response<Body>> {
     let client = upgrade::on(&mut req);
     let mut res = send(io, req).await?;
     if res.status() == StatusCode::SWITCHING_PROTOCOLS {
         let engine = upgrade::on(&mut res);
         tokio::spawn(async move {
-            let _guard = guard;
             if let (Ok(a), Ok(b)) = tokio::join!(client, engine) {
                 let (mut a, mut b) = (TokioIo::new(a), TokioIo::new(b));
                 let _ = tokio::io::copy_bidirectional_with_sizes(&mut a, &mut b, 65536, 65536).await;
@@ -59,14 +57,7 @@ pub async fn forward(io: impl Io, mut req: Request<Body>, guard: impl Send + 'st
         });
         return Ok(res.map(|_| empty()));
     }
-    Ok(res.map(|b| {
-        b.map_frame(move |f| {
-            let _ = &guard;
-            f
-        })
-        .map_err(Into::into)
-        .boxed_unsync()
-    }))
+    Ok(res.map(stream))
 }
 
 pub fn request(method: Method, path: &str, body: Body) -> Res<Request<Body>> {
@@ -126,4 +117,21 @@ pub fn dec(raw: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A time in the words Docker uses.
+pub fn ago(seconds: i64) -> String {
+    let s = seconds.max(0);
+    match s {
+        0 => "Less than a second".into(),
+        1 => "1 second".into(),
+        2..60 => format!("{s} seconds"),
+        60..120 => "About a minute".into(),
+        120..3600 => format!("{} minutes", s / 60),
+        3600..7200 => "About an hour".into(),
+        7200..172_800 => format!("{} hours", s / 3600),
+        172_800..1_209_600 => format!("{} days", s / 86_400),
+        1_209_600..5_184_000 => format!("{} weeks", s / 604_800),
+        _ => format!("{} months", s / 2_592_000),
+    }
 }

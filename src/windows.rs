@@ -24,8 +24,6 @@ use windows_service::{
 use windows_sys::Win32::{Foundation::*, Security::Authorization::*, Security::*, Storage::FileSystem::*, System::SystemInformation::*, System::Threading::*, UI::Shell::*, UI::WindowsAndMessaging::*};
 use winreg::{RegKey, enums::*};
 
-pub const DEFAULT_SOCK: &str = r"\\.\pipe\betterdocker";
-pub const SYSTEM_ENGINE: Option<&str> = None; // on Windows BetterDocker always runs its own engine
 pub const TAR: &str = r"C:\Windows\System32\tar.exe";
 pub const CURL: &str = r"C:\Windows\System32\curl.exe";
 const SERVICE: &str = "BetterDocker";
@@ -36,6 +34,9 @@ pub const DOWNLOADS: &[Download] = &[
     ("https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-windows-x86_64.exe", "7a0e8c884521adfb5dbf7c6250f89172cd7f5cb68ce284c401cc3fe1a116f988", "docker-compose.exe"),
 ];
 
+pub fn default_sock() -> String {
+    r"\\.\pipe\betterdocker".into()
+}
 pub fn default_install_dir() -> PathBuf {
     r"C:\Program Files\BetterDocker".into()
 }
@@ -242,7 +243,7 @@ pub fn install(dir: &Path) -> Res<()> {
     service.update_failure_actions(ServiceFailureActions { reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(3600)), reboot_msg: None, command: None, actions: Some(vec![retry]) })?;
     edit_path(dir, true)?;
     let script = "$l=(New-Object -ComObject WScript.Shell).CreateShortcut($env:BD_LNK); $l.TargetPath=$env:BD_EXE; $l.Save()";
-    powershell(script).env("BD_LNK", SHORTCUT).env("BD_EXE", dir.join("BetterDocker.exe")).status()?;
+    powershell(script).env("BD_LNK", SHORTCUT).env("BD_EXE", crate::window(dir)).status()?;
     if restart {
         println!("\nInstalled. Restart Windows once to finish turning on Containers. BetterDocker starts by itself after that.");
         return Ok(());
@@ -264,6 +265,7 @@ pub fn uninstall(dir: &Path) -> Res<()> {
     let _ = std::fs::remove_file(SHORTCUT);
     edit_path(dir, false)?;
     let _ = std::fs::remove_dir_all(dir.join("engine"));
+    let _ = std::fs::remove_dir_all(dir.join("window"));
     // A program cannot delete itself while it runs, so Windows removes what is left at the next restart.
     for p in [dir.join("config.json"), dir.join("BetterDocker.exe"), dir.join("bd.exe"), dir.to_path_buf()] {
         if std::fs::remove_file(&p).is_err() {
@@ -309,6 +311,14 @@ pub fn build_number() -> u32 {
     key.and_then(|k| k.get_value::<String, _>("CurrentBuild")).ok().and_then(|b| b.parse().ok()).unwrap_or(0)
 }
 
+pub fn kernel_version() -> String {
+    format!("10.0.{}", build_number())
+}
+
+pub fn computer_name() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_default()
+}
+
 pub fn memory_total() -> u64 {
     // SAFETY: the struct is plain data and knows its own size.
     unsafe {
@@ -328,26 +338,6 @@ pub fn random_token() -> Res<String> {
     // SAFETY: the buffer is valid for its whole length. ProcessPrng is documented to always succeed.
     unsafe { ProcessPrng(b.as_mut_ptr(), b.len()) };
     Ok(b.iter().map(|b| format!("{b:02x}")).collect())
-}
-
-pub fn open_url(url: &str) -> Res<()> {
-    let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    let browsers = [r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe".into(), r"C:\Program Files\Google\Chrome\Application\chrome.exe".into(), format!(r"{local}\Google\Chrome\Application\chrome.exe"), r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe".into()];
-    if let Some(b) = browsers.iter().find(|b| Path::new(b).exists()) {
-        Command::new(b).arg(format!("--app={url}")).spawn()?;
-        return Ok(());
-    }
-    let (open, url) = (wide("open"), wide(url));
-    // SAFETY: both strings are NUL-terminated and outlive the call.
-    if unsafe { ShellExecuteW(null_mut(), open.as_ptr(), url.as_ptr(), null(), null(), SW_SHOWNORMAL) } as usize <= 32 {
-        return Err("no browser could be opened".into());
-    }
-    Ok(())
-}
-
-pub fn open_shell(id: &str) -> Res<()> {
-    Command::new(std::env::current_exe()?).args(["exec", "-it", id, "cmd"]).creation_flags(CREATE_NEW_CONSOLE).spawn()?;
-    Ok(())
 }
 
 pub fn port_blocked(port: u16) -> Option<String> {

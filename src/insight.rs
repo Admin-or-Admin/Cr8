@@ -181,6 +181,9 @@ pub struct Junk {
     pub id: String,
     pub name: String,
     pub size: i64,
+    /// When it was last used, in seconds. 0: not known.
+    #[serde(default)]
+    pub used: i64,
 }
 
 /// Lists exactly what cleaning would delete. Volumes hold user data, so callers must ask for them.
@@ -189,26 +192,28 @@ pub async fn find_junk(volumes: bool, all_images: bool) -> Res<Vec<Junk>> {
     let list = |k: &str| df[k].as_array().cloned().unwrap_or_default();
     let text = |v: &Value| v.as_str().unwrap_or("").to_owned();
     let size = |v: &Value| v.as_i64().unwrap_or(0).max(0);
+    let used = |v: &Value| v["LastUsed"].as_i64().unwrap_or(0);
     let mut out = Vec::new();
     for c in list("Containers") {
         if ["exited", "dead", "created"].contains(&c["State"].as_str().unwrap_or("")) {
-            out.push(Junk { kind: "container".into(), id: text(&c["Id"]), name: text(&c["Names"][0]).trim_start_matches('/').into(), size: size(&c["SizeRw"]) });
+            out.push(Junk { kind: "container".into(), id: text(&c["Id"]), name: text(&c["Names"][0]).trim_start_matches('/').into(), size: size(&c["SizeRw"]), used: used(&c) });
         }
     }
     for i in list("Images") {
         let tag = i["RepoTags"][0].as_str().filter(|t| *t != "<none>:<none>");
         if i["Containers"] == 0 && (tag.is_none() || all_images) {
-            out.push(Junk { kind: "image".into(), id: tag.map_or_else(|| text(&i["Id"]), Into::into), name: tag.unwrap_or("untagged image").into(), size: size(&i["Size"]) - size(&i["SharedSize"]) });
+            out.push(Junk { kind: "image".into(), id: tag.map_or_else(|| text(&i["Id"]), Into::into), name: tag.unwrap_or("untagged image").into(), size: size(&i["Size"]) - size(&i["SharedSize"]), used: used(&i) });
         }
     }
-    let cache: i64 = list("BuildCache").iter().filter(|b| b["InUse"] != true && b["Shared"] != true).map(|b| size(&b["Size"])).sum();
+    let steps = list("BuildCache");
+    let cache: i64 = steps.iter().filter(|b| b["InUse"] != true && b["Shared"] != true).map(|b| size(&b["Size"])).sum();
     if cache > 0 {
-        out.push(Junk { kind: "build cache".into(), id: "all".into(), name: "everything not in use".into(), size: cache });
+        out.push(Junk { kind: "build cache".into(), id: "all".into(), name: "everything not in use".into(), size: cache, used: steps.iter().filter_map(|b| b["LastUsedAt"].as_str().and_then(nanos)).max().unwrap_or(0) / 1_000_000_000 });
     }
     if volumes {
         for v in list("Volumes") {
             if v["UsageData"]["RefCount"] == 0 {
-                out.push(Junk { kind: "volume".into(), id: text(&v["Name"]), name: text(&v["Name"]), size: size(&v["UsageData"]["Size"]) });
+                out.push(Junk { kind: "volume".into(), id: text(&v["Name"]), name: text(&v["Name"]), size: size(&v["UsageData"]["Size"]), used: 0 });
             }
         }
     }
@@ -237,15 +242,34 @@ pub async fn remove_junk(items: &[Junk]) -> (i64, Vec<String>) {
 
 pub fn junk_text(items: &[Junk]) -> String {
     let mb = |n: i64| format!("{:.1} MB", n as f64 / 1e6);
-    let lines: String = items.iter().map(|j| format!("{:<12} {:>11}  {}\n", j.kind, mb(j.size), j.name)).collect();
+    let days = |j: &Junk| match (now() / 1_000_000_000 - j.used) / 86_400 {
+        _ if j.used == 0 => String::new(),
+        0 => "used today".into(),
+        1 => "used yesterday".into(),
+        n => format!("used {n} days ago"),
+    };
+    let lines: String = items.iter().map(|j| format!("{:<12} {:>11}  {:<18} {}\n", j.kind, mb(j.size), days(j), j.name)).collect();
     format!("{lines}{} items, about {}", items.len(), mb(items.iter().map(|j| j.size).sum()))
 }
 
 pub async fn clean_cli(flags: &[&str]) -> Res<()> {
-    if let Some(bad) = flags.iter().find(|f| !["--volumes", "--all-images", "--yes"].contains(f)) {
-        return Err(format!("unknown option {bad}; use --volumes, --all-images or --yes").into());
+    let mut age = 0;
+    let mut rest = flags.iter();
+    while let Some(f) = rest.next() {
+        match *f {
+            "--volumes" | "--all-images" | "--yes" => {}
+            "--unused-for" => {
+                let t = rest.next().ok_or("--unused-for needs a time, like 30d")?;
+                age = humantime::parse_duration(t).map_err(|_| format!("{t:?} is not a time like 30d or 12h"))?.as_secs() as i64;
+            }
+            bad => return Err(format!("unknown option {bad}; use --volumes, --all-images, --unused-for 30d or --yes").into()),
+        }
     }
-    let items = find_junk(flags.contains(&"--volumes"), flags.contains(&"--all-images")).await?;
+    let mut items = find_junk(flags.contains(&"--volumes"), flags.contains(&"--all-images")).await?;
+    if age > 0 {
+        // What has no known date is kept: it could have been used a minute ago.
+        items.retain(|j| j.used > 0 && now() / 1_000_000_000 - j.used >= age);
+    }
     if items.is_empty() {
         println!("Nothing to clean.");
         return Ok(());

@@ -67,7 +67,7 @@ impl Drop for System {
 }
 
 impl System {
-    pub fn start(id: &str, config: &Value) -> Res<System> {
+    pub fn start(id: &str, config: Value) -> Res<System> {
         let (id, doc) = (wide(id), wide(&config.to_string()));
         let mut h = null_mut();
         // SAFETY: both strings are NUL-terminated and outlive the call.
@@ -134,8 +134,15 @@ impl System {
     }
 }
 
+pub type Line = String;
+
+/// `ready`: some images carry a command line that is already quoted.
+pub fn line(args: &[String], ready: bool) -> Line {
+    if ready { args.join(" ") } else { super::command_line(args) }
+}
+
 pub struct Spec {
-    pub command_line: String,
+    pub command_line: Line,
     pub user: String,
     pub dir: String,
     pub env: Value,
@@ -195,7 +202,7 @@ impl Process {
     }
 
     /// Asks politely, the way Windows does at shutdown. Returns false if the process cannot be asked.
-    pub fn ask_to_stop(&self) -> bool {
+    pub fn ask_to_stop(&self, _signal: &str) -> bool {
         let doc = wide(r#"{"Signal":"CtrlShutdown"}"#);
         // SAFETY: the document is NUL-terminated and outlives the call.
         operate("", 10, None, |op| unsafe { HcsSignalProcess(self.handle, op, doc.as_ptr()) }).is_ok()

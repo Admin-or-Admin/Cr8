@@ -1,0 +1,1558 @@
+// The BetterDocker window. It talks to the BetterDocker service over its local socket or pipe.
+// Names and logs come from containers we do not trust, so they are only ever shown as plain text.
+#pragma once
+#include "look.h"
+#include <QtNetwork>
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#endif
+
+inline QString enc(const QString &s) { return QString::fromLatin1(QUrl::toPercentEncoding(s)); }
+
+class Window : public QMainWindow {
+public:
+    enum Page { Containers, Images, Volumes, Clean, Offline };
+    enum View { Log, Startup, Settings };
+
+    Window() {
+        setWindowTitle("BetterDocker");
+        setWindowIcon(appIcon());
+        setMinimumSize(820, 520);
+        resize(1180, 760);
+        net.setProxy(QNetworkProxy::NoProxy);
+        toast = new Toast(this);
+
+        auto *side = sidebar(); // first, because the pages write their counts into it
+        pages = new QStackedWidget;
+        pages->addWidget(containersPage());
+        pages->addWidget(imagesPage());
+        pages->addWidget(volumesPage());
+        pages->addWidget(cleanPage());
+        auto *wake = new Button(Button::Primary, "play", "Start the engine");
+        connect(wake, &QPushButton::clicked, this, [this] {
+            toast->say("Starting the engine", Tone::Plain, 0);
+            act({{"POST", "/_bd/engine/start", {}}}, "The engine is running");
+        });
+        pages->addWidget(offline = new Empty("warning", "The engine is not answering", {}, wake));
+        pages->setObjectName("pages");
+
+        auto *all = new QWidget;
+        auto *row = new QHBoxLayout(all);
+        row->setContentsMargins(0, 0, 0, 0);
+        row->setSpacing(0);
+        row->addWidget(side);
+        row->addWidget(pages, 1);
+        setCentralWidget(all);
+        shortcuts();
+        dress();
+
+        soon.setSingleShot(true);
+        connect(&soon, &QTimer::timeout, this, [this] { refresh(); });
+        again.setSingleShot(true);
+        connect(&again, &QTimer::timeout, this, [this] { watch(); });
+        connect(&usageTimer, &QTimer::timeout, this, [this] { usage(); });
+
+        const QSettings saved;
+        restoreGeometry(saved.value("window").toByteArray());
+        if (const auto s = saved.value("split").toByteArray(); !s.isEmpty()) split->restoreState(s);
+        go(Containers);
+        watch();
+    }
+
+    ~Window() override {
+        // Requests still running must not call back into a window that is being taken apart.
+        for (auto *r : net.findChildren<QNetworkReply *>()) r->disconnect();
+    }
+
+    void go(Page p) {
+        page = p;
+        nav[p]->setChecked(true);
+        if (pages->currentIndex() != Offline) pages->setCurrentIndex(p);
+        if (p == Clean) refresh();
+    }
+    void look(View v) {
+        view = v;
+        segments[v]->setChecked(true);
+        views->setCurrentIndex(v);
+        logTools->setVisible(v == Log);
+        showDetails(true);
+    }
+
+    List *containers, *images, *volumes, *junk;
+    QPlainTextEdit *log;
+    QWidget *startup, *settings;
+
+protected:
+    // Nothing is asked while the window is minimized, so the engine can go to sleep.
+    void changeEvent(QEvent *e) override {
+        QMainWindow::changeEvent(e);
+        if (e->type() == QEvent::WindowStateChange && isMinimized() != asleep) {
+            asleep = isMinimized();
+            watch();
+        }
+    }
+    bool event(QEvent *e) override {
+        const bool done = QMainWindow::event(e);
+        if (e->type() == QEvent::ApplicationPaletteChange) dress();
+        return done;
+    }
+    void resizeEvent(QResizeEvent *e) override {
+        QMainWindow::resizeEvent(e);
+        toast->place();
+        containers->setColumnHidden(2, width() < 1080);
+        containers->setColumnHidden(4, width() < 980);
+        containers->setColumnHidden(5, width() < 900);
+        images->setColumnHidden(2, width() < 900);
+    }
+    void closeEvent(QCloseEvent *e) override {
+        QSettings s;
+        s.setValue("window", saveGeometry());
+        s.setValue("split", split->saveState());
+        QMainWindow::closeEvent(e);
+    }
+
+private:
+    using Done = std::function<void(const QJsonDocument &)>;
+    using Failed = std::function<void(const QString &, int)>;
+    struct Call {
+        QByteArray method;
+        QString path;
+        QString busy; // the container this is about
+    };
+
+    QNetworkAccessManager net;
+    QTimer soon, again, usageTimer;
+    Toast *toast;
+    QStackedWidget *pages, *views, *shelves[4]; // each page shows its list, or a word about why it is empty
+    Empty *offline, *noMatch;
+    Button *nav[4], *segments[3], *cleanButton, *newest, *detailStart, *detailStop;
+    QLabel *subtitle[4], *engine, *detailName, *detailState, *found;
+    QLineEdit *filters[3], *finder;
+    QWidget *details, *bulk, *logTools;
+    QSplitter *split;
+    LogColors *logColors;
+    ShareBar *shares;
+    QAction *startAction, *stopAction, *restartAction, *deleteAction, *shellAction, *browseAction, *editAction;
+    QPointer<QNetworkReply> events, logStream;
+    QHash<QString, QJsonObject> known; // containers by id
+    QHash<QString, QString> busy;      // what is being done to a container
+    QHash<QString, QVariantList> history; // recent processor use, for the little graphs
+    QHash<QString, Row *> rows;
+    QMap<QString, Row *> projects;
+    QJsonArray imageList, volumeList;
+    QString shown, os = "linux";
+    bool ownEngine = false; // not Docker's, so it can do more
+    QWidget *ages;
+    Page page = Containers;
+    View view = Log;
+    bool asleep = false, versionKnown = false;
+    int usagePending = 0;
+
+    // ---- talking to the service ----
+
+    QNetworkReply *send(const QByteArray &method, const QString &path, const QByteArray &body = {}) {
+#ifdef Q_OS_WIN
+        const QString fallback = R"(\\.\pipe\betterdocker)";
+#elif defined(Q_OS_MACOS)
+        const QString fallback = QDir::home().filePath(".betterdocker.sock"); // `bd` serves it as the user there
+#else
+        const QString fallback = "/run/betterdocker.sock";
+#endif
+        QNetworkRequest req(QUrl::fromEncoded(("local+http://docker" + path).toUtf8()));
+        req.setAttribute(QNetworkRequest::FullLocalServerNameAttribute, qEnvironmentVariable("BD_SOCKET", fallback));
+        req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+        QHttp1Configuration many; // the log and the events each hold a connection for as long as they are open
+        many.setNumberOfConnectionsPerHost(32);
+        req.setHttp1Configuration(many);
+        auto *r = net.sendCustomRequest(req, method, body);
+        connect(r, &QNetworkReply::finished, r, &QObject::deleteLater);
+        return r;
+    }
+
+    // The engine puts its message in the body of a failed answer.
+    static QString errorOf(QNetworkReply *r, const QByteArray &body) {
+        const QString said = QJsonDocument::fromJson(body)["message"].toString();
+        if (!said.isEmpty()) return said;
+        if (r->attribute(QNetworkRequest::HttpStatusCodeAttribute).isValid()) return r->errorString();
+#ifdef Q_OS_MACOS
+        return "The BetterDocker service does not answer. Start Docker Desktop, OrbStack or Colima, then run: bd\n" + r->errorString();
+#else
+        return "The BetterDocker service does not answer. Install or repair it with: bd install\n" + r->errorString();
+#endif
+    }
+
+    void call(const QByteArray &method, const QString &path, const QByteArray &body, Done done, Failed failed = {}) {
+        auto *r = send(method, path, body);
+        connect(r, &QNetworkReply::finished, this, [=, this] {
+            const QByteArray answer = r->readAll();
+            if (r->error() == QNetworkReply::NoError) done(QJsonDocument::fromJson(answer));
+            else if (const QString e = errorOf(r, answer); failed) failed(e, r->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt());
+            else warn(e);
+        });
+    }
+
+    void get(const QString &path, Done done, Failed failed = {}) { call("GET", path, {}, done, failed); }
+
+    // Sends all calls at once, then says how it went.
+    void act(const QList<Call> &calls, const QString &success) {
+        auto left = std::make_shared<qsizetype>(calls.size());
+        auto errors = std::make_shared<QStringList>();
+        const auto finish = [=, this](const QString &id) {
+            busy.remove(id);
+            if (--*left) return;
+            if (errors->isEmpty()) good(success);
+            else warn(errors->join('\n'));
+            refresh();
+        };
+        for (const auto &c : calls) {
+            call(c.method, c.path, {}, [=](auto &) { finish(c.busy); }, [=](const QString &e, int) { *errors << e; finish(c.busy); });
+        }
+    }
+
+    void good(const QString &text) { toast->say(text, Tone::Good, 4000); }
+    void warn(const QString &text) { toast->say(text, Tone::Bad, 0); }
+
+    bool sure(const QString &title, const QString &text, const QString &button) {
+        QMessageBox box(QMessageBox::Warning, "BetterDocker", title, QMessageBox::Cancel, this);
+        box.setTextFormat(Qt::PlainText);
+        box.setInformativeText(text);
+        auto *yes = box.addButton(button, QMessageBox::DestructiveRole);
+        box.setDefaultButton(QMessageBox::Cancel);
+        box.exec();
+        return box.clickedButton() == yes;
+    }
+
+    // ---- live updates ----
+
+    void watch() {
+        if (events) {
+            events->disconnect(this);
+            events->abort();
+        }
+        again.stop();
+        usageTimer.stop();
+        if (asleep) return showLog({});
+        refresh();
+        showDetails();
+        usageTimer.start(4000);
+        events = send("GET", "/events?filters=" + enc(R"({"type":["container","image","volume"]})"));
+        connect(events, &QNetworkReply::readyRead, this, [this] {
+            static const QRegularExpression matters(R"re("Action":"(?!exec_|top|resize))re");
+            if (QString::fromUtf8(events->readAll()).contains(matters)) soon.start(120);
+        });
+        connect(events, &QNetworkReply::finished, this, [this] { again.start(2000); });
+    }
+
+    void engineState(const QString &error) {
+        if (!error.isEmpty()) {
+            versionKnown = false;
+            offline->text->setText(error);
+            engine->setText("Not answering");
+            pages->setCurrentIndex(Offline);
+            return;
+        }
+        if (pages->currentIndex() == Offline) pages->setCurrentIndex(page);
+        if (versionKnown) return;
+        versionKnown = true;
+        get("/version", [this](const QJsonDocument &v) {
+            os = v["Os"].toString();
+            get("/_bd/status", [this](const QJsonDocument &s) { ownEngine = !s["Attached"].toBool(true); enableActions(); }, [](auto &, int) {});
+            engine->setText(QString("Engine %1\n%2 containers").arg(v["Version"].toString(), os == "windows" ? "Windows" : "Linux"));
+            shelf(Containers)->code->setText(os == "windows" ? "bd run -d -p 8222:8222 nats" : "bd run -d -p 8080:80 nginx");
+        }, [this](auto &, int) { versionKnown = false; });
+    }
+
+    void refresh() {
+        const Failed quiet = [](auto &, int) {};
+        get("/containers/json?all=1", [=, this](const QJsonDocument &d) {
+            engineState({});
+            showContainers(d);
+            get("/_bd/ready", [this](const QJsonDocument &r) { showReady(r); }, quiet);
+            get("/images/json", [this](const QJsonDocument &i) { imageList = i.array(); showImages(); }, quiet);
+            get("/volumes", [this](const QJsonDocument &v) { volumeList = v["Volumes"].toArray(); showVolumes(); }, quiet);
+            // Adding up sizes is slow, so only while someone looks.
+            if (page == Clean) get("/_bd/junk", [this](const QJsonDocument &j) { showJunk(j); });
+        }, [this](const QString &e, int) { engineState(e); });
+    }
+
+    void usage() {
+        if (page != Containers || usagePending || QApplication::activeModalWidget()) return;
+        for (const auto &c : std::as_const(known)) {
+            if (c["State"] != "running") continue;
+            const QString id = c["Id"].toString();
+            usagePending++;
+            call("GET", "/containers/" + id + "/stats?stream=0", {}, [=, this](const QJsonDocument &d) {
+                usagePending--;
+                auto *row = rows.value(id);
+                if (!row || known[id]["State"] != "running") return;
+                const double cpu = cpuPercent(d.object()), memory = memoryUsed(d.object());
+                auto &points = history[id];
+                points << cpu;
+                if (points.size() > 30) points.removeFirst();
+                row->setData(4, List::Spark, points);
+                row->number(4, QString::number(cpu, 'f', 1) + " %", cpu);
+                row->number(5, sizeText(memory), memory);
+            }, [this](auto &, int) { usagePending--; });
+        }
+    }
+
+    // ---- frame ----
+
+    // The few native widgets that need help to fit in. Colours are the system's, so this runs again when they change.
+    void dress() {
+        const auto c = Colors::now();
+        // Qt's own style, used where the desktop has none, still draws scroll bars from another age.
+        const QString bars = QApplication::style()->name() != "fusion" ? QString() : QString(R"(
+            QScrollBar { background: transparent; border: 0; }
+            QScrollBar:vertical { width: 12px; }
+            QScrollBar:horizontal { height: 12px; }
+            QScrollBar::handle { background: %1; border: 3px solid %2; border-radius: 6px; }
+            QScrollBar::handle:hover { background: %3; }
+            QScrollBar::handle:vertical { min-height: 36px; }
+            QScrollBar::handle:horizontal { min-width: 36px; }
+            QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::sub-page { background: %2; width: 0; height: 0; }
+            QDialog QScrollBar::handle { border-color: %4; }
+            QDialog QScrollBar::add-page, QDialog QScrollBar::sub-page { background: %4; }
+        )").arg(mix(c.text, c.surface, 0.72).name(), c.surface.name(), mix(c.text, c.surface, 0.5).name(), palette().color(QPalette::Window).name());
+        setStyleSheet(bars + QString(R"(
+            QLineEdit { background: %1; border: 1px solid %2; border-radius: 7px; padding: 6px 8px; selection-background-color: %3; }
+            QLineEdit:focus { border-color: %3; }
+            QHeaderView { background: %1; border: 0; }
+            #pages, #pages QAbstractScrollArea, #pages QScrollArea > QWidget > QWidget { background: %1; }
+            QSplitter::handle { background: %1; border-top: 1px solid %2; }
+            #side { background: %4; border-right: 1px solid %2; }
+        )").arg(c.surface.name(), c.line.name(), c.accent.name(), c.side.name()));
+    }
+
+    QWidget *sidebar() {
+        auto *side = new QFrame;
+        side->setObjectName("side");
+        side->setFixedWidth(212);
+        auto *l = new QVBoxLayout(side);
+        l->setContentsMargins(12, 16, 12, 14);
+        l->setSpacing(3);
+        auto *top = new QHBoxLayout;
+        auto *mark = new QLabel;
+        mark->setPixmap(appIcon().pixmap(QSize(28, 28), devicePixelRatioF()));
+        top->addWidget(mark);
+        top->addSpacing(4);
+        top->addWidget(label("BetterDocker", 1.15, QFont::DemiBold), 1);
+        l->addLayout(top);
+        l->addSpacing(16);
+        const std::pair<const char *, const char *> items[]{{"container", "Containers"}, {"image", "Images"}, {"volume", "Volumes"}, {"clean", "Free up space"}};
+        for (int i = 0; i < 4; i++) {
+            nav[i] = new Button(Button::Nav, items[i].first, items[i].second, keyName(QKeySequence(Qt::CTRL | Qt::Key(Qt::Key_1 + i))));
+            connect(nav[i], &QPushButton::clicked, this, [=, this] { go(Page(i)); });
+            l->addWidget(nav[i]);
+        }
+        l->addStretch();
+        engine = label("Connecting", 0.92, QFont::Normal, true);
+        engine->setContentsMargins(10, 0, 0, 0);
+        l->addWidget(engine);
+        return side;
+    }
+
+    // Title, a line about it, and what can be done here.
+    QWidget *header(Page p, const QString &title, const QList<QWidget *> &tools) {
+        auto *w = new QWidget;
+        auto *l = new QHBoxLayout(w);
+        l->setContentsMargins(20, 16, 20, 14);
+        l->setSpacing(8);
+        auto *words = new QVBoxLayout;
+        words->setSpacing(2);
+        words->addWidget(label(title, 1.6, QFont::DemiBold));
+        words->addWidget(subtitle[p] = label(" ", 1, QFont::Normal, true));
+        l->addLayout(words, 1);
+        for (auto *t : tools) l->addWidget(t);
+        return w;
+    }
+
+    QLineEdit *search(Page p, const QString &hint) {
+        auto *f = filters[p] = new QLineEdit;
+        f->setPlaceholderText(hint);
+        f->setClearButtonEnabled(true);
+        f->addAction(lineIcon("search"), QLineEdit::LeadingPosition);
+        f->setFixedWidth(220);
+        f->setToolTip(keyName(QKeySequence::Find));
+        connect(f, &QLineEdit::textChanged, this, [this] { applyFilter(); });
+        return f;
+    }
+
+    static QString keyName(const QKeySequence &k) { return k.toString(QKeySequence::NativeText); }
+
+    Button *runButton() {
+        auto *b = new Button(Button::Primary, "plus", "Run an image", keyName(QKeySequence::New));
+        connect(b, &QPushButton::clicked, this, [this] { runDialog(); });
+        return b;
+    }
+
+    static QWidget *stack(std::initializer_list<QWidget *> parts) {
+        auto *w = new QWidget;
+        auto *l = new QVBoxLayout(w);
+        l->setContentsMargins(0, 0, 0, 0);
+        l->setSpacing(0);
+        for (auto *p : parts) l->addWidget(p, p == *(parts.end() - 1));
+        return w;
+    }
+
+    QStackedWidget *shelve(Page p, QWidget *list, Empty *empty) {
+        shelves[p] = new QStackedWidget;
+        shelves[p]->addWidget(list);
+        shelves[p]->addWidget(empty);
+        return shelves[p];
+    }
+    Empty *shelf(Page p) { return static_cast<Empty *>(shelves[p]->widget(1)); }
+
+    template <typename F> QAction *action(QTreeWidget *list, const char *glyph, const QString &text, F run) {
+        auto *a = new QAction(lineIcon(glyph), text, this);
+        connect(a, &QAction::triggered, this, run);
+        list->addAction(a);
+        return a;
+    }
+
+    // A button that does what an action does, and is only there when that is possible.
+    Button *bound(QAction *a, Button::Kind kind, const QString &glyph, const QString &text) {
+        auto *b = new Button(kind, glyph, text, text.isEmpty() ? a->text() : QString());
+        connect(b, &QPushButton::clicked, a, &QAction::trigger);
+        const auto follow = [=] { b->setVisible(a->isEnabled()); };
+        connect(a, &QAction::changed, b, follow);
+        b->setVisible(false);
+        return b;
+    }
+
+    void shortcuts() {
+        const auto key = [this](const QKeySequence &k, auto run) { connect(new QShortcut(k, this), &QShortcut::activated, this, run); };
+        for (int i = 0; i < 4; i++) key(QKeySequence(Qt::CTRL | Qt::Key(Qt::Key_1 + i)), [=, this] { go(Page(i)); });
+        key(QKeySequence::New, [this] { runDialog(); });
+        key(QKeySequence::Refresh, [this] { refresh(); });
+        key(QKeySequence::Find, [this] {
+            auto *f = page == Containers && details->isVisible() && view == Log && details->isAncestorOf(QApplication::focusWidget()) ? finder : page < Clean ? filters[page] : nullptr;
+            if (!f) return;
+            f->setFocus(Qt::ShortcutFocusReason);
+            f->selectAll();
+        });
+        key(Qt::Key_Escape, [this] {
+            auto *f = qobject_cast<QLineEdit *>(QApplication::focusWidget());
+            if (f && !f->text().isEmpty()) f->clear();
+            else containers->clearSelection();
+        });
+    }
+
+    // Fills a plain list again and keeps the selection and the place.
+    template <typename F> static void fill(List *t, const QJsonArray &list, F make) {
+        QSet<QString> chosen;
+        for (auto *i : t->selectedItems()) chosen << static_cast<Row *>(i)->id();
+        const int scroll = t->verticalScrollBar()->value();
+        t->clear();
+        QList<QTreeWidgetItem *> items;
+        for (const auto &v : list) items << make(v.toObject());
+        t->addTopLevelItems(items);
+        for (auto *i : items) i->setSelected(chosen.contains(static_cast<Row *>(i)->id()));
+        t->doItemsLayout();
+        t->verticalScrollBar()->setValue(scroll);
+    }
+
+    void applyFilter() {
+        const QString want = filters[Containers]->text().trimmed();
+        for (auto *p : std::as_const(projects)) p->setHidden(true);
+        int visible = 0;
+        for (auto [id, row] : rows.asKeyValueRange()) {
+            const QString project = row->parent() ? row->parent()->text(0) : QString();
+            const bool hide = !(nameOf(known[id]) + ' ' + known[id]["Image"].toString() + ' ' + project).contains(want, Qt::CaseInsensitive);
+            row->setHidden(hide);
+            if (hide) continue;
+            visible++;
+            if (row->parent()) row->parent()->setHidden(false);
+        }
+        shelves[Containers]->setCurrentIndex(known.isEmpty() ? 1 : visible ? 0 : 2);
+        noMatch->text->setText("Nothing here is called " + want + ", and no image or project is either.");
+        for (auto [p, list] : {std::pair(Images, images), std::pair(Volumes, volumes)}) {
+            for (int i = 0; i < list->topLevelItemCount(); i++) list->topLevelItem(i)->setHidden(!list->topLevelItem(i)->text(0).contains(filters[p]->text().trimmed(), Qt::CaseInsensitive));
+        }
+    }
+
+    // ---- containers ----
+
+    QWidget *containersPage() {
+        containers = new List({"Name", "State", "Ready in", "Ports", "Processor", "Memory", ""});
+        containers->widths({150, 80, 130, 150, 88, 88});
+        containers->numbers({4, 5});
+        startAction = action(containers, "play", "Start", [this] { command(chosen(false), "start"); });
+        stopAction = action(containers, "stop", "Stop", [this] { command(chosen(true), "stop"); });
+        restartAction = action(containers, "restart", "Restart", [this] { command(chosen(true), "restart"); });
+        shellAction = action(containers, "terminal", "Open shell", [this] { openShell(chosen(true).first()["Id"].toString()); });
+        editAction = action(containers, "rename", "Change…", [this] { edit((chosen(true) + chosen(false)).first()["Id"].toString()); });
+        browseAction = action(containers, "globe", "Open in browser", [this] { browse(); });
+        deleteAction = action(containers, "trash", "Delete", [this] { remove(chosen(false)); });
+        deleteAction->setShortcuts({Qt::Key_Delete, Qt::Key_Backspace}); // Mac keyboards only have the second
+        deleteAction->setShortcutContext(Qt::WidgetShortcut);
+        containers->hit = [this](Row *row, const QString &what) {
+            if (what.startsWith("link ")) {
+                if (!what.contains('/')) QDesktopServices::openUrl(QUrl("http://localhost:" + what.mid(5)));
+                return;
+            }
+            QList<QJsonObject> up, down;
+            const auto sort = [&](const QString &id) { if (known.contains(id)) (isUp(known[id]) ? up : down) << known[id]; };
+            sort(row->id());
+            for (int i = 0; i < row->childCount(); i++) sort(static_cast<Row *>(row->child(i))->id());
+            if (what == "play") command(down, "start");
+            else if (what == "stop") command(up, "stop");
+            else if (what == "trash") remove(down);
+            else if (what == "terminal" && !up.isEmpty()) openShell(up.first()["Id"].toString());
+        };
+        connect(containers, &QTreeWidget::itemSelectionChanged, this, [this] { enableActions(); showDetails(); });
+
+        bulk = new QWidget;
+        auto *many = new QHBoxLayout(bulk);
+        many->setContentsMargins(0, 0, 0, 0);
+        many->addWidget(bound(startAction, Button::Plain, "play", "Start"));
+        many->addWidget(bound(stopAction, Button::Plain, "stop", "Stop"));
+        many->addWidget(bound(deleteAction, Button::Plain, "trash", "Delete"));
+        bulk->hide();
+
+        noMatch = new Empty("search", "No container matches", {});
+        auto *empty = new Empty("container", "No containers yet", "Run an image here or from a terminal. Whatever you start there shows up here at once.", runButton());
+        empty->code->setText("bd run -d -p 8080:80 nginx");
+        empty->code->show();
+        shelve(Containers, containers, empty)->addWidget(noMatch);
+        split = new QSplitter(Qt::Vertical);
+        split->setHandleWidth(7);
+        split->addWidget(shelves[Containers]);
+        split->addWidget(detailsPanel());
+        split->setSizes({360, 320});
+        split->setStretchFactor(0, 1);
+        split->setChildrenCollapsible(false);
+        auto *page = stack({header(Containers, "Containers", {bulk, search(Containers, "Find a container"), runButton()}), split});
+        enableActions();
+        return page;
+    }
+
+    // The selected containers; choosing a project means all of its containers.
+    QList<QJsonObject> chosen(bool running) const {
+        QSet<QString> ids;
+        for (auto *i : containers->selectedItems()) {
+            ids << static_cast<Row *>(i)->id();
+            for (int k = 0; k < i->childCount(); k++) ids << static_cast<Row *>(i->child(k))->id();
+        }
+        QList<QJsonObject> out;
+        for (const auto &id : std::as_const(ids)) {
+            if (known.contains(id) && isUp(known[id]) == running) out << known[id];
+        }
+        return out;
+    }
+
+    static bool isUp(const QJsonObject &c) { return QStringList{"running", "restarting", "paused"}.contains(c["State"].toString()); }
+
+    // "web" or "3 containers"
+    static QString called(const QList<QJsonObject> &list) { return list.size() == 1 ? nameOf(list.first()) : plural(list.size(), "container"); }
+
+    void command(const QList<QJsonObject> &list, const QString &verb) {
+        if (list.isEmpty()) return;
+        const QString doing = verb == "start" ? "Starting" : verb == "stop" ? "Stopping" : "Restarting";
+        QList<Call> calls;
+        for (const auto &c : list) {
+            const QString id = c["Id"].toString();
+            busy[id] = doing;
+            dressRow(id);
+            calls << Call{"POST", "/containers/" + id + '/' + verb, id};
+        }
+        act(calls, (verb == "start" ? "Started " : verb == "stop" ? "Stopped " : "Restarted ") + called(list));
+    }
+
+    void remove(const QList<QJsonObject> &list) {
+        if (list.isEmpty()) return;
+        QList<Call> calls;
+        QStringList names;
+        for (const auto &c : list) names << nameOf(c), calls << Call{"DELETE", "/containers/" + c["Id"].toString(), {}};
+        if (sure("Delete " + called(list) + "?", (names.size() > 1 ? names.join(", ") + "\n\n" : QString()) + "Files saved inside are lost. Volumes stay.", "Delete")) act(calls, "Deleted " + called(list));
+    }
+
+    static QList<int> webPorts(const QList<QJsonObject> &list) {
+        QSet<int> ports;
+        for (const auto &c : list) {
+            for (const QJsonValue p : c["Ports"].toArray()) {
+                if (p["Type"] == "tcp" && p["PublicPort"].toInt()) ports << p["PublicPort"].toInt();
+            }
+        }
+        auto out = ports.values();
+        std::sort(out.begin(), out.end());
+        return out;
+    }
+
+    void browse() {
+        const auto ports = webPorts(chosen(true));
+        int port = ports.first();
+        if (ports.size() > 1) {
+            QMenu menu;
+            for (int p : ports) menu.addAction(QString("Port %1").arg(p))->setData(p);
+            auto *picked = menu.exec(QCursor::pos());
+            if (!picked) return;
+            port = picked->data().toInt();
+        }
+        QDesktopServices::openUrl(QUrl(QString("http://localhost:%1").arg(port)));
+    }
+
+    void openShell(const QString &id) {
+        const QString bd = QDir(QCoreApplication::applicationDirPath()).absoluteFilePath(
+#ifdef Q_OS_WIN
+            "../bd.exe"
+#elif defined(Q_OS_MACOS)
+            "../../../../bd" // out of BetterDocker.app/Contents/MacOS
+#else
+            "../bd"
+#endif
+        );
+        QProcess p;
+#ifdef Q_OS_WIN
+        p.setProgram(bd);
+        p.setArguments({"exec", "-it", id, "cmd"});
+        p.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *a) {
+            a->flags |= CREATE_NEW_CONSOLE;
+            a->startupInfo->dwFlags &= ~STARTF_USESTDHANDLES;
+        });
+        if (!p.startDetached()) warn("The shell could not open: " + p.errorString());
+#elif defined(Q_OS_MACOS)
+        p.setProgram("osascript");
+        p.setArguments({"-e", "on run argv", "-e", "tell application \"Terminal\"", "-e", "activate", "-e", "do script (quoted form of item 1 of argv) & \" exec -it \" & (quoted form of item 2 of argv) & \" sh\"", "-e", "end tell", "-e", "end run", bd, id});
+        if (!p.startDetached()) warn("The shell could not open: " + p.errorString());
+#else
+        const QList<QStringList> terminals{{"xdg-terminal-exec"}, {"konsole", "-e"}, {"ptyxis", "--"}, {"gnome-terminal", "--"}, {"alacritty", "-e"}, {"kitty"}, {"foot"}, {"ghostty", "-e"}, {"xfce4-terminal", "-x"}, {"xterm", "-e"}};
+        QStringList names;
+        for (const auto &t : terminals) {
+            names << t.first();
+            if (QStandardPaths::findExecutable(t.first()).isEmpty()) continue;
+            p.setProgram(t.first());
+            p.setArguments(t.mid(1) + QStringList{bd, "exec", "-it", id, "sh"});
+            if (p.startDetached()) return;
+        }
+        warn("None of these terminals is installed: " + names.join(", "));
+#endif
+    }
+
+    void enableActions() {
+        const auto up = chosen(true), down = chosen(false);
+        startAction->setEnabled(!down.isEmpty());
+        stopAction->setEnabled(!up.isEmpty());
+        restartAction->setEnabled(!up.isEmpty());
+        deleteAction->setEnabled(!down.isEmpty() && up.isEmpty());
+        shellAction->setEnabled(up.size() == 1 && down.isEmpty() && up.first()["State"] == "running");
+        browseAction->setEnabled(!webPorts(up).isEmpty());
+        const auto n = up.size() + down.size();
+        editAction->setEnabled(ownEngine && n == 1);
+        const auto items = containers->selectedItems();
+        bulk->setVisible(n > 1 || (n == 1 && items.first()->childCount()));
+        countContainers();
+    }
+
+    void countContainers() {
+        const auto running = std::count_if(known.begin(), known.end(), [](const auto &c) { return isUp(c); });
+        const auto selected = chosen(true).size() + chosen(false).size();
+        nav[Containers]->setNote(known.isEmpty() ? QString() : QString("%1 / %2").arg(running).arg(known.size()));
+        subtitle[Containers]->setText(selected > 1 ? QString("%1 selected").arg(selected) : known.isEmpty() ? " " : QString("%1 running, %2 stopped").arg(running).arg(known.size() - running));
+    }
+
+    static Tone toneOf(const QString &state) {
+        if (state == "Running" || state == "Healthy") return Tone::Good;
+        if (state == "Starting" || state == "Paused" || state == "Stopping" || state == "Restarting") return Tone::Wait;
+        return state == "Stopped" ? Tone::Plain : Tone::Bad;
+    }
+
+    // Everything in a container's row that comes from the container itself.
+    void dressRow(const QString &id) {
+        auto *row = rows.value(id);
+        if (!row) return;
+        const auto c = known[id];
+        const QString service = c["Labels"]["com.docker.compose.service"].toString(), doing = busy.value(id), state = doing.isEmpty() ? stateOf(c) : doing;
+        const Tone tone = toneOf(state);
+        row->setText(0, service.isEmpty() ? nameOf(c) : service);
+        row->setData(0, List::Sub, c["Image"].toString());
+        row->setData(0, List::Glyph, "container");
+        row->setData(0, List::Pill, int(tone));
+        row->setText(1, state);
+        row->setData(1, List::Pill, int(tone));
+        row->setData(1, List::Sub, doing.isEmpty() ? sinceOf(c) : QString());
+        QMap<int, QString> ports;
+        for (const QJsonValue p : c["Ports"].toArray()) {
+            if (const int n = p["PublicPort"].toInt()) ports[n] = QString::number(n) + (p["Type"] == "udp" ? "/udp" : "");
+        }
+        row->setText(3, ports.values().join(", "));
+        row->setData(3, List::Links, QStringList(ports.values()));
+        if (!isUp(c)) {
+            history.remove(id);
+            for (int n : {2, 4, 5}) row->setText(n, {}), row->setData(n, Qt::UserRole + 1, {});
+            row->setData(4, List::Spark, {});
+        }
+        row->setData(6, List::Buttons, !doing.isEmpty() ? QStringList() : isUp(c) ? QStringList{"terminal|Open shell", "stop|Stop"} : QStringList{"trash|Delete", "play|Start"});
+        if (id == shown) dressDetails();
+    }
+
+    void showContainers(const QJsonDocument &d) {
+        const QString before = known.value(shown)["State"].toString();
+        known.clear();
+        for (const QJsonValue v : d.array()) known[v["Id"].toString()] = v.toObject();
+        containers->setSortingEnabled(false); // rows must not move while they are being filled in
+        for (const auto &id : rows.keys()) {
+            if (!known.contains(id)) delete rows.take(id), history.remove(id);
+        }
+        for (const auto &c : std::as_const(known)) {
+            const QString id = c["Id"].toString(), project = c["Labels"]["com.docker.compose.project"].toString();
+            auto *&row = rows[id];
+            if (!row) {
+                if (!project.isEmpty() && !projects.contains(project)) {
+                    auto *p = projects[project] = new Row(containers, {project});
+                    List::height(p, 44);
+                    p->setExpanded(true);
+                }
+                row = project.isEmpty() ? new Row(containers) : new Row(projects[project]);
+                row->setData(0, Qt::UserRole, id);
+                row->setTextAlignment(4, Qt::AlignRight);
+                row->setTextAlignment(5, Qt::AlignRight);
+                List::height(row, 60);
+            }
+            dressRow(id);
+        }
+        for (const auto &name : projects.keys()) {
+            auto *p = projects[name];
+            if (!p->childCount()) {
+                delete projects.take(name);
+                continue;
+            }
+            int up = 0;
+            for (int i = 0; i < p->childCount(); i++) up += isUp(known[static_cast<Row *>(p->child(i))->id()]);
+            p->setData(0, List::Sub, QString("%1 of %2 running").arg(up).arg(p->childCount()));
+            QStringList can;
+            if (up < p->childCount()) can << "play|Start all";
+            if (up) can << "stop|Stop all";
+            p->setData(6, List::Buttons, can);
+        }
+        containers->setSortingEnabled(true);
+        applyFilter();
+        enableActions();
+        showDetails(before != known.value(shown)["State"].toString());
+        static bool first = true;
+        if (std::exchange(first, false)) usage();
+    }
+
+    void showReady(const QJsonDocument &d) {
+        for (auto [id, row] : rows.asKeyValueRange()) {
+            const auto ms = d[id];
+            if (ms.isDouble() && known[id]["State"] == "running") row->number(2, QString::number(ms.toDouble() / 1000, 'f', 1) + " s", ms.toDouble());
+            else row->setText(2, {});
+        }
+    }
+
+    // ---- details of one container ----
+
+    QWidget *detailsPanel() {
+        details = new QWidget;
+        auto *all = new QVBoxLayout(details);
+        all->setContentsMargins(0, 0, 0, 0);
+        all->setSpacing(0);
+
+        auto *top = new QHBoxLayout;
+        top->setContentsMargins(20, 8, 14, 6);
+        top->setSpacing(4);
+        top->addWidget(detailName = label({}, 1.15, QFont::DemiBold));
+        top->addSpacing(8);
+        top->addWidget(detailState = label({}, 0.95, QFont::DemiBold));
+        top->addStretch(1);
+        top->addWidget(detailStart = bound(startAction, Button::Plain, "play", "Start"));
+        top->addWidget(detailStop = bound(stopAction, Button::Plain, "stop", "Stop"));
+        top->addWidget(bound(restartAction, Button::Plain, "restart", "Restart"));
+        top->addWidget(bound(shellAction, Button::Plain, "terminal", "Shell"));
+        top->addWidget(bound(browseAction, Button::Plain, "globe", "Open"));
+        top->addWidget(bound(editAction, Button::Plain, "rename", "Change"));
+        top->addWidget(bound(deleteAction, Button::Ghost, "trash", {}));
+        auto *close = new Button(Button::Ghost, "close", {}, "Close (Esc)");
+        connect(close, &QPushButton::clicked, containers, &QTreeWidget::clearSelection);
+        top->addWidget(close);
+        all->addLayout(top);
+
+        auto *bar = new QWidget;
+        bar->setMinimumHeight(44);
+        auto *tabs = new QHBoxLayout(bar);
+        tabs->setContentsMargins(14, 2, 14, 6);
+        tabs->setSpacing(2);
+        const char *names[]{"Log", "Startup", "Settings"};
+        for (int i = 0; i < 3; i++) {
+            tabs->addWidget(segments[i] = new Button(Button::Segment, {}, names[i]));
+            connect(segments[i], &QPushButton::clicked, this, [=, this] { look(View(i)); });
+        }
+        segments[0]->setChecked(true);
+        tabs->addStretch(1);
+        logTools = new QWidget;
+        auto *tools = new QHBoxLayout(logTools);
+        tools->setContentsMargins(0, 0, 0, 0);
+        tools->addWidget(found = label({}, 0.92, QFont::Normal, true));
+        finder = new QLineEdit;
+        finder->setPlaceholderText("Find in log");
+        finder->setClearButtonEnabled(true);
+        finder->addAction(lineIcon("search"), QLineEdit::LeadingPosition);
+        finder->setFixedWidth(200);
+        finder->setToolTip("Enter for the next match, Shift+Enter for the one before");
+        tools->addWidget(finder);
+        auto *copy = new Button(Button::Ghost, "copy", {}, "Copy the log");
+        connect(copy, &QPushButton::clicked, this, [this] {
+            QGuiApplication::clipboard()->setText(log->toPlainText());
+            good("Copied the log");
+        });
+        tools->addWidget(copy);
+        tabs->addWidget(logTools);
+        all->addWidget(bar);
+
+        log = new QPlainTextEdit;
+        log->setReadOnly(true);
+        log->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+        log->setFrameShape(QFrame::NoFrame);
+        log->setMaximumBlockCount(5000);
+        log->document()->setDocumentMargin(12);
+        log->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
+        logColors = new LogColors(log->document());
+        connect(finder, &QLineEdit::textChanged, this, [this](const QString &t) { logColors->find(t); findInLog(true, true); });
+        connect(finder, &QLineEdit::returnPressed, this, [this] { findInLog(!(QGuiApplication::keyboardModifiers() & Qt::ShiftModifier), false); });
+        newest = new Button(Button::Primary, "down", "Newest");
+        newest->setParent(log);
+        newest->hide();
+        connect(newest, &QPushButton::clicked, this, [this] { log->verticalScrollBar()->setValue(log->verticalScrollBar()->maximum()); });
+        const auto place = [this] {
+            auto *b = log->verticalScrollBar();
+            newest->adjustSize();
+            newest->move(log->viewport()->width() - newest->width() - 16, log->height() - newest->height() - 14);
+            newest->setVisible(b->value() < b->maximum());
+        };
+        connect(log->verticalScrollBar(), &QScrollBar::valueChanged, this, place);
+        connect(log->verticalScrollBar(), &QScrollBar::rangeChanged, this, place);
+
+        views = new QStackedWidget;
+        views->addWidget(log);
+        for (auto **w : {&startup, &settings}) {
+            auto *scroll = new QScrollArea;
+            scroll->setFrameShape(QFrame::NoFrame);
+            scroll->setWidgetResizable(true);
+            scroll->setBackgroundRole(QPalette::Base);
+            *w = scroll;
+            views->addWidget(scroll);
+        }
+        all->addWidget(views, 1);
+        details->hide();
+        return details;
+    }
+
+    void findInLog(bool forward, bool fresh) {
+        const QString want = finder->text();
+        const auto count = want.isEmpty() ? 0 : log->toPlainText().count(want, Qt::CaseInsensitive);
+        found->setText(want.isEmpty() ? QString() : count ? QString("%1 match%2").arg(count).arg(count == 1 ? "" : "es") : "No match");
+        if (!count) return;
+        if (fresh) log->moveCursor(QTextCursor::End); // the newest match is the likely one
+        const QTextDocument::FindFlags way = forward && !fresh ? QTextDocument::FindFlags() : QTextDocument::FindBackward;
+        if (log->find(want, way)) return;
+        log->moveCursor(way ? QTextCursor::End : QTextCursor::Start);
+        log->find(want, way);
+    }
+
+    void dressDetails() {
+        const auto c = known.value(shown);
+        const QString state = busy.value(shown, stateOf(c)), since = sinceOf(c);
+        detailName->setText(nameOf(c));
+        detailState->setText(state);
+        detailState->setStyleSheet("color: " + Colors::now().of(toneOf(state)).name());
+        detailState->setToolTip(since.toHtmlEscaped());
+    }
+
+    void showDetails(bool reload = false) {
+        const auto items = containers->selectedItems();
+        QString id = items.size() == 1 ? static_cast<Row *>(items.first())->id() : QString();
+        if (!known.contains(id)) id.clear();
+        if (id == shown && !reload && (logStream || id.isEmpty() || view != Log)) return;
+        if (id == shown && !reload && !isUp(known[id])) return; // a stopped container's log has ended
+        if (id != shown) finder->clear();
+        shown = id;
+        details->setVisible(!id.isEmpty());
+        showLog(view == Log ? id : QString());
+        if (id.isEmpty()) return;
+        dressDetails();
+        containers->scrollToItem(rows[id]);
+        const auto place = [=, this](QWidget *where, QWidget *what) {
+            if (id == shown) static_cast<QScrollArea *>(where)->setWidget(what);
+            else delete what;
+        };
+        if (view == Startup) {
+            place(startup, note("Looking at the last start"));
+            get("/_bd/why?id=" + id, [=, this](const QJsonDocument &d) { place(startup, startReport(d)); }, [=, this](const QString &e, int) { place(startup, note(e)); });
+        } else if (view == Settings) {
+            get("/containers/" + id + "/json", [=, this](const QJsonDocument &d) { place(settings, settingsReport(d)); }, [=, this](const QString &e, int) { place(settings, note(e)); });
+        }
+    }
+
+    void showLog(const QString &id) {
+        if (logStream) {
+            logStream->disconnect(this);
+            logStream->abort();
+        }
+        logStream = nullptr;
+        log->clear();
+        if (id.isEmpty()) return;
+        log->setPlaceholderText("This container has not written anything yet.");
+        get("/containers/" + id + "/json", [=, this](const QJsonDocument &d) {
+            if (id != shown || logStream || asleep || view != Log) return;
+            auto reader = std::make_shared<LogReader>(d["Config"]["Tty"].toBool());
+            logStream = send("GET", "/containers/" + id + "/logs?stdout=1&stderr=1&follow=1&tail=1000");
+            connect(logStream, &QNetworkReply::readyRead, this, [=, this] {
+                auto *bar = log->verticalScrollBar();
+                const bool atEnd = bar->value() == bar->maximum();
+                QTextCursor end(log->document());
+                end.movePosition(QTextCursor::End);
+                end.insertText(reader->read(logStream->readAll()));
+                if (atEnd) bar->setValue(bar->maximum());
+            });
+        }, [this](const QString &e, int) { log->setPlaceholderText(e); });
+    }
+
+    // A page of rows inside the details.
+    static std::pair<QWidget *, QVBoxLayout *> sheet() {
+        auto *w = new QWidget;
+        auto *l = new QVBoxLayout(w);
+        l->setContentsMargins(20, 10, 20, 20);
+        l->setSpacing(6);
+        return {w, l};
+    }
+    static QLabel *words(const QString &text, bool dim = false) {
+        auto *l = label(text, 1, QFont::Normal, dim);
+        l->setWordWrap(true);
+        l->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        return l;
+    }
+    static QWidget *note(const QString &text) {
+        auto [w, l] = sheet();
+        l->addWidget(words(text, true));
+        l->addStretch();
+        return w;
+    }
+
+    static QWidget *startReport(const QJsonDocument &d) {
+        auto [w, l] = sheet();
+        double longest = 1;
+        for (const char *k : {"phases", "gaps"}) {
+            for (const QJsonValue v : d[k].toArray()) longest = qMax(longest, v[0].toDouble());
+        }
+        const auto time = [&, l = l](double ms, const QString &text) {
+            auto *row = new QHBoxLayout;
+            auto *much = label(QString::number(ms / 1000, 'f', 2) + " s", 1, QFont::DemiBold);
+            much->setFixedWidth(76);
+            row->addWidget(much, 0, Qt::AlignTop);
+            row->addWidget(words(text), 1);
+            l->addLayout(row);
+            l->addWidget(new Meter(ms / longest, ms > 10000 ? Tone::Bad : ms > 3000 ? Tone::Wait : Tone::Good));
+            l->addSpacing(8);
+        };
+        const auto heading = [l = l](const QString &t) { l->addSpacing(4), l->addWidget(label(t, 1.08, QFont::DemiBold)); };
+        // Advice first: it is what people came for.
+        heading("What to change");
+        const auto advice = d["findings"].toArray();
+        if (advice.isEmpty()) l->addWidget(words("No setting is slowing this container down. Any time left is the program itself.", true));
+        for (const QJsonValue f : advice) l->addWidget(words(f.toString()));
+        l->addSpacing(8);
+        heading("Where the time went");
+        for (const QJsonValue p : d["phases"].toArray()) time(p[0].toDouble(), p[1].toString().replace(0, 1, p[1].toString().left(1).toUpper()));
+        const auto gaps = d["gaps"].toArray();
+        if (!gaps.isEmpty()) heading("Longest waits inside the container");
+        for (const QJsonValue g : gaps) time(g[0].toDouble(), "After: " + g[1].toString() + "\nBefore: " + g[2].toString());
+        l->addStretch();
+        return w;
+    }
+
+    static QWidget *settingsReport(const QJsonDocument &d) {
+        auto *w = new QWidget;
+        auto *grid = new QGridLayout(w);
+        grid->setContentsMargins(20, 10, 20, 20);
+        grid->setHorizontalSpacing(24);
+        grid->setVerticalSpacing(12);
+        grid->setColumnStretch(1, 1);
+        int row = 0;
+        const auto add = [&](const QString &name, const QStringList &values) {
+            grid->addWidget(label(name, 1, QFont::Normal, true), row, 0, Qt::AlignTop);
+            grid->addWidget(words(values.isEmpty() ? "none" : values.join('\n'), values.isEmpty()), row++, 1);
+        };
+        const auto strings = [](const QJsonValue &v) { return v.toVariant().toStringList(); };
+        QStringList folders, ports;
+        for (const QJsonValue m : d["Mounts"].toArray()) folders << (m["Name"].toString().isEmpty() ? m["Source"] : m["Name"]).toString() + "  →  " + m["Destination"].toString();
+        const auto bindings = d["HostConfig"]["PortBindings"].toObject();
+        for (auto it = bindings.begin(); it != bindings.end(); ++it) {
+            for (const QJsonValue b : it.value().toArray()) ports << (b["HostIp"].toString() == "127.0.0.1" ? "this computer only" : "every network") + QString(", %1  →  %2").arg(b["HostPort"].toString(), it.key());
+        }
+        const QString restart = d["HostConfig"]["RestartPolicy"]["Name"].toString();
+        add("Image", {d["Config"]["Image"].toString()});
+        add("Command", {(QStringList(d["Path"].toString()) + strings(d["Args"])).join(' ')});
+        add("Ports", ports);
+        add("Folders and volumes", folders);
+        add("Networks", d["NetworkSettings"]["Networks"].toObject().keys());
+        add("Restarts", {restart == "always" ? "always" : restart == "unless-stopped" ? "always, unless you stop it" : restart == "on-failure" ? "when it crashes" : "never"});
+        add("Id", {d["Id"].toString().left(12)});
+        const auto env = strings(d["Config"]["Env"]);
+        grid->addWidget(label("Environment", 1, QFont::Normal, true), row, 0, Qt::AlignTop);
+        auto *values = words(env.join('\n'));
+        values->hide();
+        grid->addWidget(values, row, 1);
+        if (env.isEmpty()) values->setText("none"), values->show();
+        else {
+            auto *show = new Button(Button::Plain, {}, "Show " + plural(env.size(), "value"), "They may contain passwords");
+            connect(show, &QPushButton::clicked, values, [=] { show->hide(), values->show(); });
+            grid->addWidget(show, row, 1, Qt::AlignLeft | Qt::AlignTop);
+        }
+        grid->setRowStretch(row + 1, 1);
+        return w;
+    }
+
+    // ---- images ----
+
+    QWidget *imagesPage() {
+        images = new List({"Image", "Used by", "Last used", "Size", ""});
+        images->widths({170, 130, 120, 96});
+        images->sortByColumn(3, Qt::DescendingOrder);
+        const auto remove = [this](const QList<QTreeWidgetItem *> &list) {
+            if (list.isEmpty()) return;
+            QStringList names;
+            QList<Call> calls;
+            for (auto *i : list) names << i->text(0), calls << Call{"DELETE", "/images/" + enc(static_cast<Row *>(i)->id()), {}};
+            const QString what = names.size() == 1 ? names.first() : plural(names.size(), "image");
+            if (sure("Delete " + what + "?", (names.size() > 1 ? names.join(", ") + "\n\n" : QString()) + "You can download it again if it came from a registry. Images you built are gone.", "Delete")) act(calls, "Deleted " + what);
+        };
+        action(images, "play", "Run", [this] { if (auto l = images->selectedItems(); l.size() == 1) runDialog(static_cast<Row *>(l.first())->id()); });
+        auto *del = action(images, "trash", "Delete", [=, this] { remove(images->selectedItems()); });
+        del->setShortcuts({Qt::Key_Delete, Qt::Key_Backspace});
+        del->setShortcutContext(Qt::WidgetShortcut);
+        images->hit = [=, this](Row *row, const QString &what) {
+            if (what == "play") runDialog(row->id());
+            else if (what == "trash") remove({row});
+        };
+        auto *top = header(Images, "Images", {search(Images, "Find an image"), runButton()});
+        return stack({top, shelve(Images, images, new Empty("image", "No images yet", "Running an image downloads it, and then it shows up here.", runButton()))});
+    }
+
+    void showImages() {
+        double total = 0, largest = 1;
+        QHash<QString, int> users;
+        QSet<QString> running;
+        for (const auto &c : std::as_const(known)) {
+            users[c["ImageID"].toString()]++;
+            if (isUp(c)) running << c["ImageID"].toString();
+        }
+        const auto now = QDateTime::currentSecsSinceEpoch();
+        for (const QJsonValue i : std::as_const(imageList)) total += i["Size"].toDouble(), largest = qMax(largest, i["Size"].toDouble());
+        fill(images, imageList, [&](const QJsonObject &i) {
+            const QString tag = i["RepoTags"][0].toString(), id = i["Id"].toString();
+            const bool named = !tag.isEmpty() && tag != "<none>:<none>";
+            auto *row = new Row({named ? tag : "Untagged image"});
+            List::height(row, 60);
+            row->setData(0, Qt::UserRole, named ? tag : id);
+            row->setData(0, List::Glyph, "image");
+            row->setData(0, List::Pill, int(users.value(id) ? Tone::Accent : Tone::Plain));
+            row->setData(0, List::Sub, id.section(':', -1).left(12) + ", made " + ago(now - qint64(i["Created"].toDouble())));
+            const int n = users.value(id);
+            row->number(1, n ? plural(n, "container") : "Not used", n);
+            row->setData(1, List::Pill, int(n ? Tone::Accent : Tone::Plain));
+            // Docker's own engine does not keep track of this.
+            const double used = running.contains(id) ? double(now) : i["LastUsed"].toDouble(), bytes = i["Size"].toDouble();
+            row->number(2, running.contains(id) ? "In use now" : used ? ago(now - qint64(used)) : "Not known", used);
+            row->number(3, sizeText(bytes), bytes);
+            row->setData(3, List::Share, bytes / largest);
+            row->setData(4, List::Buttons, n ? QStringList{"play|Run"} : QStringList{"trash|Delete", "play|Run"});
+            return row;
+        });
+        nav[Images]->setNote(imageList.isEmpty() ? QString() : QString::number(imageList.size()));
+        subtitle[Images]->setText(imageList.isEmpty() ? " " : plural(imageList.size(), "image") + ", " + sizeText(total));
+        shelves[Images]->setCurrentIndex(imageList.isEmpty());
+        applyFilter();
+    }
+
+    // ---- volumes ----
+
+    QWidget *volumesPage() {
+        volumes = new List({"Volume", "Used by", ""});
+        volumes->widths({300, 96});
+        volumes->setSelectionMode(QAbstractItemView::SingleSelection);
+        const auto rename = [this](const QString &from) {
+            bool ok = false;
+            const QString to = QInputDialog::getText(this, "Rename volume", "New name for " + from.toHtmlEscaped() + ":", QLineEdit::Normal, from, &ok).trimmed();
+            if (ok && !to.isEmpty() && to != from) act({{"POST", "/_bd/volumes/rename?from=" + enc(from) + "&to=" + enc(to), {}}}, "Renamed to " + to);
+        };
+        const auto picked = [this] { return volumes->selectedItems().isEmpty() ? QString() : volumes->selectedItems().first()->text(0); };
+        action(volumes, "save", "Back up…", [=, this] { if (!picked().isEmpty()) backUp(picked()); });
+        action(volumes, "rename", "Rename…", [=] { if (!picked().isEmpty()) rename(picked()); });
+        volumes->hit = [=, this](Row *row, const QString &what) {
+            if (what == "save") backUp(row->id());
+            else if (what == "rename") rename(row->id());
+        };
+        auto *top = header(Volumes, "Volumes", {search(Volumes, "Find a volume")});
+        return stack({top, shelve(Volumes, volumes, new Empty("volume", "No volumes yet", "Volumes keep data when a container is deleted. They show up here once a container uses one."))});
+    }
+
+    void showVolumes() {
+        QHash<QString, QStringList> users;
+        for (const auto &c : std::as_const(known)) {
+            for (const QJsonValue m : c["Mounts"].toArray()) users[m["Name"].toString()] << nameOf(c);
+        }
+        fill(volumes, volumeList, [&](const QJsonObject &v) {
+            const QString name = v["Name"].toString();
+            const auto by = users.value(name);
+            auto *row = new Row({name, by.isEmpty() ? "Not used" : by.join(", ")});
+            List::height(row, 60);
+            row->setData(0, Qt::UserRole, name);
+            row->setData(0, List::Glyph, "volume");
+            row->setData(0, List::Pill, int(by.isEmpty() ? Tone::Plain : Tone::Accent));
+            row->setData(0, List::Sub, v["Mountpoint"].toString());
+            row->setData(1, List::Pill, int(by.isEmpty() ? Tone::Plain : Tone::Accent));
+            // The service only renames a volume no container has.
+            row->setData(2, List::Buttons, by.isEmpty() ? QStringList{"rename|Rename", "save|Back up"} : QStringList{"save|Back up"});
+            return row;
+        });
+        nav[Volumes]->setNote(volumeList.isEmpty() ? QString() : QString::number(volumeList.size()));
+        subtitle[Volumes]->setText(volumeList.isEmpty() ? " " : plural(volumeList.size(), "volume"));
+        shelves[Volumes]->setCurrentIndex(volumeList.isEmpty());
+        applyFilter();
+    }
+
+    void backUp(const QString &name) {
+        const QString path = QFileDialog::getSaveFileName(this, "Back up " + name, QDir::home().filePath(name + ".tar.gz"), "Archives (*.tar.gz)");
+        if (path.isEmpty()) return;
+        // QSaveFile only puts the file in place when all of it was written, so half a backup never looks like a whole one.
+        auto file = std::make_shared<QSaveFile>(path);
+        if (!file->open(QIODevice::WriteOnly)) return warn(path + ": " + file->errorString());
+        auto *r = send("GET", "/_bd/volumes/export?name=" + enc(name));
+        auto refused = std::make_shared<QByteArray>();
+        connect(r, &QNetworkReply::readyRead, this, [=, this] {
+            const QByteArray data = r->readAll();
+            if (r->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() != 200) *refused += data;
+            else if (file->write(data) != data.size()) return r->abort();
+            toast->say(QString("Backing up %1, %2 so far").arg(name, sizeText(file->pos())), Tone::Plain, 0);
+        });
+        connect(r, &QNetworkReply::finished, this, [=, this] {
+            if (file->error() != QFileDevice::NoError) return warn("The backup failed: " + file->errorString());
+            if (r->error() != QNetworkReply::NoError) return warn("The backup failed: " + errorOf(r, *refused));
+            if (!file->commit()) return warn("The backup failed: " + file->errorString());
+            good("Saved " + path);
+        });
+    }
+
+    // ---- free up space ----
+
+    QWidget *cleanPage() {
+        junk = new List({"Name", "Kind", "Last used", "Size"});
+        junk->widths({150, 140, 130});
+        junk->numbers({3});
+        junk->sortByColumn(3, Qt::DescendingOrder);
+        junk->setSelectionMode(QAbstractItemView::NoSelection);
+        cleanButton = new Button(Button::Danger, "trash", "Delete");
+        connect(cleanButton, &QPushButton::clicked, this, [this] { clean(); });
+        connect(junk, &QTreeWidget::itemChanged, this, [this] { countJunk(); });
+        shares = new ShareBar;
+        auto *bar = new QWidget;
+        auto *l = new QVBoxLayout(bar);
+        l->setContentsMargins(20, 0, 20, 12);
+        l->addWidget(shares);
+        l->addWidget(words("Nothing here is used by a running container. Containers, named images and volumes may matter to you, so tick those yourself.", true));
+        ages = new QWidget;
+        auto *old = new QHBoxLayout(ages);
+        old->setContentsMargins(0, 4, 0, 0);
+        old->setSpacing(4);
+        old->addWidget(label("Tick what was not used for", 1, QFont::Normal, true));
+        for (const auto &[text, days] : {std::pair("a week", 7), std::pair("a month", 30), std::pair("three months", 90)}) {
+            auto *b = new Button(Button::Plain, {}, text);
+            connect(b, &QPushButton::clicked, this, [=, this] { tickOlder(days); });
+            old->addWidget(b);
+        }
+        old->addStretch();
+        l->addWidget(ages);
+        auto *list = stack({bar, junk});
+        auto *top = header(Clean, "Free up space", {cleanButton});
+        auto *page = stack({top, shelve(Clean, list, new Empty("check", "Nothing to delete", "Everything stored here is in use."))});
+        shelves[Clean]->addWidget(new Empty("clean", "Adding up sizes", "This can take a moment."));
+        shelves[Clean]->setCurrentIndex(2);
+        countJunk();
+        return page;
+    }
+
+    QJsonArray pickedJunk() const {
+        QJsonArray out;
+        for (int i = 0; i < junk->topLevelItemCount(); i++) {
+            auto *row = junk->topLevelItem(i);
+            if (row->checkState(0) == Qt::Checked) out << row->data(1, Qt::UserRole).toJsonObject();
+        }
+        return out;
+    }
+
+    // What has no known date keeps its tick, or stays without one.
+    void tickOlder(int days) {
+        const auto limit = QDateTime::currentSecsSinceEpoch() - days * 86400;
+        for (int i = 0; i < junk->topLevelItemCount(); i++) {
+            auto *row = junk->topLevelItem(i);
+            if (const double used = row->data(1, Qt::UserRole).toJsonObject()["used"].toDouble()) row->setCheckState(0, used <= limit ? Qt::Checked : Qt::Unchecked);
+        }
+    }
+
+    void countJunk() {
+        const auto picked = pickedJunk();
+        double bytes = 0;
+        for (const QJsonValue j : picked) bytes += j["size"].toDouble();
+        cleanButton->setVisible(junk->topLevelItemCount());
+        cleanButton->setEnabled(!picked.isEmpty());
+        cleanButton->setText(picked.isEmpty() ? "Nothing ticked" : QString("Delete %1, %2").arg(plural(picked.size(), "item"), sizeText(bytes)));
+        cleanButton->updateGeometry();
+    }
+
+    void showJunk(const QJsonDocument &d) {
+        QHash<QString, Qt::CheckState> before; // what someone ticked stays that way
+        for (int i = 0; i < junk->topLevelItemCount(); i++) before[static_cast<Row *>(junk->topLevelItem(i))->id()] = junk->topLevelItem(i)->checkState(0);
+        const QSignalBlocker quiet(junk);
+        QMap<QString, double> kinds;
+        double total = 0;
+        bool dated = false;
+        fill(junk, d.array(), [&](const QJsonObject &j) {
+            const QString kind = j["kind"].toString(), name = j["name"].toString(), id = kind + j["id"].toString();
+            const double bytes = j["size"].toDouble();
+            kinds[kind] += bytes;
+            total += bytes;
+            auto *row = new Row({name, kind.left(1).toUpper() + kind.mid(1)});
+            List::height(row, 44);
+            row->setData(0, Qt::UserRole, id);
+            row->setData(1, Qt::UserRole, j);
+            row->setData(1, List::Pill, int(kind == "volume" ? Tone::Wait : Tone::Plain));
+            const double used = j["used"].toDouble();
+            dated |= used > 0;
+            row->number(2, used ? ago(QDateTime::currentSecsSinceEpoch() - qint64(used)) : "Not known", used);
+            row->number(3, sizeText(bytes), bytes);
+            row->setTextAlignment(3, Qt::AlignRight);
+            row->setCheckState(0, before.value(id, kind == "build cache" || name == "untagged image" ? Qt::Checked : Qt::Unchecked));
+            return row;
+        });
+        QList<ShareBar::Part> parts;
+        for (auto [kind, bytes] : kinds.asKeyValueRange()) parts << ShareBar::Part{kind == "build cache" ? "Build cache" : kind.left(1).toUpper() + kind.mid(1) + "s", bytes};
+        std::sort(parts.begin(), parts.end(), [](const auto &a, const auto &b) { return a.value > b.value; });
+        shares->set(parts);
+        ages->setVisible(dated);
+        subtitle[Clean]->setText(parts.isEmpty() ? " " : "Up to " + sizeText(total) + " can go");
+        shelves[Clean]->setCurrentIndex(d.array().isEmpty() ? 1 : 0);
+        countJunk();
+    }
+
+    void clean() {
+        const auto picked = pickedJunk();
+        QStringList data, inside;
+        for (const QJsonValue j : picked) {
+            if (j["kind"] == "volume") data << j["name"].toString();
+            if (j["kind"] == "container") inside << j["name"].toString();
+        }
+        QStringList about;
+        if (!data.isEmpty()) about << "The data in these volumes is gone for good: " + data.join(", ");
+        if (!inside.isEmpty()) about << "Files saved inside these containers are lost: " + inside.join(", ");
+        if (about.isEmpty()) about << "Docker downloads or builds these again when it needs them.";
+        if (!sure("Delete " + plural(picked.size(), "item") + "?", about.join("\n\n"), "Delete")) return;
+        cleanButton->setEnabled(false);
+        toast->say("Deleting " + plural(picked.size(), "item"), Tone::Plain, 0);
+        call("POST", "/_bd/junk", QJsonDocument(picked).toJson(), [this](const QJsonDocument &d) {
+            const auto problems = d["problems"].toVariant().toStringList();
+            const QString freed = "Freed about " + sizeText(d["freed"].toDouble());
+            if (problems.isEmpty()) good(freed);
+            else warn(freed + ", but not everything could go:\n" + problems.join('\n'));
+            refresh();
+        }, [this](const QString &e, int) { warn(e); refresh(); });
+    }
+
+    // ---- run an image ----
+
+    // Docker cannot change a container's ports, folders or variables, so this is only there with our own engine.
+    void edit(const QString &id) {
+        const Failed no = [this](const QString &e, int) { warn(e); };
+        get("/containers/" + id + "/json", [=, this](const QJsonDocument &c) {
+            const auto open = [=, this](const QJsonArray &env) { runDialog({}, c.object(), env); };
+            get("/images/" + enc(c["Image"].toString()) + "/json", [=](const QJsonDocument &i) { open(i["Config"]["Env"].toArray()); }, [=](auto &, int) { open({}); });
+        }, no);
+    }
+
+    // Runs an image, or changes a container that is there.
+    void runDialog(const QString &preset = {}, const QJsonObject &container = {}, const QJsonArray &imageEnv = {}) {
+        if (findChild<QDialog *>("run")) return;
+        auto *d = new QDialog(this);
+        d->setObjectName("run");
+        d->setAttribute(Qt::WA_DeleteOnClose);
+        const bool change = !container.isEmpty();
+        const auto now = currentOf(container, imageEnv);
+        const auto labels = container["Config"]["Labels"];
+        const QString id = container["Id"].toString(), known = container["Name"].toString().mid(1);
+        d->setWindowTitle(change ? "Change " + known : "Run an image");
+        d->setMinimumWidth(540);
+        const bool win = os == "windows";
+        auto *frame = new QVBoxLayout(d);
+        frame->setContentsMargins(24, 20, 12, 20);
+        frame->setSpacing(6);
+        frame->setSizeConstraint(QLayout::SetFixedSize); // grows and shrinks with the rows
+        auto *form = new QWidget;
+        auto *all = new QVBoxLayout(form);
+        all->setContentsMargins(0, 0, 12, 0); // room for the scroll bar
+        all->setSpacing(6);
+        const auto setting = [&](const char *name) { return labels[QString("betterdocker.") + name].toString() == "true"; };
+        const auto title = [](const QString &t, const QString &about, QBoxLayout *to, QWidget *buddy) {
+            auto *l = label(t, 1, QFont::DemiBold);
+            l->setBuddy(buddy);
+            to->addSpacing(8);
+            to->addWidget(l);
+            if (!about.isEmpty()) {
+                auto *a = words(about, true);
+                a->setMinimumWidth(490);
+                to->addWidget(a);
+            }
+            to->addWidget(buddy);
+        };
+        auto *image = new QLineEdit(preset), *name = new QLineEdit;
+        image->setPlaceholderText(win ? "hello-world" : "nginx:latest");
+        name->setPlaceholderText("Docker picks one if you do not");
+        QStringList have;
+        for (const QJsonValue i : std::as_const(imageList)) {
+            if (const auto tag = i["RepoTags"][0].toString(); !tag.isEmpty() && tag != "<none>:<none>") have << tag;
+        }
+        auto *suggest = new QCompleter(have, image);
+        suggest->setFilterMode(Qt::MatchContains);
+        suggest->setCaseSensitivity(Qt::CaseInsensitive);
+        image->setCompleter(suggest);
+        auto *ports = new Pairs("Port here, like 8080", "Port in the container, like 80", "Add a port");
+        auto *env = new Pairs("Name", "Value", "Add a variable");
+        auto *binds = new Pairs(win ? R"(C:\site)" : "Folder or volume name", win ? R"(C:\app)" : "/app", "Add a folder or volume", true);
+        auto *restart = new QWidget;
+        auto *choices = new QHBoxLayout(restart);
+        choices->setContentsMargins(0, 0, 0, 0);
+        choices->setSpacing(4);
+        auto *policy = new QButtonGroup(restart);
+        for (const auto &[text, value] : {std::pair("Never", "no"), std::pair("Always, unless I stop it", "unless-stopped"), std::pair("When it crashes", "on-failure")}) {
+            auto *b = new Button(Button::Segment, {}, text);
+            b->setProperty("policy", value);
+            const QString has = container["HostConfig"]["RestartPolicy"]["Name"].toString().replace("always", "unless-stopped");
+            b->setChecked(policy->buttons().isEmpty() || has == value);
+            policy->addButton(b);
+            choices->addWidget(b);
+        }
+        choices->addStretch();
+        auto *open = new Tick("Let other computers connect to these ports");
+        open->setChecked(now.open);
+        auto *sick = new Tick("Also when its health check keeps failing");
+        sick->setChecked(setting("restart-unhealthy") || labels["autoheal"].toString() == "true");
+        auto *mine = new Tick("Files it makes in my folders belong to me, not to root");
+        mine->setToolTip("Leave this off for images that ask for a PUID: they already do this themselves.");
+        mine->setChecked(setting("own-files"));
+
+        if (change) {
+            const QString project = labels["com.docker.compose.project"].toString();
+            all->addWidget(words(QString(container["State"]["Running"].toBool() ? "It restarts to use the new settings. Files saved inside it stay." : "It uses the new settings the next time it starts.")
+                + (project.isEmpty() ? "" : " It belongs to the project " + project.toHtmlEscaped() + ": when its compose file changes, what that file says counts again."), true));
+            image->setParent(form), name->setParent(form);
+            image->hide(), name->hide();
+        } else {
+            title("Image", {}, all, image);
+            title("Name", {}, all, name);
+        }
+        title("Ports", {}, all, ports);
+        all->addWidget(open);
+        auto *more = new QWidget;
+        auto *extra = new QVBoxLayout(more);
+        extra->setContentsMargins(0, 0, 0, 0);
+        extra->setSpacing(6);
+        title("Environment", {}, extra, env);
+        title("Folders and volumes", "What the container saves there stays when it is deleted. End the right side with :ro if it may only read.", extra, binds);
+        extra->addWidget(mine);
+        title("Restart it", {}, extra, restart);
+        extra->addWidget(sick);
+        mine->setVisible(ownEngine && !win);
+        sick->setVisible(ownEngine);
+        if (!change) more->hide();
+        auto *toggle = new Button(Button::Ghost, "right", "Environment, folders and restarts");
+        connect(toggle, &QPushButton::clicked, d, [=] { more->show(), toggle->hide(); });
+        all->addSpacing(6);
+        all->addWidget(toggle, 0, Qt::AlignLeft);
+        all->addWidget(more);
+        if (change) toggle->hide();
+        ports->setObjectName("ports");
+        env->setObjectName("env");
+        for (const auto &[rows, list] : {std::pair(ports, now.ports), std::pair(env, now.env), std::pair(binds, now.folders)}) {
+            for (const auto &[a, b] : list) rows->add(a, b);
+            if (list.isEmpty()) rows->add();
+        }
+        frame->addWidget(new Fitted(form));
+
+        auto *progress = new QProgressBar;
+        progress->setTextVisible(false);
+        progress->setFixedHeight(6);
+        progress->hide();
+        auto *status = words({});
+        status->setMinimumWidth(490);
+        status->setMaximumWidth(700);
+        status->hide();
+        frame->addSpacing(8);
+        frame->addWidget(progress);
+        frame->addWidget(status);
+        auto *cancel = new Button(Button::Plain, {}, "Cancel");
+        auto *run = new Button(Button::Primary, change ? "check" : "play", change ? "Save" : "Run");
+        run->setDefault(true);
+        cancel->setAutoDefault(false);
+        for (auto *b : d->findChildren<QPushButton *>()) if (b != run) b->setAutoDefault(false);
+        auto *foot = new QHBoxLayout;
+        foot->setContentsMargins(0, 0, 12, 0);
+        foot->addStretch();
+        foot->addWidget(cancel);
+        foot->addWidget(run);
+        frame->addSpacing(6);
+        frame->addLayout(foot);
+        connect(cancel, &QPushButton::clicked, d, &QDialog::reject);
+
+        // An image that is here says which ports it listens on, so nobody has to look that up.
+        const auto suggestPorts = [=, this] {
+            const QString tag = image->text().trimmed();
+            if (!have.contains(tag) || !ports->values().isEmpty()) return;
+            get("/images/" + enc(tag) + "/json", [=, ports = QPointer(ports), field = QPointer(image)](const QJsonDocument &i) {
+                if (!ports || field->text().trimmed() != tag || !ports->values().isEmpty()) return;
+                const auto exposed = i["Config"]["ExposedPorts"].toObject().keys();
+                if (exposed.isEmpty()) return;
+                auto first = ports->findChildren<QLineEdit *>();
+                for (qsizetype k = 0; k < exposed.size(); k++) {
+                    const QString inside = exposed[k].endsWith("/tcp") ? exposed[k].chopped(4) : exposed[k];
+                    const int n = inside.section('/', 0, 0).toInt();
+                    const QString here = QString::number(n < 1024 ? 8000 + n : n);
+                    if (k == 0 && first.size() > 1) first[0]->setText(here), first[1]->setText(inside);
+                    else ports->add(here, inside);
+                }
+            }, [](auto &, int) {});
+        };
+        connect(image, &QLineEdit::editingFinished, d, suggestPorts);
+        connect(suggest, qOverload<const QString &>(&QCompleter::activated), d, [=] { QTimer::singleShot(0, d, suggestPorts); });
+        suggestPorts();
+
+        const auto check = [=] { run->setEnabled(change || !image->text().trimmed().isEmpty()); };
+        connect(image, &QLineEdit::textChanged, d, check);
+        check();
+        const Progress say = [=, d = QPointer(d)](const QString &text, double share, bool bad) {
+            if (!d) return;
+            status->setText(text);
+            status->show();
+            status->setStyleSheet("color: " + (bad ? Colors::now().red : Colors::now().text).name());
+            progress->setVisible(!bad);
+            progress->setRange(0, share < 0 ? 0 : 1000);
+            progress->setValue(int(share * 1000));
+            run->setEnabled(bad);
+        };
+        const auto wasPorts = ports->values(), wasEnv = env->values(), wasFolders = binds->values();
+        const auto wasSick = sick->isChecked(), wasMine = mine->isChecked();
+        const QString wasPolicy = policy->checkedButton()->property("policy").toString();
+        connect(run, &QPushButton::clicked, d, [=, this] {
+            QJsonObject exposed, bindings;
+            for (auto [here, inside] : ports->values()) {
+                if (here.isEmpty()) here = inside.section('/', 0, 0);
+                if (inside.isEmpty()) inside = here;
+                auto p = parsePort(here + ':' + inside);
+                if (!p) return say("Ports are numbers, like 8080 here and 80 in the container. Check " + here + " and " + inside + ".", 0, true);
+                if (open->isChecked() && !here.contains(':')) p->ip = now.everyone;
+                exposed[p->inside] = QJsonObject();
+                auto list = bindings[p->inside].toArray();
+                list << QJsonObject{{"HostIp", p->ip}, {"HostPort", p->host}};
+                bindings[p->inside] = list;
+            }
+            QJsonArray variables, folders;
+            for (const auto &[key, value] : env->values()) {
+                if (key.isEmpty()) return say("The value " + value + " needs a name.", 0, true);
+                const auto kept = wasEnv.indexOf(std::pair(key, value)); // spaces around it are not in the field
+                variables << key + '=' + (kept < 0 ? value : now.env[kept].second);
+            }
+            for (const auto &[here, inside] : binds->values()) {
+                if (here.isEmpty() || inside.isEmpty()) return say("A folder needs both sides: where it is here, and where the container sees it.", 0, true);
+                folders << here + ':' + inside;
+            }
+            const QString from = image->text().trimmed(), called = name->text().trimmed();
+            const QJsonObject again{{"Name", policy->checkedButton()->property("policy").toString()}};
+            QJsonObject marks;
+            if (sick->isChecked() != wasSick) marks["betterdocker.restart-unhealthy"] = sick->isChecked() ? "true" : "false";
+            if (sick->isChecked() != wasSick && labels["autoheal"].isString()) marks["autoheal"] = marks["betterdocker.restart-unhealthy"];
+            if (mine->isChecked() != wasMine) marks["betterdocker.own-files"] = mine->isChecked() ? "true" : "false";
+            if (change) {
+                // Only what was changed, so the rest stays exactly as it was.
+                QJsonObject body;
+                if (ports->values() != wasPorts || open->isChecked() != now.open) body["PortBindings"] = bindings;
+                if (env->values() != wasEnv) body["Env"] = variables;
+                if (binds->values() != wasFolders) body["Binds"] = folders;
+                if (again["Name"] != wasPolicy) body["RestartPolicy"] = again;
+                if (!marks.isEmpty()) body["Labels"] = marks;
+                if (body.isEmpty()) return d->accept();
+                say("Saving", -1, false);
+                return call("POST", "/_bd/containers/" + id + "/edit", QJsonDocument(body).toJson(), [=, this, d = QPointer(d)](auto &) {
+                    if (d) d->accept();
+                    good("Changed " + known);
+                    if (shown == id) showDetails(true);
+                }, [=, this, d = QPointer(d)](const QString &e, int) { d ? say(e, 0, true) : warn(e); });
+            }
+            const QJsonObject body{{"Image", from}, {"Env", variables}, {"ExposedPorts", exposed}, {"Labels", marks},
+                {"HostConfig", QJsonObject{{"PortBindings", bindings}, {"Binds", folders}, {"RestartPolicy", again}}}};
+            create(d, say, from, called.isEmpty() ? QString() : "?name=" + enc(called), QJsonDocument(body).toJson(), true);
+        });
+        (change ? ports->findChild<QLineEdit *>() : image)->setFocus();
+        d->open();
+    }
+
+    // What to show, how much is done (below 0: unknown), and whether it went wrong.
+    using Progress = std::function<void(const QString &, double, bool)>;
+
+    // Creates and starts the container, downloading the image first if it is not here. Closing the dialog stops the chain.
+    void create(QPointer<QDialog> d, Progress say, const QString &image, const QString &query, const QByteArray &body, bool mayPull) {
+        say("Creating the container", -1, false);
+        call("POST", "/containers/create" + query, body, [=, this](const QJsonDocument &made) {
+            const QString id = made["Id"].toString();
+            call("POST", "/containers/" + id + "/start", {}, [=, this](auto &) {
+                if (d) d->accept();
+                good("Started " + image);
+                go(Containers);
+                get("/containers/json?all=1", [=, this](const QJsonDocument &list) {
+                    showContainers(list);
+                    if (!rows.contains(id)) return;
+                    containers->clearSelection();
+                    rows[id]->setSelected(true);
+                });
+            }, [=, this](const QString &e, int) {
+                // Otherwise a second try would fail because the name is taken.
+                call("DELETE", "/containers/" + id, {}, [](auto &) {}, [](auto &, int) {});
+                say(e, 0, true);
+            });
+        }, [=, this](const QString &e, int code) {
+            if (code != 404 || !mayPull || !d) return say(e, 0, true);
+            pull(d, say, image, [=, this] { create(d, say, image, query, body, false); });
+        });
+    }
+
+    void pull(QDialog *d, Progress say, const QString &image, std::function<void()> done) {
+        say("Looking up the image", -1, false);
+        const bool tagged = image.contains('@') || image.section('/', -1).contains(':');
+        auto *r = send("POST", "/images/create?fromImage=" + enc(image) + (tagged ? "" : "&tag=latest"));
+        connect(d, &QDialog::finished, r, &QNetworkReply::abort);
+        struct State {
+            QByteArray rest;
+            QString error;
+            QHash<QString, QPair<double, double>> layers;
+        };
+        auto s = std::make_shared<State>();
+        const auto read = [=] {
+            s->rest += r->readAll();
+            if (r->error() != QNetworkReply::NoError) return;
+            for (qsizetype end; (end = s->rest.indexOf('\n')) >= 0; s->rest.remove(0, end + 1)) {
+                const auto m = QJsonDocument::fromJson(s->rest.left(end));
+                if (m["error"].isString()) s->error = m["error"].toString();
+                auto &layer = s->layers[m["id"].toString()];
+                if (m["status"] == "Downloading") layer = {m["progressDetail"]["current"].toDouble(), m["progressDetail"]["total"].toDouble()};
+                else if (m["status"] == "Download complete") layer.first = layer.second;
+            }
+            double have = 0, total = 0;
+            for (const auto &l : std::as_const(s->layers)) have += l.first, total += l.second;
+            if (total > 0) say(have < total ? "Downloading " + sizeText(have) + " of " + sizeText(total) : "Unpacking", have < total ? have / total : -1, false);
+        };
+        connect(r, &QNetworkReply::readyRead, d, read);
+        connect(r, &QNetworkReply::finished, d, [=] {
+            read();
+            if (r->error() != QNetworkReply::NoError) say(errorOf(r, s->rest), 0, true);
+            else if (!s->error.isEmpty()) say(s->error, 0, true);
+            else done();
+        });
+    }
+};

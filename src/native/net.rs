@@ -1,5 +1,5 @@
 //! Container networking through Windows' Host Compute Network: one private network with address translation.
-use super::{hcs::take_text, layer::check};
+use super::{layer::check, run::take_text};
 use crate::Res;
 use serde_json::{Value, json};
 use std::{ffi::c_void, ptr::null_mut};

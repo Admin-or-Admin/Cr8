@@ -1,0 +1,37 @@
+# Builds everything and tests the window on all three systems. The pictures show how it looks on each.
+name: build
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: 6.8.*
+      - run: cargo build --release
+      - run: cargo test --release
+      - run: cmake -S ui -B target/ui
+      - run: cmake --build target/ui --config Release --parallel
+      - run: ctest --test-dir target/ui -C Release --output-on-failure
+      - name: Test in the system's own style and take pictures
+        env:
+          QT_QPA_PLATFORM: ${{ matrix.os == 'ubuntu-latest' && 'offscreen' || '' }}
+        run: |
+          test=target/ui/window-test; [ -d target/ui/Release ] && test=target/ui/Release/window-test.exe
+          "$test" pictures/light
+          BD_DARK=1 "$test" pictures/dark
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: window-${{ matrix.os }}
+          path: pictures/**/*.png

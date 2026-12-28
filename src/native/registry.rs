@@ -1,80 +1,16 @@
-//! Talks to image registries over HTTPS, using Windows' own HTTP stack (proxies and certificates included).
+//! Talks to image registries over HTTPS. `web` is the system's own HTTP client, proxies and certificates included.
+use super::web::{self, Answer, Line};
 use crate::{Res, http::enc};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    ffi::c_void,
     io::{self, Read, Seek, Write},
-    ptr::{null, null_mut},
+    sync::Mutex,
+    time::{Duration, Instant},
 };
-use windows_sys::Win32::Networking::WinHttp::*;
 
 const ACCEPT: &str = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
-}
-
-struct Handle(*mut c_void);
-// SAFETY: WinHTTP handles may be used from any thread; each one is only used by its owner.
-unsafe impl Send for Handle {}
-impl Drop for Handle {
-    fn drop(&mut self) {
-        // SAFETY: the handle came from WinHTTP and is closed once.
-        unsafe { WinHttpCloseHandle(self.0) };
-    }
-}
-fn handle(h: *mut c_void) -> io::Result<Handle> {
-    if h.is_null() { Err(net_error()) } else { Ok(Handle(h)) }
-}
-
-fn net_error() -> io::Error {
-    let e = io::Error::last_os_error();
-    let text = match e.raw_os_error().unwrap_or(0) as u32 {
-        ERROR_WINHTTP_NAME_NOT_RESOLVED => "the server name was not found; is this computer online?",
-        ERROR_WINHTTP_CANNOT_CONNECT => "could not connect to the server",
-        ERROR_WINHTTP_TIMEOUT => "the server took too long to answer",
-        ERROR_WINHTTP_CONNECTION_ERROR => "the connection was interrupted",
-        ERROR_WINHTTP_SECURE_FAILURE => "the secure connection failed (a bad certificate, or a damaged transfer)",
-        _ => return e,
-    };
-    io::Error::other(text)
-}
-
-pub struct Answer {
-    request: Handle,
-    _keep: (Handle, Handle),
-    pub status: u32,
-}
-
-impl Answer {
-    fn header(&self, name: &str) -> Option<String> {
-        let (mut buf, name) = (vec![0u16; 16384], wide(name));
-        let mut bytes = (buf.len() * 2) as u32;
-        // SAFETY: buffer and length match; the name is NUL-terminated.
-        let ok = unsafe { WinHttpQueryHeaders(self.request.0, WINHTTP_QUERY_CUSTOM, name.as_ptr(), buf.as_mut_ptr().cast(), &mut bytes, null_mut()) };
-        (ok != 0).then(|| String::from_utf16_lossy(&buf[..bytes as usize / 2]))
-    }
-
-    /// Reads a small answer; the limit keeps a bad server from filling the memory.
-    fn text(self) -> io::Result<Vec<u8>> {
-        let mut out = Vec::new();
-        self.take(16 << 20).read_to_end(&mut out)?;
-        Ok(out)
-    }
-}
-
-impl Read for Answer {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut n = 0;
-        // SAFETY: the buffer is valid for the length we pass.
-        match unsafe { WinHttpReadData(self.request.0, buf.as_mut_ptr().cast(), buf.len().min(1 << 20) as u32, &mut n) } {
-            0 => Err(net_error()),
-            _ => Ok(n as usize),
-        }
-    }
-}
 
 fn split(url: &str) -> Res<(bool, &str, u16, &str)> {
     let (secure, rest) = match url.strip_prefix("https://") {
@@ -96,38 +32,30 @@ fn local(host: &str) -> bool {
     host == "localhost" || host.starts_with("127.") // the registries Docker also accepts without HTTPS
 }
 
-fn get(url: &str, auth: &str) -> Res<Answer> {
-    get_from(url, auth, 0)
+/// Reads a small answer; the limit keeps a bad server from filling the memory.
+fn text(answer: Answer) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    answer.take(16 << 20).read_to_end(&mut out)?;
+    Ok(out)
+}
+
+fn get(line: &Line, url: &str, auth: &str) -> Res<Answer> {
+    get_from(line, url, auth, 0)
 }
 
 /// GET, following redirects, from a byte position on. Credentials are only ever sent to the first host.
-fn get_from(url: &str, auth: &str, from: u64) -> Res<Answer> {
+fn get_from(line: &Line, url: &str, auth: &str, from: u64) -> Res<Answer> {
     let (mut url, mut auth) = (url.to_owned(), auth);
     for _ in 0..8 {
         let (secure, host, port, path) = split(&url)?;
-        let agent = wide(concat!("BetterDocker/", env!("CARGO_PKG_VERSION")));
-        // SAFETY: every string is NUL-terminated and outlives its call; option values are valid u32s.
-        let answer = unsafe {
-            let session = handle(WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0))?;
-            WinHttpSetTimeouts(session.0, 15_000, 15_000, 30_000, 60_000);
-            let connection = handle(WinHttpConnect(session.0, wide(host).as_ptr(), port, 0))?;
-            let request = handle(WinHttpOpenRequest(connection.0, wide("GET").as_ptr(), wide(path).as_ptr(), null(), null(), null(), if secure { WINHTTP_FLAG_SECURE } else { 0 }))?;
-            let no_redirect = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-            WinHttpSetOption(request.0, WINHTTP_OPTION_REDIRECT_POLICY, (&raw const no_redirect).cast(), 4);
-            let mut head = format!("Accept: {ACCEPT}\r\n");
-            if !auth.is_empty() {
-                head += &format!("Authorization: {auth}\r\n");
-            }
-            if from > 0 {
-                head += &format!("Range: bytes={from}-\r\n");
-            }
-            if WinHttpSendRequest(request.0, wide(&head).as_ptr(), u32::MAX, null(), 0, 0, 0) == 0 || WinHttpReceiveResponse(request.0, null_mut()) == 0 {
-                return Err(format!("{host}: {}", net_error()).into());
-            }
-            let (mut status, mut len) = (0u32, 4u32);
-            WinHttpQueryHeaders(request.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, null(), (&raw mut status).cast(), &mut len, null_mut());
-            Answer { request, _keep: (connection, session), status }
-        };
+        let mut head = format!("Accept: {ACCEPT}\r\n");
+        if !auth.is_empty() {
+            head += &format!("Authorization: {auth}\r\n");
+        }
+        if from > 0 {
+            head += &format!("Range: bytes={from}-\r\n");
+        }
+        let answer = web::get(line, secure, host, port, path, &head)?;
         if !(301..=308).contains(&answer.status) {
             return Ok(answer);
         }
@@ -198,21 +126,36 @@ pub struct Registry {
     auth: String,
     /// "user:password" in base64, or empty.
     login: String,
+    /// What to ask permission for: pull, or pull,push.
+    access: &'static str,
+    line: Line,
 }
+
+/// Permissions that still hold, so that asking for the same image again saves two questions.
+static PASSES: Mutex<Vec<(String, String, Instant)>> = Mutex::new(Vec::new());
 
 impl Registry {
     pub fn new(image: &Ref, login: String) -> Self {
         let host = if image.host == "docker.io" { "registry-1.docker.io" } else { &image.host };
         let scheme = if local(host.split(':').next().unwrap_or("")) { "http" } else { "https" };
-        Registry { base: format!("{scheme}://{host}/v2/{}", image.repo), image: image.clone(), auth: String::new(), login }
+        let mut r = Registry { base: format!("{scheme}://{host}/v2/{}", image.repo), image: image.clone(), auth: String::new(), login, access: "pull", line: Line::default() };
+        let mut passes = PASSES.lock().unwrap();
+        passes.retain(|p| p.2 > Instant::now());
+        r.auth = passes.iter().find(|p| p.0 == r.pass()).map(|p| p.1.clone()).unwrap_or_default();
+        r
+    }
+
+    /// Who may do what where.
+    fn pass(&self) -> String {
+        format!("{} {} {}", self.base, self.access, hex(&Sha256::digest(&self.login)))
     }
 
     fn get(&mut self, path: &str, from: u64) -> Res<Answer> {
         let url = format!("{}/{path}", self.base);
-        let mut answer = get_from(&url, &self.auth, from)?;
+        let mut answer = get_from(&self.line, &url, &self.auth, from)?;
         if answer.status == 401 {
             self.auth = self.sign_in(&answer.header("WWW-Authenticate").unwrap_or_default())?;
-            answer = get_from(&url, &self.auth, from)?;
+            answer = get_from(&self.line, &url, &self.auth, from)?;
         }
         match answer.status {
             200 | 206 => Ok(answer),
@@ -230,15 +173,19 @@ impl Registry {
         let realm = fields.get("realm").ok_or("the registry did not say where to sign in")?;
         let mut url = format!("{realm}?service={}", enc(fields.get("service").unwrap_or(&"")));
         if !self.image.repo.is_empty() {
-            url += &format!("&scope={}", enc(&format!("repository:{}:pull", self.image.repo)));
+            url += &format!("&scope={}", enc(&format!("repository:{}:{}", self.image.repo, self.access)));
         }
-        let answer = get(&url, &basic)?;
+        let answer = get(&self.line, &url, &basic)?;
         if answer.status != 200 {
             return Err(format!("signing in to {} failed (error {})", self.image.host, answer.status).into());
         }
-        let v: Value = serde_json::from_slice(&answer.text()?)?;
+        let v: Value = serde_json::from_slice(&text(answer)?)?;
         let token = v["token"].as_str().or(v["access_token"].as_str()).ok_or("the registry sent no access token")?;
-        Ok(format!("Bearer {token}"))
+        let auth = format!("Bearer {token}");
+        // A minute is what the rules promise at least. Half of it is left for whatever is being downloaded.
+        let good = Duration::from_secs(v["expires_in"].as_u64().unwrap_or(60).min(3600) / 2);
+        PASSES.lock().unwrap().push((self.pass(), auth.clone(), Instant::now() + good));
+        Ok(auth)
     }
 
     /// Used by `bd login`.
@@ -247,14 +194,14 @@ impl Registry {
         let host = if host.is_empty() || host.ends_with("docker.io") { "registry-1.docker.io" } else { host };
         let scheme = if local(host.split(':').next().unwrap_or("")) { "http" } else { "https" };
         let image = Ref { host: host.into(), repo: String::new(), tag: String::new() };
-        let reg = Registry { base: String::new(), image, auth: String::new(), login };
+        let reg = Registry { base: String::new(), image, auth: String::new(), login, access: "pull", line: Line::default() };
         let url = format!("{scheme}://{host}/v2/");
-        let first = get(&url, "")?;
+        let first = get(&reg.line, &url, "")?;
         if first.status == 200 {
             return Ok(());
         }
         let auth = reg.sign_in(&first.header("WWW-Authenticate").unwrap_or_default())?;
-        match get(&url, &auth)?.status {
+        match get(&reg.line, &url, &auth)?.status {
             200 => Ok(()),
             _ => Err("unauthorized: incorrect username or password".into()),
         }
@@ -262,7 +209,7 @@ impl Registry {
 
     /// Fetches a manifest and returns it with its digest.
     pub fn manifest(&mut self, reference: &str) -> Res<(Value, String)> {
-        let raw = self.get(&format!("manifests/{reference}"), 0)?.text()?;
+        let raw = text(self.get(&format!("manifests/{reference}"), 0)?)?;
         let digest = format!("sha256:{}", hex(&Sha256::digest(&raw)));
         if reference.starts_with("sha256:") && reference != digest {
             return Err("the manifest does not match its checksum".into());
@@ -271,7 +218,7 @@ impl Registry {
     }
 
     pub fn config(&mut self, digest: &str) -> Res<Value> {
-        let raw = self.get(&format!("blobs/{digest}"), 0)?.text()?;
+        let raw = text(self.get(&format!("blobs/{digest}"), 0)?)?;
         if format!("sha256:{}", hex(&Sha256::digest(&raw))) != digest {
             return Err("the image configuration does not match its checksum".into());
         }
@@ -288,7 +235,7 @@ impl Registry {
             let before = done;
             let piece = (|| -> Res<bool> {
                 let mut answer = match layer["urls"][0].as_str() {
-                    Some(url) => get_from(url, "", done).and_then(|a| if matches!(a.status, 200 | 206) { Ok(a) } else { Err(format!("error {}", a.status).into()) })?,
+                    Some(url) => get_from(&self.line, url, "", done).and_then(|a| if matches!(a.status, 200 | 206) { Ok(a) } else { Err(format!("error {}", a.status).into()) })?,
                     None => self.get(&format!("blobs/{digest}"), done)?,
                 };
                 if done > 0 && answer.status == 200 {
@@ -331,6 +278,68 @@ impl Registry {
         if format!("sha256:{}", hex(&hash.finalize())) != digest {
             return Err("a layer does not match its checksum; the download was damaged".into());
         }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Registry {
+    fn send(&mut self, method: &str, url: &str, kind: &str, body: Option<&std::path::Path>) -> Res<Answer> {
+        for signed_in in [false, true] {
+            let (secure, host, port, path) = split(url)?;
+            // An upload may be sent to a storage server, which must not see the registry's password.
+            let ours = split(&self.base)?.1 == host;
+            let auth = if ours && !self.auth.is_empty() { format!("Authorization: {}\r\n", self.auth) } else { String::new() };
+            let answer = web::send(&self.line, method, secure, host, port, path, &format!("Content-Type: {kind}\r\n{auth}"), body)?;
+            match answer.status {
+                401 if !signed_in => {
+                    self.access = "pull,push";
+                    self.auth = self.sign_in(&answer.header("WWW-Authenticate").unwrap_or_default())?;
+                }
+                401 | 403 => break,
+                _ => return Ok(answer),
+            }
+        }
+        Err(format!("{} does not let you push to {}. Sign in with 'bd login' first", self.image.host, self.image.repo).into())
+    }
+
+    /// Sends a file unless the registry has it. Returns its digest, its size, and whether it was new.
+    pub fn upload(&mut self, file: &std::path::Path) -> Res<(String, u64, bool)> {
+        let (mut hash, mut from) = (Sha256::new(), std::fs::File::open(file)?);
+        let size = io::copy(&mut from, &mut HashInto(&mut hash))?;
+        let digest = format!("sha256:{}", hex(&hash.finalize()));
+        let (base, kind) = (self.base.clone(), "application/octet-stream");
+        if self.send("HEAD", &format!("{base}/blobs/{digest}"), kind, None)?.status == 200 {
+            return Ok((digest, size, false));
+        }
+        let start = self.send("POST", &format!("{base}/blobs/uploads/"), kind, None)?;
+        let to = start.header("Location").filter(|_| start.status == 202).ok_or_else(|| format!("{} did not accept the upload (error {})", self.image.host, start.status))?;
+        let to = if to.starts_with('/') { format!("{}{to}", &base[..base.find("/v2/").unwrap_or(0)]) } else { to };
+        let end = self.send("PUT", &format!("{to}{}digest={}", if to.contains('?') { '&' } else { '?' }, enc(&digest)), kind, Some(file))?;
+        if end.status != 201 {
+            return Err(format!("{} did not accept a layer (error {})", self.image.host, end.status).into());
+        }
+        Ok((digest, size, true))
+    }
+
+    pub fn publish(&mut self, tag: &str, manifest: &std::path::Path) -> Res<()> {
+        let url = format!("{}/manifests/{tag}", self.base);
+        match self.send("PUT", &url, "application/vnd.oci.image.manifest.v1+json", Some(manifest))?.status {
+            201 | 200 => Ok(()),
+            code => Err(format!("{} did not accept the image (error {code})", self.image.host).into()),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct HashInto<'a>(&'a mut Sha256);
+#[cfg(target_os = "linux")]
+impl Write for HashInto<'_> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.0.update(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
@@ -408,9 +417,9 @@ mod tests {
         let name = Ref::parse("hello-world").unwrap();
         let mut reg = Registry::new(&name, String::new());
         let (index, _) = reg.manifest(&name.tag).unwrap();
-        let digest = super::super::choose(index["manifests"].as_array().unwrap(), 26100).unwrap();
+        let digest = super::super::choose(index["manifests"].as_array().unwrap(), #[cfg(windows)] 26100, #[cfg(not(windows))] "amd64").unwrap();
         let manifest = reg.manifest(&digest).unwrap().0;
-        assert_eq!(reg.config(manifest["config"]["digest"].as_str().unwrap()).unwrap()["os"], "windows");
+        assert_eq!(reg.config(manifest["config"]["digest"].as_str().unwrap()).unwrap()["os"], super::super::OS);
         let small = manifest["layers"].as_array().unwrap().last().unwrap();
         let path = std::env::temp_dir().join(format!("bd-hub-{}", std::process::id()));
         reg.layer(small, &mut std::fs::File::create(&path).unwrap(), |_| true).unwrap();
