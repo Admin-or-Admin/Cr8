@@ -434,21 +434,23 @@ services:
   api: {build: api, init: true, scale: 2, environment: {M: "${M:-m}"}}
   live: {image: "test:1", init: true, command: ["sh","-c","date +%s%N >/began; exec sleep 1000"], develop: {watch: [{path: live, action: sync, target: /live, ignore: ["*.no"]}, {path: conf, action: sync+restart, target: /conf}]}}
 Y
+  soon() { local n=$1; shift; until_ok "$@" && ok "$n" || bad "$n"; }
   page() { curl -s -m 2 -H 'Accept: text/html' "http://127.0.0.1:$1/"; }; sees() { [ "$(page 7300)" = "$1" ]; }; inside() { [ "$($c exec -T "$1" cat "$2" 2>/dev/null)" = "$3" ]; }
   check "hot reload starts" $c watch -d --every 200ms --page 7400:7300; until_ok sees ONE; same "the first version" "$(page 7300)" ONE
   has "status" "$($c watch --status)" 'every 200 ms'; has "the page reloads itself" "$(page 7400)" 'ONE.*_cr8/reload.js|_cr8/reload.js'
   changed() { curl -s "http://127.0.0.1:7400/_cr8/changed"; }; v=$(changed | grep -o '"version":[0-9]*'); api=$($c ps -q api | sort)
   t=$(now); echo two >web/page; until_ok sees TWO; same "a change shows" "$(page 7300)" TWO; echo "TIME from saving a file to seeing it, build included: $(since $t)"
-  newer() { [ "$(changed | grep -o '"version":[0-9]*')" != "$v" ]; }; check "the browser is told" until_ok newer
+  newer() { [ "$(changed | grep -o '"version":[0-9]*')" != "$v" ]; }; soon "the browser is told" newer
   same "others keep running" "$($c ps -q api | sort)" "$api"
   web=$($c ps -q web); echo x >web/x.log; sleep 1; same "ignored files change nothing" "$($c ps -q web)" "$web"
-  echo 'RUN exit 3' >>web/Dockerfile; bad() { changed | grep -q 'code: 3'; }; check "a broken build is shown" until_ok bad
+  echo 'RUN exit 3' >>web/Dockerfile; broken() { changed | grep -q 'code: 3'; }; soon "a broken build is shown" broken
   same "and the old version runs on" "$(page 7300) $($c ps -q web)" "TWO $web"; sed -i.bak '$d' web/Dockerfile; echo three >web/page; until_ok sees THREE; same "until it is repaired" "$(page 7300)$(changed | grep -o '"problem":""')" 'THREE"problem":""'
-  echo 2 >api/v; both() { [ "$(for i in 1 2; do $c exec -T --index $i api cat /v; done | tr -d '\n')" = 22 ]; }; check "every copy of a service is new" until_ok both
+  echo 2 >api/v; both() { [ "$(for i in 1 2; do $c exec -T --index $i api cat /v; done | tr -d '\n')" = 22 ]; }; soon "every copy of a service is new" both
   live=$($c ps -q live); began=$($c exec -T live cat /began); mkdir -p live/sub; echo b >live/sub/g; until_ok inside live /live/sub/g b; same "files are copied without a restart" "$($c exec -T live cat /live/sub/g) $($c exec -T live cat /began)" "b $began"
-  rm live/sub/g; gone() { ! $c exec -T live test -e /live/sub/g; }; check "and deleted" until_ok gone
-  mkdir conf; echo c >conf/c; restarted() { inside live /conf/c c && [ "$($c exec -T live cat /began)" != "$began" ]; }; check "or with a restart" until_ok restarted; same "of the same container" "$($c ps -q live)" "$live"
-  echo 'M=new' >.env; env() { [ "$($c exec -T api sh -c 'echo $M')" = new ]; }; check "a changed .env counts too" until_ok env
+  rm live/sub/g; gone() { ! $c exec -T live test -e /live/sub/g; }; soon "and deleted" gone
+  mkdir conf; echo c >conf/c; restarted() { inside live /conf/c c && [ "$($c exec -T live cat /began)" != "$began" ]; }; soon "or with a restart" restarted; same "of the same container" "$($c ps -q live)" "$live"
+  echo 'M=new' >.env; variable() { [ "$($c exec -T api sh -c 'echo $M')" = new ]; }; soon "a changed .env counts too" variable
+  r=0; for i in 1 2 3 4; do echo "race$i" >web/page; sleep .$((i + 1)); $c up -d --no-build --force-recreate -t 0 >race.txt 2>&1 || { r=1; cat race.txt; }; done; until_ok sees RACE4; same "up at the same time gets along with it" "$r $(page 7300) $($c ps -aq | grep -c .)" "0 RACE4 4"
   images=$($cr8 images -aq | sort -u | wc -l); layers() { $cr8 system df --format '{{.Type}} {{.TotalCount}}' | tr '\n' ' '; }; $c watch -d --every 100ms --page 7400:7300 >/dev/null; before=$(layers)
   for i in 1 2 3 4 5; do echo "again$i" >web/page; until_ok sees "AGAIN$i"; done; same "five versions" "$(page 7300)" AGAIN5; sleep .5
   same "leave nothing behind" "$(layers)" "$before"; has "another timer is remembered" "$($c watch --status)" 'every 100 ms'

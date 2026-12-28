@@ -26,11 +26,13 @@ pub struct How {
     pub quiet: bool,
     /// Who wants to know about each container that runs.
     pub started: Option<mpsc::UnboundedSender<Value>>,
+    /// The hot reload that asks, which may have been ended meanwhile.
+    pub watch: Option<String>,
 }
 
 impl Default for How {
     fn default() -> How {
-        How { again: Again::Changed, start: true, build: false, no_build: false, pull: None, scale: HashMap::new(), timeout: None, fresh_volumes: false, quiet: false, started: None }
+        How { again: Again::Changed, start: true, build: false, no_build: false, pull: None, scale: HashMap::new(), timeout: None, fresh_volumes: false, quiet: false, started: None, watch: None }
     }
 }
 
@@ -494,6 +496,10 @@ pub async fn wait_for(project: &str, service: &str, condition: &str, show: Optio
 
 /// Settles services, each as soon as those it needs are ready. `named`: only these are made again when asked to.
 pub async fn settle_all(p: &Project, names: &[String], named: &[String], how: &How, show: &Shown) -> Res<()> {
+    let _alone = super::watch::alone(&p.name).await; // without a home folder it works as well
+    if how.watch.as_ref().is_some_and(|t| !super::watch::wanted(&p.name, t)) {
+        return Ok(());
+    }
     let done: HashMap<&String, watch::Sender<Option<Result<bool, ()>>>> = names.iter().map(|n| (n, watch::channel(None).0)).collect();
     let done = &done;
     let tasks = names.iter().map(|n| async move {

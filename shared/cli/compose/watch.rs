@@ -6,7 +6,7 @@ use super::{body::image_name, file::{self, Project, Wish, duration, load}, page:
 use crate::{Res, cli::{args::{self, Args}, build::{self, Rules}, containers::{self, Exec}, images, terminal::{self, say}, *}, http::*, platform};
 use hyper::Method;
 use serde_json::{Value, json};
-use std::{collections::{BTreeMap, HashMap}, fs::{File, Metadata, Permissions}, path::{Path, PathBuf}, sync::Arc, time::{Duration, Instant, SystemTime}};
+use std::{collections::{BTreeMap, HashMap}, fs::{File, Metadata, Permissions, TryLockError}, path::{Path, PathBuf}, sync::Arc, time::{Duration, Instant, SystemTime}};
 use tokio::sync::mpsc;
 
 type Tell = Option<mpsc::UnboundedSender<Value>>;
@@ -210,10 +210,29 @@ fn runs(project: &str) -> bool {
 }
 
 /// `stop` and `down` mean the whole project, also what works on it in the background.
-pub fn end(project: &str) {
+pub async fn end(project: &str) {
     if runs(project) {
         let _ = remember(project, json!({ "on": false }));
+        let _ = tokio::time::timeout(Duration::from_secs(10), alone(project)).await; // it may be replacing a container right now
     }
+}
+
+/// Only one program at a time may replace a project's containers, or both would try to make the same ones.
+pub async fn alone(project: &str) -> Res<File> {
+    let f = File::options().create(true).truncate(false).write(true).open(folder()?.join(format!("{project}.busy")))?;
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(f),
+            Err(TryLockError::WouldBlock) => tokio::time::sleep(Duration::from_millis(30)).await,
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+}
+
+/// Whether this hot reload is still the one that was asked for.
+pub fn wanted(project: &str, token: &str) -> bool {
+    let now = recall(project);
+    now["on"] == true && now["token"] == token
 }
 
 fn token() -> String {
@@ -414,8 +433,7 @@ async fn reload(wish: &Wish, how: Reload) -> Res<()> {
                 () = tokio::time::sleep(until.saturating_duration_since(Instant::now()).min(Duration::from_secs(1))) => {}
                 () = async { waiting.as_mut().unwrap().await }, if waiting.is_some() => waiting = None,
             }
-            let now = recall(&project);
-            if now["on"] != true || now["token"] != how.token.as_str() {
+            if !wanted(&project, &how.token) {
                 drop(held);
                 return Ok(());
             }
@@ -490,7 +508,7 @@ async fn reload(wish: &Wish, how: Reload) -> Res<()> {
 async fn renew(wish: &Wish, how: &Reload) -> Res<(Project, Vec<String>)> {
     let mut p = up::ready(wish).await?;
     let names = p.choose(&how.names, true)?;
-    let (h, show) = (How { timeout: Some(how.timeout), quiet: true, started: how.started.clone(), ..Default::default() }, Shown::silent());
+    let (h, show) = (How { timeout: Some(how.timeout), quiet: true, started: how.started.clone(), watch: Some(how.token.clone()), ..Default::default() }, Shown::silent());
     up::fetch(&p, &names, &h, &show).await?;
     ground(&p, &names, &show).await?;
     settle_all(&p, &names, &names, &h, &show).await?;
@@ -535,7 +553,7 @@ async fn rebuild(p: &Project, n: &String, how: &Reload, first: bool) -> Res<bool
     if have.is_empty() || new == old && (first || runs) && have.iter().all(|c| new.as_deref() == c["ImageID"].as_str()) {
         return Ok(false);
     }
-    let h = How { timeout: Some(how.timeout), quiet: true, scale: HashMap::from([(n.clone(), have.len())]), started: how.started.clone(), ..Default::default() };
+    let h = How { timeout: Some(how.timeout), quiet: true, scale: HashMap::from([(n.clone(), have.len())]), started: how.started.clone(), watch: Some(how.token.clone()), ..Default::default() };
     settle_all(p, one, one, &h, &Shown::silent()).await?;
     // The version before would only take space. If something else uses it, it stays.
     for id in old.into_iter().chain(have.iter().map(|c| text(&c["ImageID"]))).filter(|o| Some(o) != new.as_ref()) {
@@ -573,7 +591,13 @@ async fn bring(p: &Project, plan: &Plan, n: &str, act: Act, changed: &[Vec<PathB
                 let to = if p.only_nat { to.split_once(':').map_or(to.as_str(), |t| t.1).replace('\\', "/") } else { to.clone() };
                 build::add(&mut tar, from, Path::new(to.trim_start_matches('/')), false, &|_, _| true)?;
             }
-            call_with(Method::PUT, &format!("/containers/{id}/archive?path=/"), full(tar.into_inner()?), &[("Content-Type", "application/x-tar".into())]).await?;
+            let tar = tar.into_inner()?;
+            if p.only_nat {
+                // The Windows engine cannot copy into containers yet, but Windows brings this program.
+                containers::feed(&id, &["tar", "-xf", "-", "-C", "C:\\"], "ContainerAdministrator", &tar).await?;
+            } else {
+                call_with(Method::PUT, &format!("/containers/{id}/archive?path=/"), full(tar), &[("Content-Type", "application/x-tar".into())]).await?;
+            }
         }
         let quiet = |user: &str| Exec { tty: false, stdin: false, detach: true, privileged: false, env: vec![], dir: String::new(), user: user.into() };
         if !gone.is_empty() && c["State"] == "running" {

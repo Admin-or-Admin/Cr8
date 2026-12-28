@@ -327,7 +327,7 @@ earlier downloads with Cr8 took 88 to 99 s, which is still slower than Docker.
 
 | | Tests | Run |
 |---|---|---|
-| Linux engine with real containers: networks, volumes, builds, compose, hot reload, restarts | 278 checks | on every change to it |
+| Linux engine with real containers: networks, volumes, builds, compose, hot reload, restarts | 279 checks | on every change to it |
 | Rust code | 47 tests on Linux, 44 on Windows, 34 on macOS | on every change |
 | Windows engine with real containers: the command line, volumes, compose, hot reload | 34 checks | on every change to it |
 | The window, against sample data | 27 checks on each system, 30 on macOS | on every change to it |

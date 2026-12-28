@@ -62,7 +62,7 @@ services:
 Y
 c="$cr8 compose -f hot.yaml"; inside() { $c exec -T live cmd /c "type $1" 2>/dev/null | grep -q "$2"; }; soon() { for _ in $(seq 60); do "$@" && return; sleep .5; done; return 1; }
 $c watch -d --every 200ms </dev/null >hot.txt 2>&1; same "hot reload starts" $? 0; cat hot.txt; id=$($c ps -q)
-echo two >live/b; soon inside 'C:\live\b' two; same "hot reload copies what changed" $? 0; rm live/b; gone() { ! inside 'C:\live\b' two; }; soon gone; same "and deletes" $? 0
+echo two >live/b; soon inside 'C:\live\b' two; same "hot reload copies what changed" $? 0; cat ~/.cr8/watch/*.log; rm live/b; gone() { ! inside 'C:\live\b' two; }; soon gone; same "and deletes" $? 0
 mkdir conf; echo three >conf/c; soon inside 'C:\conf\c' three; same "or restarts too" "$? $($c ps -q)" "0 $id"
 has "with its timer" "$($c watch --status)" 'every 200 ms'; $c watch --stop; sleep 2; has "until it is stopped" "$($c watch --status)" Off; $c down >/dev/null 2>&1
 cd ..; echo "$f failed"; [ $f = 0 ]

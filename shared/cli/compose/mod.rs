@@ -151,7 +151,7 @@ async fn up(wish: &Wish, args: &[String]) -> Res<u8> {
     let (tell, mut started) = mpsc::unbounded_channel();
     let how = How {
         again: if a.on("force-recreate") { Again::Always } else if a.on("no-recreate") { Again::Never } else { Again::Changed }, start: !a.on("no-start"), build: a.on("build") || a.on("watch"), no_build: a.on("no-build"), pull: a.get("pull").map(str::to_owned), scale: scales(&a)?, timeout,
-        fresh_volumes: a.on("renew-anon-volumes"), quiet: a.on("quiet-pull") || a.on("quiet-build"), started: front.then(|| tell.clone()),
+        fresh_volumes: a.on("renew-anon-volumes"), quiet: a.on("quiet-pull") || a.on("quiet-build"), started: front.then(|| tell.clone()), watch: None,
     };
     let work = async {
         up::fetch(&p, &names, &how, &screen).await?;
@@ -223,7 +223,7 @@ async fn up(wish: &Wish, args: &[String]) -> Res<u8> {
             return Ok(0);
         }
     }
-    watch::end(&p.name);
+    watch::end(&p.name).await;
     eprintln!("Stopping. Press Ctrl+C again to end everything at once.");
     let all: Vec<Value> = containers_of(&p.name, false).await?.into_iter().filter(|c| names.contains(&label(c, SERVICE))).collect();
     let groups = levels(all.clone());
@@ -262,7 +262,7 @@ async fn down(wish: &Wish, args: &[String]) -> Res<u8> {
     let a = args::read("compose down", args, &["v,volumes", ",remove-orphans", ",rmi=", "t,timeout="], true)?;
     let p = load(wish, false)?;
     if a.rest.is_empty() {
-        watch::end(&p.name);
+        watch::end(&p.name).await;
     }
     let (screen, timeout) = (Shown::new(), a.number("timeout")?);
     // Those of `run` go too, because the networks are taken away from under them.
@@ -450,7 +450,7 @@ async fn stop(wish: &Wish, args: &[String]) -> Res<u8> {
     let a = args::read("compose stop", args, &["t,timeout="], true)?;
     let p = load(wish, false)?;
     if a.rest.is_empty() {
-        watch::end(&p.name);
+        watch::end(&p.name).await;
     }
     stop_all(&levels(some(&p, &a.rest, false).await?), a.number("timeout")?, &Shown::new()).await.map(|()| 0)
 }
