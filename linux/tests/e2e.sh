@@ -287,7 +287,7 @@ files() {
   $cr8 rmi localhost:5000/team/mine:1 mine:1 >/dev/null; check "pull" $cr8 pull localhost:5000/team/mine:1
   same "pulled image works" "$($cr8 run --rm localhost:5000/team/mine:1 cat /d/f) $($cr8 images -q --no-trunc localhost:5000/team/mine:1)" "new $id"
   kill $reg; cd ..; $cr8 rm -f $($cr8 ps -aq) >/dev/null; $cr8 system prune -af --volumes >/dev/null; $cr8 volume rm $($cr8 volume ls -q) >/dev/null
-  same "deleting frees the disk" "$(find data/layers -mindepth 1 -maxdepth 1 -type d ! -name base | wc -l) $($cr8 images -q | wc -l)" "0 0"
+  same "deleting frees the disk" "$(find data/layers data/layers/work -mindepth 1 -maxdepth 1 ! -name "*.json" ! -name base ! -name work | wc -l) $($cr8 images -q | wc -l)" "0 0"
 }
 
 build() {
@@ -348,7 +348,7 @@ D
   has "history" "$($cr8 history img:3)" 'COPY'; has "df" "$($cr8 system df)" 'Build Cache'
   check "builder prune" $cr8 builder prune -af; cd ..
   $cr8 rmi -f $($cr8 images -q | sort -u) >/dev/null; $cr8 builder prune -af >/dev/null
-  same "nothing left on disk" "$(find data/layers -mindepth 1 -maxdepth 1 -type d ! -name base | wc -l) $(ls data/downloads | wc -l)" "0 0"
+  same "nothing left on disk" "$(find data/layers data/layers/work -mindepth 1 -maxdepth 1 ! -name "*.json" ! -name base ! -name work | wc -l) $(ls data/downloads | wc -l)" "0 0"
 }
 
 $part; finish
