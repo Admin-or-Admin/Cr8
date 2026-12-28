@@ -593,6 +593,29 @@ pub async fn exec_in(id: &str, command: &[String], e: Exec) -> Res<u8> {
     exit(get(&format!("/exec/{id}/json")).await?["ExitCode"].as_i64().unwrap_or(1) as i32)
 }
 
+/// Runs a program in a container with this as its input, and waits for it. What it says is the error if it fails.
+pub async fn feed(id: &str, command: &[&str], user: &str, input: &[u8]) -> Res<()> {
+    let body = json!({ "Cmd": command, "AttachStdin": true, "AttachStdout": true, "AttachStderr": true, "Tty": false, "User": user });
+    let made = json_body(call(Method::POST, &format!("/containers/{}/exec", enc(id)), full(body.to_string())).await?).await?;
+    let id = text(&made["Id"]);
+    let (mut from, mut to) = tokio::io::split(raw(&format!("/exec/{id}/start"), json!({ "Detach": false, "Tty": false })).await?);
+    let write = async {
+        let _ = to.write_all(input).await; // when it ends early, what it said is more useful
+        let _ = to.shutdown().await;
+    };
+    let mut said = vec![];
+    let (_, read) = tokio::join!(write, from.read_to_end(&mut said));
+    read?;
+    match get(&format!("/exec/{id}/json")).await?["ExitCode"].as_i64() {
+        Some(0) => Ok(()),
+        code => {
+            let mut text = vec![];
+            Streams::default().add(&said, |_, d| text.extend_from_slice(d));
+            Err(format!("{}: {} (code {})", command[0], String::from_utf8_lossy(&text).trim(), code.unwrap_or(-1)).into())
+        }
+    }
+}
+
 type Raw = TokioIo<hyper::upgrade::Upgraded>;
 
 /// A request whose connection then carries input and output.

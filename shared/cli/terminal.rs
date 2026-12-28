@@ -53,9 +53,13 @@ mod system {
 
     pub async fn follow_size(path: String) {
         let Ok(mut changed) = signal(SignalKind::window_change()) else { return };
-        while changed.recv().await.is_some() {
+        loop {
+            // Also at first, because it may have changed while the container was starting.
             if let Some(s) = size() {
                 resize(&path, s).await;
+            }
+            if changed.recv().await.is_none() {
+                return;
             }
         }
     }

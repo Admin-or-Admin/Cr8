@@ -208,6 +208,22 @@ int main(int argc, char **argv) {
     for (auto *s : w.findChildren<QShortcut *>()) if (s->key() == QKeySequence::New) run = s;
     emit run->activated();
     const char *mine = real ? "fromwindow" : "grafana";
+    if (!real) {
+        for (int i = 0; i < w.containers->topLevelItemCount(); i++) {
+            if (auto *p = w.containers->topLevelItem(i); p->childCount() && p->data(6, List::Buttons).toStringList().size() > 1 && p->data(6, List::Buttons).toStringList().contains("restart|Hot reload")) {
+                clickInRow(w.containers, p, 1);
+                break;
+            }
+        }
+        auto *d = w.findChild<QDialog *>("reload");
+        check(d && d->findChild<QDoubleSpinBox *>() && d->findChild<QDoubleSpinBox *>()->value() == 1, "opens hot reload with its timer from a project's row");
+        if (d) {
+            waitFor([t = QDeadlineTimer(300)] { return t.hasExpired(); });
+            d->grab().save(out.filePath("reload.png"));
+            d->reject();
+        }
+        waitFor([&] { return !w.findChild<QDialog *>("run"); });
+    }
     if (auto *d = w.findChild<QDialog *>("run"); d && !real) {
         auto *image = d->findChildren<QLineEdit *>()[0];
         image->setText("redis:8");

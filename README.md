@@ -15,6 +15,30 @@ Nothing in Cr8 comes from Docker: not the engine, not containerd or runc, and al
 In our tests on Linux, a container starts in 38 ms instead of Docker's 333 ms, and the idle engine uses 3 MB instead of 57 MB.
 On a Mac, a project with 11 services uses 2.9 GB instead of 4.4 GB. See [Tests and benchmarks](#tests-and-benchmarks).
 
+**Hot reload is built in:** save a file, and Cr8 builds and swaps in the new version in the background, on a timer you choose. Even the page in your browser reloads. [How it works](#hot-reload).
+
+## What Cr8 can do
+
+These are problems people often report with Docker and Docker Desktop, and what Cr8 does about them.
+
+| The complaint | What Cr8 does |
+|---|---|
+| [The disk fills up](https://forums.docker.com/t/docker-eating-up-space-like-crazy/145537), and it is hard to find out what may go | `cr8 clean`, or "Free up space" in the window, shows everything with its size and when it was last used, and asks before it deletes. It never picks volumes by itself |
+| On a Mac, [deleting images does not make the disk file smaller](https://dev.to/nixeton/docker-ate-your-disk-reclaiming-20-50gb-on-macos-4k86) | Space goes back to the Mac after you delete something. A new disk takes 11 MB, not 2.1 GB |
+| Leftovers of builds and endless logs pile up | Build leftovers go after a week without use. Hot reload deletes the version before. Logs stop at about 20 MB per container |
+| Everything sits on the system drive | You choose where images, volumes and temporary files go, [also later on a Mac](#where-things-are-kept-macos) |
+| It needs a lot of memory, even when idle | The idle engine takes 3 MB on Linux. On a Mac, the Linux machine stops when there is nothing to do |
+| It starts slowly | On a Mac the engine is ready in 0.5 s instead of 12.4 s. On Linux a container starts in 38 ms instead of 333 ms |
+| [Compose Watch misses changes](https://forums.docker.com/t/compose-watch-only-detecting-new-files/140840), or [restarts other services too](https://github.com/docker/compose/issues/11695) | [Hot reload](#hot-reload) compares the files themselves, on your timer, and replaces only the service that changed |
+| Files made by a container [belong to root](https://github.com/moby/moby/issues/2259) | On Linux, one tick or `--label cr8.own-files=true` makes them yours |
+| A port is taken, and nobody says by what | `cr8 doctor 5432` tells you |
+| To change a port or variable, the container has to be made again | Select it and press Change. What was saved inside stays |
+| Volumes cannot be renamed | `cr8 volume rename A B`, instantly |
+| A container starts slowly, and you cannot see why | `cr8 why NAME` shows where the time goes |
+| Accounts, and paid plans for larger companies | None. Cr8 is free and open source, for everyone |
+
+What it cannot do yet is listed as openly: [command line](#command-line-limits), [Windows](#windows-limits), [Linux](#linux-limits), [macOS](#macos-limits).
+
 ## Install
 
 Download the newest version for [Linux](https://github.com/Admin-or-Admin/Cr8/releases?q=linux-v), [Windows](https://github.com/Admin-or-Admin/Cr8/releases?q=windows-v) or [macOS](https://github.com/Admin-or-Admin/Cr8/releases?q=macos-v) and unpack it.
@@ -79,6 +103,32 @@ Cr8 does not need a `docker` command. Editors and other tools that bring their o
     docker context create cr8 --docker host=npipe:////./pipe/cr8     # Windows
     docker context create cr8 --docker host=unix:///run/cr8.sock     # Linux
     docker context create cr8 --docker host=unix://$HOME/.cr8.sock   # macOS
+
+## Hot reload
+
+    cr8 compose watch -d                 # looks for changes every second, in the background
+    cr8 compose watch -d --every 5s      # your own timer, from 100ms up; it is remembered for the project
+    cr8 compose watch -d --page 3000     # also reloads the page in your browser
+    cr8 compose watch --status           # what happened last, and --stop ends it
+
+Or press the Hot reload button on a project in the window, and set the timer there. `cr8 compose up --watch` does the same with the logs in front.
+
+It needs no setup. Every service with a `build:` is built again when a file in its folder changes, and what `.dockerignore`
+lists does not count. While that happens:
+
+- **You keep working.** The old container runs until the new image is ready. Only the changed service is replaced, and nothing else restarts.
+- **A mistake breaks nothing.** If the build fails, the old version keeps running. The page and `--status` show the error.
+- **It is quick.** In our test, 0.36 s from saving a file to seeing it, with a timer of 200 ms and a small build. Your own build
+  steps, like installing packages, come on top when they have to run again.
+- **It is light.** Watching the 171 files of a project with 11 services every second took 0.1 s of processor time in 16 s, and 13 MB of memory.
+- **It leaves nothing behind.** The image and the build steps that the new version replaced are deleted.
+
+With `--page 3000`, open the address it prints, `http://localhost:13000`. It shows the same page as port 3000, and reloads when the new
+version answers. Only your computer can open it. `--page 8000:3000` chooses the address yourself.
+
+`develop.watch` in compose files works too, with `sync`, `sync+restart`, `sync+exec`, `restart` and `rebuild`. With `sync`, changed files are copied
+into the running container without any build. Changes to the compose file and `.env` are applied as well. `cr8 compose stop` and `down` also end hot reload.
+On Windows, only the actions without a build work, because the engine there cannot build images yet.
 
 ## Where things are kept (macOS)
 
@@ -147,7 +197,7 @@ of the commands, including those that delete things, so keep your AI tool's conf
 
 - Not there: `buildx`, `swarm` and everything that belongs to it, `context`, `plugin`, `manifest`, `search`, `trust` and `scout`.
 - Images are built from a folder or from a Dockerfile on standard input, not from a web address.
-- Compose does not have `watch`, `events`, `publish`, `provider`, `models` and `post_start`/`pre_stop` yet. Everything else that
+- Compose does not have `events`, `publish`, `provider`, `models` and `post_start`/`pre_stop` yet. Everything else that
   compose files usually have works: profiles, `extends`, `include`, several files, `.env`, health conditions, secrets and configs.
 
 ## Windows limits
@@ -277,10 +327,10 @@ earlier downloads with Cr8 took 88 to 99 s, which is still slower than Docker.
 
 | | Tests | Run |
 |---|---|---|
-| Linux engine with real containers: networks, volumes, builds, compose, restarts | 252 checks | on every change to it |
+| Linux engine with real containers: networks, volumes, builds, compose, hot reload, restarts | 279 checks | on every change to it |
 | Rust code | 47 tests on Linux, 44 on Windows, 34 on macOS | on every change |
-| Windows engine with real containers: the command line, volumes, compose | 28 checks | on every change to it |
-| The window, against sample data | 26 checks on each system, 29 on macOS | on every change to it |
+| Windows engine with real containers: the command line, volumes, compose, hot reload | 34 checks | on every change to it |
+| The window, against sample data | 27 checks on each system, 30 on macOS | on every change to it |
 | Real images on Linux: nginx, Postgres, Redis, Python, Debian, hello-world | 16 checks | by hand |
 | The window against the real Windows engine | 20 checks | by hand |
 | The engine on a Mac: ports, shared folders, volumes, builds, compose, sleep | 29 checks | by hand |
