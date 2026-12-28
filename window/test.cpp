@@ -1,0 +1,238 @@
+// Checks the window against a stand-in service with sample data, so it runs on every system without Docker.
+//   window-test [FOLDER]         also saves pictures of the pages; BD_DARK=1 makes them dark
+//   window-test --real FOLDER    uses the service at BD_SOCKET instead, which must have a running container called web
+#include "window.h"
+#include <cstdio>
+
+static int failures = 0;
+static void check(bool ok, const char *what) {
+    if (!ok) failures++;
+    std::printf("%s window: %s\n", ok ? "PASS" : "FAIL", what); // Qt's own output can end up in the system journal
+}
+
+static bool waitFor(const std::function<bool()> &ready) {
+    QElapsedTimer t;
+    for (t.start(); t.elapsed() < 10000;) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        if (ready()) return true;
+        QThread::msleep(10);
+    }
+    return false;
+}
+
+// Answers like the BetterDocker service, over a socket or a Windows pipe as the real one does.
+class FakeService : public QLocalServer {
+public:
+    bool stopped = false;
+    QByteArray sent; // the body of the last request
+    QJsonDocument edited;
+    FakeService() {
+        listen(QString("bd-window-test-%1").arg(QCoreApplication::applicationPid()));
+        connect(this, &QLocalServer::newConnection, this, [this] {
+            auto *s = nextPendingConnection();
+            connect(s, &QLocalSocket::disconnected, s, &QObject::deleteLater);
+            connect(s, &QLocalSocket::readyRead, this, [this, s, in = QByteArray()]() mutable {
+                in += s->readAll();
+                static const QRegularExpression length("content-length: (\\d+)", QRegularExpression::CaseInsensitiveOption);
+                for (qsizetype end; (end = in.indexOf("\r\n\r\n")) >= 0;) {
+                    const auto size = length.match(QString::fromLatin1(in.left(end))).captured(1).toInt();
+                    if (in.size() < end + 4 + size) return;
+                    const auto line = in.left(in.indexOf("\r\n")).split(' ');
+                    sent = in.mid(end + 4, size);
+                    in.remove(0, end + 4 + size);
+                    answer(s, line[0], QString::fromUtf8(line[1]).section('?', 0, 0));
+                }
+            });
+        });
+    }
+
+private:
+    static QJsonObject container(const char *name, const char *image, const char *state, const char *status, int port, const char *project = "", const char *volume = "") {
+        return {{"Id", QString(QByteArray(name).toHex()).leftJustified(64, '0')}, {"Names", QJsonArray{QString("/") + name}}, {"Image", image}, {"ImageID", QString("sha256:") + image}, {"State", state}, {"Status", status},
+            {"Ports", port ? QJsonArray{QJsonObject{{"PublicPort", port}, {"Type", "tcp"}}} : QJsonArray()}, {"Mounts", *volume ? QJsonArray{QJsonObject{{"Name", volume}}} : QJsonArray()},
+            {"Labels", *project ? QJsonObject{{"com.docker.compose.project", project}, {"com.docker.compose.service", QString(name).section('-', 1)}} : QJsonObject()}};
+    }
+    static QJsonObject image(const char *name, double size, int days) {
+        return {{"Id", QString("sha256:") + name}, {"RepoTags", *name ? QJsonArray{name} : QJsonArray()}, {"Size", size}, {"Created", QDateTime::currentSecsSinceEpoch() - (days + 30) * 86400}, {"LastUsed", QDateTime::currentSecsSinceEpoch() - days * 86400}};
+    }
+    static QJsonObject junk(const char *kind, const char *name, double size, int days = 0) { return {{"kind", kind}, {"id", name}, {"name", name}, {"size", size}, {"used", days ? QDateTime::currentSecsSinceEpoch() - days * 86400 : 0}}; }
+
+    void answer(QLocalSocket *s, const QByteArray &method, const QString &path) {
+        const auto say = [s](const QJsonDocument &d, int code = 200) {
+            const auto body = d.toJson(QJsonDocument::Compact);
+            s->write("HTTP/1.1 " + QByteArray::number(code) + " X\r\nContent-Length: " + QByteArray::number(body.size()) + "\r\n\r\n" + body);
+        };
+        const auto object = [&](const QJsonObject &o, int code = 200) { say(QJsonDocument(o), code); };
+        const auto list = [&](const QJsonArray &a) { say(QJsonDocument(a)); };
+        if (method == "POST" && path.endsWith("/stop")) {
+            stopped = true;
+            return QTimer::singleShot(400, s, [=] { say(QJsonDocument(QJsonObject())); });
+        }
+        if (path.endsWith("/edit")) return edited = QJsonDocument::fromJson(sent), object({});
+        if (method != "GET") return object({{"message", "the sample service cannot do that"}}, 500);
+        if (path == "/containers/json") return list({container("shop-web", "shop/frontend:2.4", "running", "Up 2 hours (healthy)", 3000, "shop"), container("shop-api", "shop/api:2.4", "running", "Up 2 hours (unhealthy)", 8080, "shop"),
+            container("shop-db", "postgres:17-alpine", "running", "Up 2 hours (healthy)", 5432, "shop", "shop_pgdata"), container("shop-worker", "shop/api:2.4", "exited", "Exited (1) 4 minutes ago", 0, "shop"),
+            container("grafana", "grafana/grafana:12.1.0", stopped ? "exited" : "running", stopped ? "Exited (0) 1 second ago" : "Up 3 days", stopped ? 0 : 3001, "", "grafana"), container("cache", "redis:8", "running", "Up 9 seconds (health: starting)", 6379)});
+        if (path == "/images/json") return list({image("shop/frontend:2.4", 412e6, 0), image("shop/api:2.4", 268e6, 0), image("postgres:17-alpine", 278e6, 20), image("grafana/grafana:12.1.0", 733e6, 45), image("redis:8", 71e6, 200), image("", 1.31e9, 3)});
+        if (path == "/volumes") return object({{"Volumes", QJsonArray{QJsonObject{{"Name", "shop_pgdata"}}, QJsonObject{{"Name", "grafana"}}, QJsonObject{{"Name", "old_backup"}}}}});
+        if (path == "/version") return object({{"Version", "29.10.2"}, {"Os", "linux"}});
+        if (path == "/_bd/ready") return object({{QString(QByteArray("shop-web").toHex()).leftJustified(64, '0'), 4200}});
+        if (path == "/_bd/junk") return list({junk("image", "untagged image", 1.31e9, 45), junk("build cache", "everything not in use", 2.87e9, 2), junk("volume", "old_backup", 640e6), junk("container", "shop-worker", 88e6, 12)});
+        if (path == "/_bd/why") return object({{"phases", QJsonArray{QJsonArray{310, "from created to started"}, QJsonArray{12400, "from started to healthy"}}}, {"gaps", QJsonArray{QJsonArray{8200, "npm install", "added 212 packages"}}}, {"findings", QJsonArray{"It installs packages every time it starts."}}});
+        if (path == "/_bd/status") return object({{"Attached", false}});
+        if (path.endsWith("/stats")) return object({{"cpu_stats", QJsonObject{{"cpu_usage", QJsonObject{{"total_usage", 5e7}}}, {"system_cpu_usage", 1e9}, {"online_cpus", 4}}}, {"memory_stats", QJsonObject{{"usage", 182e6}}}});
+        if (path.startsWith("/containers/") && path.endsWith("/json")) return object({{"Id", path.section('/', 2, 2)}, {"Name", "/shop-web"}, {"Image", "sha256:1"}, {"Path", "node"}, {"Args", QJsonArray{"server.js"}},
+            {"State", QJsonObject{{"Running", true}}}, {"Mounts", QJsonArray{QJsonObject{{"Type", "bind"}, {"Source", "/home/me/site"}, {"Destination", "/site"}, {"RW", false}}, QJsonObject{{"Type", "volume"}, {"Name", "cache"}, {"Destination", "/var/cache"}, {"RW", true}}}},
+            {"HostConfig", QJsonObject{{"RestartPolicy", QJsonObject{{"Name", "always"}}}, {"PortBindings", QJsonObject{{"3000/tcp", QJsonArray{QJsonObject{{"HostIp", ""}, {"HostPort", "3000"}}}}, {"9229/tcp", QJsonArray{QJsonObject{{"HostIp", "127.0.0.1"}, {"HostPort", "9229"}}}}}}}},
+            {"Config", QJsonObject{{"Tty", true}, {"Image", "shop/frontend:2.4"}, {"Labels", QJsonObject{{"com.docker.compose.project", "shop"}}}, {"Env", QJsonArray{"PATH=/bin", "API=http://api:8080?a=b"}}}}});
+        if (path.startsWith("/images/")) return object({{"Config", QJsonObject{{"Env", QJsonArray{"PATH=/bin"}}, {"ExposedPorts", QJsonObject{{"80/tcp", QJsonObject()}}}}}});
+        s->write("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"); // a stream that stays open
+        if (path.endsWith("/logs")) s->write("2026-12-28T10:02:11Z starting\n2026-12-28T10:02:12Z WARN pool size not set\n2026-12-28T10:02:13Z listening on 3000\n2026-12-28T10:05:40Z ERROR payment timed out\n");
+    }
+};
+
+int main(int argc, char **argv) {
+    QApplication app(argc, argv);
+    const auto state = [](const char *s, const char *status) { return stateOf({{"State", s}, {"Status", status}}); };
+    check(state("running", "Up 2 s (health: starting)") == "Starting" && state("running", "Up 2 s") == "Running" && state("running", "Up 1 s (unhealthy)") == "Unhealthy", "states of running containers");
+    check(state("exited", "Exited (143) 1 s ago") == "Stopped" && state("exited", "Exited (1) 1 s ago") == "Failed, exit code 1", "states of ended containers");
+    const auto p = parsePort("0.0.0.0:53:54/udp");
+    check(p && p->ip == "0.0.0.0" && p->host == "53" && p->inside == "54/udp" && parsePort("1:2")->ip == "127.0.0.1" && !parsePort("80") && !parsePort("a:b") && parsePort("[::1]:80:80")->ip == "::1", "ports");
+    check(sinceOf({{"Status", "Up 2 hours (healthy)"}}) == "2 hours" && sinceOf({{"Status", "Exited (0) 3 days ago"}}) == "3 days ago" && sinceOf({{"Status", "Created"}}).isEmpty(), "how long ago");
+    LogReader log(false);
+    const QByteArray raw("\x01\0\0\0\0\0\0\x03h\xc3\xa9\x02\0\0\0\0\0\0\x07\x1b[1mok\n", 26);
+    QString text;
+    for (char c : raw) text += log.read(QByteArray(1, c));
+    check(text == QString::fromUtf8("h\xc3\xa9") + "ok\n" || text == QString::fromUtf8("h\xc3\xa9\x1b[1mok\n"), "log chunks cut anywhere");
+    check(LogReader(true).read("\x1b[31mred\x1b[0m\r\n") == "red\n", "colour codes");
+
+    const bool real = argc > 2 && app.arguments()[1] == "--real";
+    QTemporaryDir scratch;
+    const QDir out(argc > 1 ? app.arguments().last() : scratch.path());
+    out.mkpath(".");
+    QApplication::setOrganizationName("BetterDocker-test");
+    QSettings::setPath(QSettings::NativeFormat, QSettings::UserScope, out.path());
+    if (qEnvironmentVariableIsSet("BD_DARK")) {
+        QPalette dark(QColor(0x2b2d30));
+        dark.setColor(QPalette::Base, QColor(0x1e1f22));
+        dark.setColor(QPalette::Accent, QColor(0x308cc6));
+        app.setPalette(dark);
+    }
+    const auto says = [](QWidget *in, const char *text) {
+        for (auto *l : in->findChildren<QLabel *>()) if (l->text().contains(text)) return true;
+        return false;
+    };
+    FakeService service;
+    if (!real) qputenv("BD_SOCKET", "nothing-here");
+    {
+        Window lost;
+        lost.show();
+        if (!real) check(waitFor([&] { return says(&lost, "not answering") && says(&lost, "service does not answer"); }), "says so when there is no service");
+    }
+    if (!real) qputenv("BD_SOCKET", service.fullServerName().toUtf8());
+    Window w;
+    w.show();
+    const auto shot = [&](const char *name) { waitFor([t = QDeadlineTimer(400)] { return t.hasExpired(); }); w.grab().save(out.filePath(QString(name) + ".png")); };
+    const auto find = [](QTreeWidget *t, const char *name) { return t->findItems(name, Qt::MatchExactly | Qt::MatchRecursive).value(0); };
+    const auto press = [&](const QString &text) {
+        for (auto *a : w.findChildren<QAction *>()) if (a->text() == text && a->isEnabled()) return a->trigger(), true;
+        return false;
+    };
+    // Clicks a button inside a row, counted from the right.
+    const auto clickInRow = [&](List *list, QTreeWidgetItem *i, int fromRight) {
+        const QPointF at(list->viewport()->width() - 32 - 32 * fromRight, list->visualItemRect(i).center().y());
+        for (auto type : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease}) {
+            QMouseEvent e(type, at, list->viewport()->mapToGlobal(at), Qt::LeftButton, type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton, Qt::NoModifier);
+            QApplication::sendEvent(list->viewport(), &e);
+        }
+    };
+    const auto confirm = [](const QString &button) {
+        QTimer::singleShot(300, [=] {
+            if (auto *box = QApplication::activeModalWidget()) for (auto *b : box->findChildren<QPushButton *>()) if (b->text() == button) b->click();
+        });
+    };
+    check(waitFor([&] { return find(w.containers, "web"); }), "lists containers");
+    shot("list");
+    if (auto *web = find(w.containers, "web")) web->setSelected(true);
+    check(waitFor([&] { return w.log->toPlainText().contains(real ? "hello from web" : "listening on 3000"); }), "shows the log");
+    check(waitFor([&] { auto *i = find(w.containers, "web"); return i && i->text(5).endsWith("B"); }), "shows memory use");
+    shot("containers");
+    w.look(Window::Startup);
+    check(waitFor([&] { return says(w.startup, "started"); }), "explains the start");
+    shot("startup");
+    w.look(Window::Settings);
+    check(waitFor([&] { return says(w.settings, real ? "hello from web" : "node server.js"); }), "shows settings");
+    shot("settings");
+    if (!real) {
+        check(waitFor([&] { return press("Change…"); }) && waitFor([&] { return w.findChild<QDialog *>("run"); }), "opens a container's settings to change them");
+        auto *d = w.findChild<QDialog *>("run");
+        const auto fields = [&](const char *name) {
+            QStringList all;
+            for (auto *f : d->findChild<QWidget *>(name)->findChildren<QLineEdit *>()) all << f->text();
+            return all.join(' ');
+        };
+        check(fields("ports") == "3000 3000 127.0.0.1:9229 9229" && fields("env") == "API http://api:8080?a=b", "shows a container's own ports and variables");
+        waitFor([t = QDeadlineTimer(100)] { return t.hasExpired(); });
+        d->grab().save(out.filePath("change.png"));
+        d->findChild<QWidget *>("ports")->findChildren<QLineEdit *>()[0]->setText("3005");
+        for (auto *b : d->findChildren<QPushButton *>()) if (b->text() == "Save") b->click();
+        check(waitFor([&] { return !service.edited.isNull(); }), "saves the change");
+        const auto want = QJsonDocument::fromJson(R"({"PortBindings":{"3000/tcp":[{"HostIp":"","HostPort":"3005"}],"9229/tcp":[{"HostIp":"127.0.0.1","HostPort":"9229"}]}})");
+        check(service.edited == want, "sends only what was changed");
+        check(waitFor([&] { return !w.findChild<QDialog *>("run"); }), "closes after saving");
+    }
+    w.look(Window::Log);
+    QShortcut *run = nullptr;
+    for (auto *s : w.findChildren<QShortcut *>()) if (s->key() == QKeySequence::New) run = s;
+    emit run->activated();
+    const char *mine = real ? "fromwindow" : "grafana";
+    if (auto *d = w.findChild<QDialog *>("run"); d && !real) {
+        auto *image = d->findChildren<QLineEdit *>()[0];
+        image->setText("redis:8");
+        emit image->editingFinished();
+        check(waitFor([&] { return d->findChild<QWidget *>("ports")->findChildren<QLineEdit *>()[0]->text() == "8080"; }), "suggests the ports of an image");
+        for (auto *b : d->findChildren<QPushButton *>()) if (b->text().startsWith("Environment")) b->click();
+        waitFor([t = QDeadlineTimer(100)] { return t.hasExpired(); });
+        d->grab().save(out.filePath("run.png"));
+        d->reject();
+        w.containers->clearSelection();
+    } else if (d) {
+        const auto fields = d->findChildren<QLineEdit *>();
+        fields[0]->setText("test:1");
+        fields[1]->setText("fromwindow");
+        auto ports = d->findChild<QWidget *>("ports")->findChildren<QLineEdit *>();
+        ports[0]->setText("18080");
+        ports[1]->setText("80");
+        waitFor([t = QDeadlineTimer(100)] { return t.hasExpired(); });
+        d->grab().save(out.filePath("run.png"));
+        for (auto *b : d->findChildren<QPushButton *>()) if (b->text() == "Run") b->click();
+    }
+    const auto is = [&](const char *state) { auto *i = find(w.containers, mine); return i && i->text(1) == state; };
+    if (real) check(waitFor([&] { return is("Running") && find(w.containers, mine)->text(3) == "18080"; }), "runs an image and publishes its port");
+    if (real) check(waitFor([&] { return find(w.containers, mine)->isSelected(); }), "selects the new container");
+    if (find(w.containers, mine)) clickInRow(w.containers, find(w.containers, mine), 0);
+    check(is("Stopping"), "says at once that a container is stopping");
+    check(waitFor([&] { return is("Stopped"); }), "stops a container from its row");
+    shot("stopped");
+    if (real) confirm("Delete");
+    if (real) check(press("Delete") && waitFor([&] { return !find(w.containers, mine); }), "deletes a container after asking");
+    w.go(Window::Images);
+    check(waitFor([&] { return w.images->topLevelItemCount(); }), "lists images");
+    shot("images");
+    w.go(Window::Volumes);
+    check(waitFor([&] { return w.volumes->topLevelItemCount(); }), "lists volumes");
+    shot("volumes");
+    w.go(Window::Clean);
+    check(waitFor([&] { return w.junk->topLevelItemCount(); }), "lists what can be deleted");
+    bool ticked = false;
+    for (int i = 0; i < w.junk->topLevelItemCount(); i++) ticked |= QStringList{"Volume", "Container"}.contains(w.junk->topLevelItem(i)->text(1)) && w.junk->topLevelItem(i)->checkState(0) == Qt::Checked;
+    check(!ticked, "never ticks volumes or containers by itself");
+    if (!real) {
+        for (auto *b : w.findChildren<QPushButton *>()) if (b->text() == "a month") b->click();
+        QStringList picked;
+        for (int i = 0; i < w.junk->topLevelItemCount(); i++) if (w.junk->topLevelItem(i)->checkState(0) == Qt::Checked) picked << w.junk->topLevelItem(i)->text(0);
+        check(picked == QStringList{"untagged image"}, "ticks by age");
+    }
+    shot("clean");
+    return failures;
+}

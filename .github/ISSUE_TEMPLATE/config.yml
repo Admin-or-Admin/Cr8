@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security problem
+    url: https://github.com/Admin-or-Admin/BetterDocker/security/advisories/new
+    about: Only the maintainers can read it. Please do not use a public issue for this.

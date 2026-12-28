@@ -1,0 +1,50 @@
+[package]
+name = "betterdocker-windows"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/Admin-or-Admin/BetterDocker"
+publish = false
+
+[[bin]]
+name = "bd"
+path = "src/main.rs"
+
+[dependencies]
+http-body-util = { version = "0.1", features = ["channel"] }
+humantime = "2"
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt", "net", "process", "signal", "io-util", "io-std", "time", "sync", "macros", "fs"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+tar = { version = "0.4", default-features = false }
+windows-service = "0.8"
+windows-sys = { version = "0.61", features = [
+  "Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Networking_WinHttp", "Win32_System_HostComputeNetwork",
+  "Win32_System_HostComputeSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_SystemServices",
+  "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem",
+  "Win32_System_Console", "Win32_System_SystemInformation", "Win32_System_Threading",
+  "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }
+winreg = "0.55"
+
+[lints.clippy]
+type_complexity = "allow"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# The work that takes time: unpacking and checking layers.
+[profile.release.package]
+zlib-rs.opt-level = 3
+sha2.opt-level = 3
+
+[profile.dev.package."*"]
+opt-level = 3
