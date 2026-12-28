@@ -1278,13 +1278,15 @@ async fn read_all<F: Future<Output = bool>>(mut pipe: impl AsyncRead + Unpin, mu
 /// Listens on this computer and passes connections to the container. Done here and not by the system's address
 /// translation: that cannot keep a port private to this computer.
 async fn forward_port(listener: tokio::net::TcpListener, to: (String, u16)) {
+    let port = listener.local_addr().map_or(0, |a| a.port());
     let mut open = tokio::task::JoinSet::new(); // dropped with this task, which ends the connections
     loop {
         tokio::select! {
             r = listener.accept() => match r {
-                Ok((mut a, _)) => {
+                Ok((a, visitor)) => {
                     let to = to.clone();
                     open.spawn(async move {
+                        let Some(mut a) = crate::detour::lead(a, visitor, port).await else { return };
                         if let Ok(mut b) = tokio::net::TcpStream::connect((to.0.as_str(), to.1)).await {
                             let _ = (a.set_nodelay(true), b.set_nodelay(true));
                             let _ = tokio::io::copy_bidirectional_with_sizes(&mut a, &mut b, 65536, 65536).await;

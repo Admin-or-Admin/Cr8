@@ -1,18 +1,19 @@
-//! Passes a published port on under a second address, and adds one line to each web page: with it, the page reloads
-//! itself when a service is new, and shows what went wrong when it could not be built.
-use crate::{Res, http::*, service::serve_connection};
+//! Stands between the browser and a published port, and adds one line to each web page: with it, the page reloads itself
+//! when a service is new, and shows what went wrong when it could not be built. detour.rs leads visitors of the port here.
+use crate::{Res, cli::containers::raw, http::*, service::serve_connection};
 use hyper::{HeaderMap, Method, Request, Response, StatusCode, body::{Bytes, Frame, Incoming, SizeHint}, header};
-use serde_json::json;
-use std::{pin::Pin, sync::Arc, task::{Context, Poll}, time::Duration};
+use serde_json::{Value, json};
+use std::{pin::Pin, sync::{Arc, Mutex}, task::{Context, Poll}, time::Duration};
 use http_body_util::BodyExt;
-use tokio::{net::{TcpListener, TcpStream}, sync::watch};
+use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWrite}, net::{TcpListener, TcpStream}, sync::watch, task::JoinHandle};
 
 const LINE: &str = "<script src=\"/_cr8/reload.js\"></script>";
 const SCRIPT: &str = r#"(async () => {
-  let version, state = 0, box;
+  let version, state = 0, box, wait = 1000;
   for (;;) {
     try {
       const now = await (await fetch('/_cr8/changed?state=' + state)).json();
+      wait = 1000;
       if (version !== undefined && now.version !== version) return location.reload();
       ({ version, state } = now);
       if (now.problem) {
@@ -23,7 +24,10 @@ const SCRIPT: &str = r#"(async () => {
         }
         box.textContent = now.problem;
       } else if (box) { box.remove(); box = undefined; }
-    } catch { await new Promise(r => setTimeout(r, 1000)); }
+    } catch { // hot reload was turned off, so ask less and less often
+      await new Promise(r => setTimeout(r, wait));
+      wait = Math.min(wait * 1.5, 30000);
+    }
   }
 })();"#;
 
@@ -38,29 +42,82 @@ struct State {
 
 #[derive(Clone)]
 pub struct Page {
-    ports: Vec<(u16, u16)>,
+    doors: Vec<Door>,
+    tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
     state: Arc<watch::Sender<State>>,
 }
 
+#[derive(Clone, Copy)]
+struct Door {
+    /// What stands in the browser's address.
+    seen: u16,
+    port: u16,
+    /// The port leads here, so the way to the container is another one.
+    detour: bool,
+}
+
+impl Door {
+    async fn dial(self) -> Res<Box<dyn Io>> {
+        if self.detour {
+            return Ok(Box::new(raw(&format!("/_cr8/page?port={}", self.port), Value::Null).await?));
+        }
+        Ok(Box::new(match TcpStream::connect(("127.0.0.1", self.port)).await {
+            Ok(s) => s,
+            Err(_) => TcpStream::connect(("::1", self.port)).await?,
+        }))
+    }
+}
+
+trait Io: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Io for T {}
+
 impl Page {
-    /// "3000" is seen at 13000, and "8000:3000" at 8000. Only this computer can open it.
+    /// "3000" is seen at 3000 as always, and "8000:3000" at 8000. Only this computer can open it.
     pub async fn open(wanted: &[String]) -> Res<Page> {
         // The time, so that a page also notices when hot reload itself was started anew.
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64;
-        let page = Page { ports: wanted.iter().map(|w| ports(w)).collect::<Res<_>>()?, state: Arc::new(watch::channel(State { version: now, state: now, problem: String::new() }).0) };
-        for &(at, port) in &page.ports {
-            let first = TcpListener::bind(("127.0.0.1", at)).await.map_err(|e| format!("--page {at}:{port}: {e}. Choose another one, for example --page 8123:{port}"))?;
-            // Browsers try this one first for "localhost".
-            for listener in [Some(first), TcpListener::bind(("::1", at)).await.ok()].into_iter().flatten() {
-                let page = page.clone();
-                tokio::spawn(async move {
+        let mut page = Page { doors: vec![], tasks: Arc::default(), state: Arc::new(watch::channel(State { version: now, state: now, problem: String::new() }).0) };
+        for w in wanted {
+            let (chosen, port) = ports(w)?;
+            let (listener, seen, detour) = match chosen {
+                Some(at) => (listen(at).await.map_err(|e| format!("--page {at}:{port}: port {at} is used by another program ({e}). Choose another one, or only {port}"))?, at, false),
+                None => {
+                    let l = listen(0).await?;
+                    let to = l.local_addr()?.port();
+                    if let Ok(line) = detour(port, to).await {
+                        page.keep(async move {
+                            let mut line = Some(line);
+                            loop {
+                                if let Some(l) = &mut line {
+                                    let _ = l.read(&mut [0]).await; // until the engine goes away, for example to start again
+                                }
+                                tokio::time::sleep(Duration::from_secs(1)).await;
+                                line = detour(port, to).await.ok();
+                            }
+                        });
+                        (l, port, true)
+                    } else {
+                        // Not a port of our own engine. Then it is shown next to it, wherever there is room.
+                        let near = if port < 50000 { port + 10000 } else { port - 10000 };
+                        let l = TcpListener::bind(("127.0.0.1", near)).await.unwrap_or(l);
+                        let at = l.local_addr()?.port();
+                        (l, at, false)
+                    }
+                }
+            };
+            let door = Door { seen, port, detour };
+            page.doors.push(door);
+            // Browsers try the second one first for "localhost".
+            for listener in [Some(listener), if detour { None } else { TcpListener::bind(("::1", seen)).await.ok() }].into_iter().flatten() {
+                let p = Page { tasks: Arc::default(), ..page.clone() };
+                page.keep(async move {
                     loop {
                         let Ok((io, _)) = listener.accept().await else {
                             tokio::time::sleep(Duration::from_millis(100)).await;
                             continue;
                         };
-                        let page = page.clone();
-                        tokio::spawn(serve_connection(io, move |req| page.clone().answer(req, at, port)));
+                        let p = p.clone();
+                        tokio::spawn(serve_connection(io, move |req| p.clone().answer(req, door)));
                     }
                 });
             }
@@ -68,8 +125,21 @@ impl Page {
         Ok(page)
     }
 
+    fn keep(&self, task: impl Future<Output = ()> + Send + 'static) {
+        self.tasks.lock().unwrap().push(tokio::spawn(task));
+    }
+
+    /// Gives the ports back, so that whoever comes next can have them.
+    pub async fn close(&self) {
+        let tasks = std::mem::take(&mut *self.tasks.lock().unwrap());
+        for t in tasks {
+            t.abort();
+            let _ = t.await;
+        }
+    }
+
     pub fn addresses(&self) -> Vec<String> {
-        self.ports.iter().map(|p| format!("http://localhost:{}", p.0)).collect()
+        self.doors.iter().map(|d| format!("http://localhost:{}", d.seen)).collect()
     }
 
     pub fn problem(&self, text: &str) {
@@ -84,9 +154,9 @@ impl Page {
 
     /// Tells the pages, once whatever is behind them answers again.
     pub async fn renew(&self) {
-        for (_, port) in &self.ports {
+        for door in &self.doors {
             for _ in 0..150 {
-                let asked = async { send(dial(*port).await?, Request::builder().method(Method::HEAD).uri("/").header(header::HOST, format!("localhost:{port}")).body(empty())?).await };
+                let asked = async { send(door.dial().await?, Request::builder().method(Method::HEAD).uri("/").header(header::HOST, format!("localhost:{}", door.port)).body(empty())?).await };
                 if tokio::time::timeout(Duration::from_secs(5), asked).await.is_ok_and(|r| r.is_ok()) {
                     break;
                 }
@@ -96,7 +166,7 @@ impl Page {
         self.state.send_modify(|s| (s.version, s.state) = (s.version + 1, s.state + 1));
     }
 
-    async fn answer(self, req: Request<Incoming>, at: u16, port: u16) -> Response<Body> {
+    async fn answer(self, req: Request<Incoming>, door: Door) -> Response<Body> {
         match req.uri().path() {
             "/_cr8/reload.js" => return Response::builder().header(header::CONTENT_TYPE, "text/javascript").header(header::CACHE_CONTROL, "no-store").body(full(SCRIPT)).unwrap(),
             "/_cr8/changed" => {
@@ -110,7 +180,7 @@ impl Page {
         }
         let page = req.headers().get(header::ACCEPT).and_then(|a| a.to_str().ok()).is_some_and(|a| a.contains("text/html"));
         let mut req = req.map(stream);
-        let (mine, its) = (format!("localhost:{at}"), format!("localhost:{port}"));
+        let (mine, its) = (format!("localhost:{}", door.seen), format!("localhost:{}", door.port));
         swap(req.headers_mut(), &[header::HOST, header::ORIGIN, header::REFERER], &mine, &its);
         if page {
             // Packed pages could not be added to, and a page that is known already would come without the line.
@@ -119,9 +189,9 @@ impl Page {
             }
         }
         let head = req.method() == Method::HEAD;
-        let mut res = match async { forward(dial(port).await?, req).await }.await {
+        let mut res = match async { forward(door.dial().await?, req).await }.await {
             Ok(r) => r,
-            Err(_) => return Response::builder().status(StatusCode::BAD_GATEWAY).header(header::CONTENT_TYPE, "text/html").body(full(format!("<p>Port {port} does not answer yet. This page reloads when it does.</p>{LINE}"))).unwrap(),
+            Err(_) => return Response::builder().status(StatusCode::BAD_GATEWAY).header(header::CONTENT_TYPE, "text/html").body(full(format!("<p>Port {} does not answer yet. This page reloads when it does.</p>{LINE}", door.port))).unwrap(),
         };
         swap(res.headers_mut(), &[header::LOCATION, header::ACCESS_CONTROL_ALLOW_ORIGIN], &its, &mine);
         let html = res.headers().get(header::CONTENT_TYPE).and_then(|t| t.to_str().ok()).is_some_and(|t| t.starts_with("text/html"));
@@ -133,22 +203,33 @@ impl Page {
     }
 }
 
-fn ports(s: &str) -> Res<(u16, u16)> {
+/// Whoever had it before may just be leaving.
+async fn listen(at: u16) -> std::io::Result<TcpListener> {
+    for _ in 0..20 {
+        if let Ok(l) = TcpListener::bind(("127.0.0.1", at)).await {
+            return Ok(l);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    TcpListener::bind(("127.0.0.1", at)).await
+}
+
+/// Leads visitors of a published port to this one, for as long as the connection is open.
+async fn detour(port: u16, to: u16) -> Res<crate::cli::containers::Raw> {
+    let all = get("/containers/json").await?;
+    if !all.as_array().into_iter().flatten().flat_map(|c| c["Ports"].as_array().into_iter().flatten()).any(|p| p["PublicPort"] == port && p["Type"] == "tcp") {
+        return Err("no container has this port".into());
+    }
+    raw(&format!("/_cr8/page?port={port}&to={to}"), Value::Null).await
+}
+
+/// The address to show it at, if one was chosen, and the published port.
+fn ports(s: &str) -> Res<(Option<u16>, u16)> {
     let wrong = || format!("--page {s}: write the port your page is published at, like 3000, or 8000:3000 to choose the new one too");
     let read = |p: &str| p.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(wrong);
     match s.split_once(':') {
-        Some((at, port)) => Ok((read(at)?, read(port)?)),
-        None => {
-            let port = read(s)?;
-            Ok((if port < 50000 { port + 10000 } else { port - 10000 }, port))
-        }
-    }
-}
-
-async fn dial(port: u16) -> Res<TcpStream> {
-    match TcpStream::connect(("127.0.0.1", port)).await {
-        Ok(s) => Ok(s),
-        Err(_) => Ok(TcpStream::connect(("::1", port)).await?),
+        Some((at, port)) => Ok((Some(read(at)?), read(port)?)),
+        None => Ok((None, read(s)?)),
     }
 }
 
@@ -186,7 +267,7 @@ mod tests {
 
     #[test]
     fn port_texts() {
-        assert_eq!((ports("3000").unwrap(), ports("8000:3000").unwrap(), ports("60000").unwrap()), ((13000, 3000), (8000, 3000), (50000, 60000)));
+        assert_eq!((ports("3000").unwrap(), ports("8000:3000").unwrap(), ports("60000").unwrap()), ((None, 3000), (Some(8000), 3000), (None, 60000)));
         assert!(ports("web").is_err() && ports("0").is_err() && ports("1:2:3").is_err());
     }
 

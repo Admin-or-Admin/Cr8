@@ -1,6 +1,6 @@
 //! The background service: runs the engine or connects to one, and speeds up health checks.
 //! What differs between the systems is in `backend`: where the engine is, and how to reach volumes.
-use crate::{Config, Res, backend, http::*, insight, platform};
+use crate::{Config, Res, backend, detour, http::*, insight, platform};
 use http_body_util::{BodyExt, Limited};
 use hyper::{Method, Request, Response, StatusCode, Uri, body::Incoming, header};
 use serde_json::{Value, json};
@@ -29,6 +29,10 @@ impl Engine {
         let path = req.uri().path().to_owned();
         if path == "/_cr8/status" {
             return reply(&json!({ "EngineRunning": self.running().await, "DataRoot": self.cfg.data_root, "Attached": self.attached().await }));
+        }
+        if path == "/_cr8/page" {
+            // Only our own engine serves its ports in this program.
+            return if self.attached().await { fail(StatusCode::NOT_FOUND, "this engine opens its ports itself") } else { detour::answer(req).await.unwrap_or_else(|e| fail(StatusCode::BAD_REQUEST, e)) };
         }
         // What only one system knows. It gives back what it leaves to us.
         let req = match platform::before(&self, req).await {

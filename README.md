@@ -126,8 +126,9 @@ lists does not count. While that happens:
 - **It is light.** Watching the 171 files of a project with 11 services every second took 0.1 s of processor time in 16 s, and 13 MB of memory.
 - **It leaves nothing behind.** The image and the build steps that the new version replaced are deleted.
 
-With `--page 3000`, open the address it prints, `http://localhost:13000`. It shows the same page as port 3000, and reloads when the new
-version answers. Only your computer can open it. `--page 8000:3000` chooses the address yourself.
+With `--page 3000`, open `http://localhost:3000` in any browser, as always. The page reloads itself when the new version answers. A page that was
+open before needs one reload by hand first. This is only so on your computer and while hot reload is on; other visitors get the page unchanged.
+`--page 8000:3000` shows it at a second address instead, and leaves port 3000 alone.
 
 `develop.watch` in compose files works too, with `sync`, `sync+restart`, `sync+exec`, `restart` and `rebuild`. With `sync`, changed files are copied
 into the running container without any build. Changes to the compose file and `.env` are applied as well. `cr8 compose stop` and `down` also end hot reload.
@@ -330,7 +331,7 @@ earlier downloads with Cr8 took 88 to 99 s, which is still slower than Docker.
 
 | | Tests | Run |
 |---|---|---|
-| Linux engine with real containers: networks, volumes, builds, compose, hot reload, restarts | 282 checks | on every change to it |
+| Linux engine with real containers: networks, volumes, builds, compose, hot reload, restarts | 287 checks | on every change to it |
 | Rust code | 47 tests on Linux, 44 on Windows, 34 on macOS | on every change |
 | Windows engine with real containers: the command line, volumes, compose, hot reload | 34 checks | on every change to it |
 | The window, against sample data | 34 checks on each system, 37 on macOS | on every change to it |

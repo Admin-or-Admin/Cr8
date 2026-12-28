@@ -413,12 +413,13 @@ fn open(m: Weak<Machine>, (kind, ip, port): &Port) -> Res<AbortHandle> {
         let mut open = tokio::task::JoinSet::new();
         loop {
             while open.try_join_next().is_some() {}
-            let Ok((mut visitor, _)) = l.accept().await else {
+            let Ok((visitor, from)) = l.accept().await else {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             };
             let Some(m) = m.upgrade() else { return };
             open.spawn(async move {
+                let Some(mut visitor) = crate::detour::lead(visitor, from, port).await else { return };
                 let _ = visitor.set_nodelay(true);
                 let Ok(mut io) = m.connect(PORTS).await else { return };
                 drop(m);

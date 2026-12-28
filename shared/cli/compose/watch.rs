@@ -470,6 +470,7 @@ async fn reload(wish: &Wish, how: Reload) -> Res<()> {
                 () = async { waiting.as_mut().unwrap().await }, if waiting.is_some() => waiting = None,
             }
             if !wanted(&project, &how.token) {
+                page.close().await; // before someone else may start
                 drop(held);
                 return Ok(());
             }
@@ -594,7 +595,11 @@ async fn rebuild(p: &Project, n: &String, how: &Reload, first: bool) -> Res<bool
     let one = std::slice::from_ref(n);
     build_all(p, one, false, false, true, Some("watch")).await?;
     let new = image_id(&image).await;
-    let have = mine(p, n).await?;
+    let have = {
+        // While someone else replaces a container, the old and the new one would both count.
+        let _alone = alone(&p.name).await?;
+        mine(p, n).await?
+    };
     let runs = have.iter().all(|c| c["State"] == "running");
     if have.is_empty() || new == old && (first || runs) && have.iter().all(|c| new.as_deref() == c["ImageID"].as_str()) {
         return Ok(false);
