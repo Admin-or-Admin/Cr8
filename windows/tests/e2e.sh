@@ -18,19 +18,19 @@ has "version" "$($cr8 version)" 'windows containers'
 same "output" "$($cr8 run --rm nano:1 cmd /c echo hi)" hi
 $cr8 run --rm nano:1 cmd /c exit 7; same "exit code" $? 7
 same "input" "$(echo hello | $cr8 run --rm -i nano:1 findstr h)" hello
-$cr8 run -d --name a -e X=1 -v data:C:/d nano:1 cmd /c "echo started& ping -t 127.0.0.1 >nul" >/dev/null
-same "exec" "$($cr8 exec a cmd /c 'echo %X%')" 1
-$cr8 exec a cmd /c exit 5; same "exec's exit code" $? 5
-$cr8 exec a cmd /c 'echo kept>C:\d\f'; same "a volume" "$($cr8 run --rm -v data:C:/d nano:1 cmd /c 'type C:\d\f')" kept
-same "logs" "$($cr8 logs a)" started; has "ps" "$($cr8 ps)" ' a$'; has "inspect" "$($cr8 inspect -f '{{.State.Running}}' a)" true; has "stats" "$($cr8 stats --no-stream)" 'iB'
-$cr8 rm -f a >/dev/null; same "rm" "$($cr8 ps -aq)" ""
+$cr8 run -d --name aa -e X=1 -v data:C:/d nano:1 cmd /c "echo started& ping -t 127.0.0.1 >nul" >/dev/null
+same "exec" "$($cr8 exec aa cmd /c 'echo %X%')" 1
+$cr8 exec aa cmd /c exit 5; same "exec's exit code" $? 5
+$cr8 exec -u ContainerAdministrator aa cmd /c 'echo kept>C:\d\f'; same "a volume" "$($cr8 run --rm -v data:C:/d nano:1 cmd /c 'type C:\d\f')" kept
+same "logs" "$($cr8 logs aa)" started; has "ps" "$($cr8 ps)" ' aa *$'; has "inspect" "$($cr8 inspect -f '{{.State.Running}}' aa)" true; has "stats" "$($cr8 stats --no-stream)" 'iB'
+$cr8 rm -f aa >/dev/null; same "rm" "$($cr8 ps -aq)" ""
 mkdir -p shop/html; cd shop; echo page >html/f; echo 'WHO=world' >.env; echo hidden >key
 cat >compose.yaml <<'Y'
 services:
   db:
     image: nano:1
-    command: ["cmd","/c","echo ok>C:\\ok& ping -t 127.0.0.1 >nul"]
-    healthcheck: {test: ["CMD","cmd","/c","type C:\\ok"], interval: 1s}
+    command: ["cmd","/c","echo ok>C:\\Users\\Public\\ok& ping -t 127.0.0.1 >nul"]
+    healthcheck: {test: ["CMD","cmd","/c","type C:\\Users\\Public\\ok"], interval: 1s}
     volumes: ["data:C:/data"]
   web:
     image: nano:1
