@@ -81,9 +81,7 @@ jobs:
           sudo systemctl restart "user@$(id -u)"
           echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >>"$GITHUB_ENV"
       - run: cd linux && cargo build
-      - run: >
-          systemd-run --user --wait --pipe --same-dir -q -E PATH -E XDG_RUNTIME_DIR -E "BD_BIN=$PWD/linux/target/debug/bd"
-          bash linux/tests/e2e.sh "$RUNNER_TEMP/engine"
+      - run: BD_BIN=$PWD/linux/target/debug/bd bash linux/tests/e2e.sh "$RUNNER_TEMP/engine"
 
   passed: # the one check that a merge waits for
     needs: [changes, system, linux-engine]

@@ -29,7 +29,9 @@ fi
 
 part=$BD_INSIDE; dir=$work/$part
 if [ -z "${BD_READY:-}" ]; then # a group can only hand out limits once no process is left in it
-  mount -t cgroup2 none /sys/fs/cgroup; mkdir /sys/fs/cgroup/init /sys/fs/cgroup/bd
+  mkdir -p "$dir/cgroup"; mount -t cgroup2 none "$dir/cgroup"
+  mount --bind "$dir/cgroup" /sys/fs/cgroup # some kernels refuse to mount it here directly, on top of the computer's own
+  mkdir /sys/fs/cgroup/init /sys/fs/cgroup/bd
   for p in $(cat /sys/fs/cgroup/cgroup.procs); do echo "$p" >/sys/fs/cgroup/init/cgroup.procs; done 2>/dev/null
   for ctl in $(cat /sys/fs/cgroup/cgroup.controllers); do echo "+$ctl" >/sys/fs/cgroup/cgroup.subtree_control; done
   BD_READY=1 exec unshare --net --mount --pid --fork --mount-proc --kill-child bash "$0" "$work"
