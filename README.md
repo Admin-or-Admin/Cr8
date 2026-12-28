@@ -6,6 +6,7 @@ A small replacement for Docker Desktop, written in Rust. No virtual machine, no 
 - On Linux it runs Linux images directly on the Linux kernel, also with its own engine.
   Neither uses Docker's engine, containerd or runc.
 - On macOS it has no engine of its own. It connects to the one that is running: Docker Desktop, OrbStack or Colima.
+  When you stop that one and start another, it follows.
 
 Linux images do not run on Windows: they need a Linux kernel.
 
@@ -23,8 +24,9 @@ It asks for admin rights: through the Windows prompt, or on Linux through `pkexe
 Run it as yourself, because the user who runs it is the one who may use BetterDocker.
 Windows needs one restart to turn on its Containers feature. On Linux it needs systemd, a 64-bit Intel or AMD processor,
 kernel 5.12 or newer with version 2 control groups (the default since about 2021), and the programs `ip`, `iptables` and `curl`.
-On macOS there is nothing to install: run `target/release/bd`. Renaming and backing up volumes does not work there,
-because the volumes are inside the engine's virtual machine.
+On macOS there is nothing to install: run `target/release/bd`. It uses the `docker`, Compose and buildx you have,
+also those from Homebrew (`brew install docker docker-compose docker-buildx`). Volumes are inside the engine's virtual
+machine there, so renaming one copies it, checks the copy and then deletes the old one. That takes time and space for large volumes.
 Without the two cmake lines you get only the command line, which needs no Qt.
 The installer downloads two command line programs, `docker` and Compose, and checks their checksums. They only send requests to the engine.
 
@@ -40,7 +42,7 @@ volumes. To see and control Docker's instead: `bd install --attach /var/run/dock
 |---|---|
 | `bd why NAME` | shows where a container's startup time goes |
 | `bd clean` | previews what can be deleted, then asks; `--unused-for 30d` only lists what was not used for that long |
-| `bd volume rename A B` | renames a volume instantly |
+| `bd volume rename A B` | renames a volume, instantly except on macOS |
 | `bd doctor 5432` | says what is using or blocking a port |
 
 With BetterDocker's own engine, so not when it controls another one:

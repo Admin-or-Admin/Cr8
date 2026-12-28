@@ -61,31 +61,22 @@ impl Listener {
     }
 }
 
-/// Starts the service as this user if it is not there yet, connected to the engine this Mac has.
+/// Starts the service as this user if it is not there yet. The service finds the engine itself.
 #[cfg(target_os = "macos")]
 pub async fn wake() -> Res<()> {
     if dial(&sock()).await.is_ok() {
         return Ok(());
     }
-    let home = std::env::var("HOME")?;
-    let chosen = std::env::var("DOCKER_HOST").ok().and_then(|h| h.strip_prefix("unix://").map(str::to_owned));
-    let usual = [".docker/run/docker.sock", ".orbstack/run/docker.sock", ".colima/default/docker.sock", ".rd/docker.sock"].map(|p| format!("{home}/{p}"));
-    for engine in chosen.into_iter().chain(usual).chain(["/var/run/docker.sock".into()]) {
-        if !crate::engine::ping(&engine).await {
-            continue;
+    let quiet = std::process::Stdio::null;
+    // A process group of its own, so closing the terminal does not end it.
+    std::os::unix::process::CommandExt::process_group(&mut Command::new(std::env::current_exe()?), 0).arg("daemon").stdin(quiet()).stdout(quiet()).stderr(quiet()).spawn()?;
+    for _ in 0..50 {
+        if dial(&sock()).await.is_ok() {
+            return Ok(());
         }
-        let quiet = std::process::Stdio::null;
-        // A process group of its own, so closing the terminal does not end it.
-        std::os::unix::process::CommandExt::process_group(&mut Command::new(std::env::current_exe()?), 0).args(["daemon", "--attach", &engine]).stdin(quiet()).stdout(quiet()).stderr(quiet()).spawn()?;
-        for _ in 0..50 {
-            if dial(&sock()).await.is_ok() {
-                return Ok(());
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        return Err("the BetterDocker service did not start".into());
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    Err("no Docker engine is running. Start Docker Desktop, OrbStack or Colima first".into())
+    Err("the BetterDocker service did not start".into())
 }
 
 pub fn run_daemon(cfg: Config) -> Res<u8> {

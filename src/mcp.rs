@@ -111,7 +111,7 @@ async fn run(tool: &str, a: &Value) -> Res<String> {
             }
         }
         "disk" => Ok(format!("{}\nTo delete, use the docker tool, e.g. [\"rm\",NAME] or [\"rmi\",NAME]. Volumes hold user data: ask first.", insight::junk_text(&insight::find_junk(true, true).await?))),
-        "port" => crate::port_report(&a["port"].to_string()),
+        "port" => crate::port_report(&a["port"].to_string()).await,
         _ => Err(format!("unknown tool {tool:?}").into()),
     }
 }

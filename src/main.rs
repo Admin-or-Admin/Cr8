@@ -7,6 +7,8 @@ mod engine;
 mod http;
 mod insight;
 mod install;
+#[cfg(target_os = "macos")]
+mod macos;
 mod mcp;
 #[cfg(not(target_os = "macos"))]
 mod native;
@@ -42,7 +44,7 @@ const USAGE: &str = "BetterDocker
   bd why CONTAINER        show where its startup time goes
   bd clean                preview what can be deleted, then ask (--volumes, --all-images, --yes);
                           --unused-for 30d takes only what nothing used for that long
-  bd volume rename A B    rename a volume, instantly
+  bd volume rename A B    rename a volume
   bd volume export A FILE.tar.gz
   bd volume import A FILE.tar.gz
   bd doctor [PORT]        find problems, or what is blocking a port
@@ -90,7 +92,6 @@ async fn run(args: &[String]) -> Res<u8> {
     match words[0] {
         "help" | "-h" | "--help" => {}
         "install" | "uninstall" => return Err("macOS needs no installation: start Docker Desktop, OrbStack or Colima, then run bd".into()),
-        "ui" => drop(platform::wake().await), // the window says what is wrong
         _ => platform::wake().await?,
     }
     match words[..] {
@@ -100,12 +101,12 @@ async fn run(args: &[String]) -> Res<u8> {
         ["install", ..] => install::install(&args[1..]).await?,
         ["uninstall"] => install::uninstall()?,
         ["doctor"] => doctor().await?,
-        ["doctor", port] => println!("{}", port_report(port)?),
+        ["doctor", port] => println!("{}", port_report(port).await?),
         ["clean", ref flags @ ..] => insight::clean_cli(flags).await?,
         ["why", id] => print!("{}", insight::why(id).await?.text()),
         ["engine", "start" | "stop"] => post(&format!("/_bd/engine/{}", words[1]), Value::Null).await?,
         ["engine"] | ["engine", "status"] => {
-            println!("{}", if get("/_bd/status").await?["EngineRunning"] == true { "running" } else { "stopped (starts on the next command)" });
+            println!("{}", if get("/_bd/status").await?["EngineRunning"] == true { "running" } else if cfg!(target_os = "macos") { "stopped: start Docker Desktop, OrbStack or Colima" } else { "stopped (starts on the next command)" });
         }
         ["volume", "rename", from, to] => post(&format!("/_bd/volumes/rename?from={}&to={}", enc(from), enc(to)), Value::Null).await?,
         ["volume", "export", name, file] => volume_export(name, file).await?,
@@ -181,6 +182,14 @@ pub fn docker_command(args: &[String]) -> tokio::process::Command {
             c
         }
     };
+    #[cfg(target_os = "macos")]
+    {
+        if let Some((program, rest)) = macos::plugin_command(args) {
+            cmd = tokio::process::Command::new(program);
+            cmd.args(rest);
+        }
+        cmd.env("PATH", macos::path());
+    }
     cmd.env("DOCKER_HOST", platform::docker_host(&sock())).env_remove("DOCKER_CONTEXT");
     if cfg!(not(target_os = "macos")) && load_config(&[]).attach.is_empty() {
         cmd.env("DOCKER_BUILDKIT", "0"); // our own engine builds images itself
@@ -265,7 +274,14 @@ async fn doctor() -> Res<()> {
     Err(problems.join("\nbd: ").into())
 }
 
-pub fn port_report(port: &str) -> Res<String> {
+pub async fn port_report(port: &str) -> Res<String> {
     let n: u16 = port.parse().ok().filter(|n| *n > 0).ok_or(format!("{port:?} is not a port number"))?;
+    // On macOS the program that holds a container's port is the virtual machine's, which tells nobody anything.
+    if cfg!(target_os = "macos")
+        && let Ok(list) = get("/containers/json").await
+        && let Some(c) = list.as_array().into_iter().flatten().find(|c| c["Ports"].as_array().is_some_and(|p| p.iter().any(|p| p["PublicPort"] == n && p["Type"] == "tcp")))
+    {
+        return Ok(format!("Port {n} is used by the container {}.", c["Names"][0].as_str().unwrap_or("?").trim_start_matches('/')));
+    }
     Ok(platform::port_blocked(n).unwrap_or_else(|| format!("Port {n} is free.")))
 }

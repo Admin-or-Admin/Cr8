@@ -1,33 +1,47 @@
 //! The background service: runs the engine or connects to one, and speeds up health checks.
 use crate::{Config, Res, http::*, insight, platform};
-use http_body_util::{BodyExt, Limited, channel::Channel};
+#[cfg(not(target_os = "macos"))]
+use http_body_util::channel::Channel;
+use http_body_util::{BodyExt, Limited};
 use hyper::{Method, Request, Response, StatusCode, Uri, body::Incoming, header};
 use serde_json::{Value, json};
-use std::{process::Stdio, sync::Arc, time::Duration};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    process::Command,
-};
+use std::{sync::Arc, time::Duration};
+#[cfg(not(target_os = "macos"))]
+use {std::process::Stdio, tokio::process::Command};
+#[cfg(any(test, not(target_os = "macos")))]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub struct Engine {
     pub cfg: Config,
     #[cfg(not(target_os = "macos"))]
     native: tokio::sync::Mutex<Option<Arc<crate::native::Native>>>,
+    /// The engine in use. It changes when the user stops one and starts another.
+    #[cfg(target_os = "macos")]
+    found: std::sync::Mutex<String>,
 }
 
 /// macOS has no containers of its own, so there an engine that already runs does the work.
 #[cfg(target_os = "macos")]
 impl Engine {
     async fn running(&self) -> bool {
-        true
+        self.ensure().await.is_ok()
     }
 
     pub async fn ensure(&self) -> Res<()> {
-        Ok(())
+        self.call(Method::GET, "/_ping", Value::Null).await.map(drop)
     }
 
-    async fn dial(&self) -> Res<Box<dyn Io>> {
-        Ok(Box::new(platform::dial(&self.cfg.attach).await?))
+    pub async fn dial(&self) -> Res<Box<dyn Io>> {
+        let known = self.found.lock().unwrap().clone();
+        if !known.is_empty()
+            && let Ok(io) = platform::dial(&known).await
+        {
+            return Ok(Box::new(io));
+        }
+        let engine = crate::macos::find_engine().await.ok_or(crate::macos::NO_ENGINE)?;
+        let io = platform::dial(&engine).await?;
+        *self.found.lock().unwrap() = engine;
+        Ok(Box::new(io))
     }
 
     pub async fn stop(&self) {}
@@ -72,22 +86,28 @@ impl Engine {
 
 impl Engine {
     pub fn new(cfg: Config) -> Arc<Self> {
-        Arc::new(Engine { cfg, #[cfg(not(target_os = "macos"))] native: Default::default() })
+        Arc::new(Engine {
+            #[cfg(target_os = "macos")]
+            found: cfg.attach.clone().into(),
+            cfg,
+            #[cfg(not(target_os = "macos"))]
+            native: Default::default(),
+        })
     }
 
-    async fn call(&self, method: Method, path: &str, body: Value) -> Res<Response<Incoming>> {
+    pub async fn call(&self, method: Method, path: &str, body: Value) -> Res<Response<Incoming>> {
         let body = if body.is_null() { empty() } else { full(body.to_string()) };
         checked(send(self.dial().await?, request(method, path, body)?).await?).await
     }
 
-    async fn get(&self, path: &str) -> Res<Value> {
+    pub async fn get(&self, path: &str) -> Res<Value> {
         json_body(self.call(Method::GET, path, Value::Null).await?).await
     }
 
     pub async fn handle(self: Arc<Self>, req: Request<Incoming>) -> Response<Body> {
         let path = req.uri().path().to_owned();
         if path == "/_bd/status" {
-            return reply(&json!({ "EngineRunning": self.running().await, "DataRoot": self.cfg.data_root, "Attached": self.cfg.attach }));
+            return reply(&json!({ "EngineRunning": self.running().await, "DataRoot": self.cfg.data_root, "Attached": self.attached() }));
         }
         let done = |r: Res<()>| match r {
             Ok(()) => reply(&json!("ok")),
@@ -95,7 +115,7 @@ impl Engine {
         };
         match (req.method().as_str(), path.as_str()) {
             ("POST", "/_bd/engine/start") => done(self.ensure().await),
-            ("POST", "/_bd/engine/stop") if !self.cfg.attach.is_empty() => fail(StatusCode::CONFLICT, "this engine is managed by the system, not by BetterDocker"),
+            ("POST", "/_bd/engine/stop") if self.attached() => fail(StatusCode::CONFLICT, "this engine is managed by the system, not by BetterDocker"),
             ("POST", "/_bd/engine/stop") => {
                 self.stop().await;
                 done(Ok(()))
@@ -110,6 +130,11 @@ impl Engine {
             ("GET", "/_bd/volumes/export") => self.volume_export(req.uri()).await.unwrap_or_else(|e| fail(StatusCode::CONFLICT, e)),
             _ => self.pass(req, &path).await.unwrap_or_else(|e| fail(StatusCode::BAD_GATEWAY, e)),
         }
+    }
+
+    /// Whether the engine is not our own.
+    fn attached(&self) -> bool {
+        cfg!(target_os = "macos") || !self.cfg.attach.is_empty()
     }
 
     async fn pass(&self, req: Request<Incoming>, path: &str) -> Res<Response<Body>> {
@@ -160,21 +185,44 @@ impl Engine {
         self.call(Method::DELETE, &format!("/volumes/{name}"), Value::Null).await.map(drop)
     }
 
-    /// Moves the data folder, so renaming is instant and never copies.
-    async fn volume_rename(&self, uri: &Uri) -> Res<()> {
+    /// Moves the data folder, so renaming is instant and never copies. On macOS that folder is out of reach, so there it copies.
+    async fn volume_rename(self: &Arc<Self>, uri: &Uri) -> Res<()> {
         let (from, to) = (query(uri, "from"), query(uri, "to"));
         let old = self.local_volume(&from, true).await?;
         let new = self.create_volume(&to, &old["Labels"]).await?;
-        let (src, dst) = (mountpoint(&old)?, mountpoint(&new)?);
-        // remove_dir only succeeds while the folder is empty.
-        if let Err(e) = std::fs::remove_dir(&dst).and_then(|()| std::fs::rename(&src, &dst)) {
-            let _ = std::fs::create_dir(&dst);
+        #[cfg(target_os = "macos")]
+        let moved = {
+            drop(new);
+            crate::macos::copy_volume(self, &from, &to).await
+        };
+        #[cfg(not(target_os = "macos"))]
+        let moved = move_folder(&old, &new);
+        if let Err(e) = moved {
             let _ = self.remove_volume(&to).await;
             return Err(format!("nothing was changed: {e}").into());
         }
-        self.remove_volume(&from).await.map_err(|e| format!("the data is now in {to}, but the empty volume {from} could not be removed: {e}").into())
+        self.remove_volume(&from).await.map_err(|e| format!("the data is now in {to}, but the volume {from} could not be removed: {e}").into())
     }
 
+    #[cfg(target_os = "macos")]
+    async fn volume_export(self: &Arc<Self>, uri: &Uri) -> Res<Response<Body>> {
+        let name = query(uri, "name");
+        self.local_volume(&name, false).await?;
+        Ok(Response::new(crate::macos::export_volume(self, &name).await?))
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn volume_import(self: &Arc<Self>, req: Request<Incoming>) -> Res<()> {
+        let name = query(req.uri(), "name");
+        self.create_volume(&name, &Value::Null).await?;
+        if let Err(e) = crate::macos::import_volume(self, &name, req.into_body()).await {
+            let _ = self.remove_volume(&name).await;
+            return Err(format!("import failed and the new volume was removed: {e}").into());
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
     async fn volume_export(&self, uri: &Uri) -> Res<Response<Body>> {
         let dir = mountpoint(&self.local_volume(&query(uri, "name"), false).await?)?;
         let mut cmd = Command::new(platform::TAR);
@@ -200,6 +248,7 @@ impl Engine {
         Ok(Response::new(body.boxed_unsync()))
     }
 
+    #[cfg(not(target_os = "macos"))]
     async fn volume_import(&self, req: Request<Incoming>) -> Res<()> {
         let name = query(req.uri(), "name");
         let v = self.create_volume(&name, &Value::Null).await?;
@@ -235,6 +284,17 @@ async fn remove_junk(req: Request<Incoming>) -> Res<Response<Body>> {
     Ok(reply(&json!({ "freed": freed, "problems": problems })))
 }
 
+#[cfg(not(target_os = "macos"))]
+fn move_folder(old: &Value, new: &Value) -> Res<()> {
+    let (src, dst) = (mountpoint(old)?, mountpoint(new)?);
+    // remove_dir only succeeds while the folder is empty.
+    std::fs::remove_dir(&dst).and_then(|()| std::fs::rename(&src, &dst)).map_err(|e| {
+        let _ = std::fs::create_dir(&dst);
+        e.into()
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
 fn mountpoint(v: &Value) -> Res<String> {
     Ok(v["Mountpoint"].as_str().filter(|m| !m.is_empty()).ok_or("the engine did not say where the volume is")?.to_owned())
 }
