@@ -237,7 +237,7 @@ impl Native {
         let q = |k: &str| query(req.uri(), k);
         let (from, repo, tag, message) = (q("fromSrc"), q("repo"), q("tag"), q("message"));
         if from != "-" {
-            return Err(bad("BetterDocker imports files only. Download the address first"));
+            return Err(bad("Cr8 imports files only. Download the address first"));
         }
         let mut settings = json!({});
         // Can be given several times.
@@ -329,7 +329,7 @@ impl Native {
             layer::unpack_archive(File::open(&upload.0)?, Root::Folder(&dir.0), Path::new("/"), &How { owner: Some((0, 0)), ..Default::default() })?;
             // Opened with the archive's folder as root, so a link in it cannot point at this computer's files.
             let open = |name: &str| inside(Root::Folder(&dir.0), || File::open(Path::new("/").join(name)).map_err(|e| format!("{name}: {e}").into()));
-            let list: Vec<Value> = serde_json::from_reader(open("manifest.json").map_err(|_| "this is not an image archive from docker save. For a plain archive of files use: bd import")?)?;
+            let list: Vec<Value> = serde_json::from_reader(open("manifest.json").map_err(|_| "this is not an image archive from docker save. For a plain archive of files use: cr8 import")?)?;
             let mut names = vec![];
             for i in list {
                 let config: Value = serde_json::from_reader(open(i["Config"].as_str().unwrap_or(""))?)?;

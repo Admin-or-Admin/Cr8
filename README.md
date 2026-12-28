@@ -1,11 +1,13 @@
-# BetterDocker
+<p align="center"><img src="logo/cr8-name.png" alt="Cr8, native container engine" height="360"></p>
+
+# Cr8
 
 A small replacement for Docker Desktop, written in Rust, with a native Qt window. No account, no WSL, and no virtual machine
 except on a Mac, which cannot run Linux programs without one.
 
 - **Linux:** runs Linux images directly on the Linux kernel, with its own engine.
 - **Windows:** runs Windows images directly on the Windows kernel, also with its own engine.
-- **macOS:** runs Linux images with the engine from Linux. It works inside a small Linux machine that is part of BetterDocker,
+- **macOS:** runs Linux images with the engine from Linux. It works inside a small Linux machine that is part of Cr8,
   starts in about half a second and needs nothing else: no Docker Desktop, OrbStack or Colima.
 
 None of them uses Docker's engine, containerd or runc. Linux images do not run on Windows: they need a Linux kernel.
@@ -15,84 +17,84 @@ On a Mac, a project with 11 services uses 2.9 GB instead of 4.4 GB. See [Tests a
 
 ## Install
 
-Download the newest version for [Linux](https://github.com/Admin-or-Admin/BetterDocker/releases?q=linux-v), [Windows](https://github.com/Admin-or-Admin/BetterDocker/releases?q=windows-v) or [macOS](https://github.com/Admin-or-Admin/BetterDocker/releases?q=macos-v) and unpack it.
+Download the newest version for [Linux](https://github.com/Admin-or-Admin/Cr8/releases?q=linux-v), [Windows](https://github.com/Admin-or-Admin/Cr8/releases?q=windows-v) or [macOS](https://github.com/Admin-or-Admin/Cr8/releases?q=macos-v) and unpack it.
 
 | System | Then | It needs |
 |---|---|---|
-| Linux | `./bd install` | a 64-bit Intel or AMD processor, systemd, kernel 5.12 or newer with version 2 control groups (the default since about 2021), and `ip`, `iptables` and `curl`. The window needs Qt 6.8 or newer: `qt6-base` on Arch, `qt6-qtbase` on Fedora, `libqt6widgets6` and `libqt6network6` on Debian 13 |
-| Windows | `.\bd.exe install` | one restart, to turn on Windows' Containers feature |
-| macOS | `xattr -dr com.apple.quarantine .` and then `./bd install` | an Apple processor and macOS 13 or newer |
+| Linux | `./cr8 install` | a 64-bit Intel or AMD processor, systemd, kernel 5.12 or newer with version 2 control groups (the default since about 2021), and `ip`, `iptables` and `curl`. The window needs Qt 6.8 or newer: `qt6-base` on Arch, `qt6-qtbase` on Fedora, `libqt6widgets6` and `libqt6network6` on Debian 13 |
+| Windows | `.\cr8.exe install` | one restart, to turn on Windows' Containers feature |
+| macOS | `xattr -dr com.apple.quarantine .` and then `./cr8 install` | an Apple processor and macOS 13 or newer |
 
 The downloads are not signed yet. That is why macOS needs the `xattr` command, and why Windows may show a warning first.
 
-On Linux and Windows, `bd install` asks for admin rights: through the Windows prompt, or on Linux through `pkexec`, or `sudo` where that is missing.
-Run it as yourself, because the user who runs it is the one who may use BetterDocker. Add `--data D:\Containers` to choose
+On Linux and Windows, `cr8 install` asks for admin rights: through the Windows prompt, or on Linux through `pkexec`, or `sudo` where that is missing.
+Run it as yourself, because the user who runs it is the one who may use Cr8. Add `--data D:\Containers` to choose
 where images and volumes go, and `--temp FOLDER` for downloads.
 
-`bd install` also downloads two command line programs, `docker` and Compose, and checks their checksums. They only send requests to
-the engine. On a Mac that is nearly all it does: there is no service to set up and no password to give.
+`cr8 install` also downloads two command line programs, `docker` and Compose, and checks their checksums. They only send requests to
+the engine. On a Mac it also makes the command `cr8` work in every terminal; there is no service to set up and no password to give.
 
 If Docker is also installed on your Linux computer, both run next to each other. Each has its own containers, images and
-volumes. To see and control Docker's instead: `bd install --attach /var/run/docker.sock`. To go back: `bd install`.
+volumes. To see and control Docker's instead: `cr8 install --attach /var/run/docker.sock`. To go back: `cr8 install`.
 
 To build it yourself, see [CONTRIBUTING.md](CONTRIBUTING.md#build-and-run).
 
 ## Use
 
-`bd` opens the window, a Qt program that looks like the rest of your desktop. Every docker command works as `bd ...`, for example `bd ps` or `bd compose up -d`.
-`bd help` lists the extra commands. The window and the command line always show the same engine.
+`cr8` opens the window, a Qt program that looks like the rest of your desktop. Every docker command works as `cr8 ...`, for example `cr8 ps` or `cr8 compose up -d`.
+`cr8 help` lists the extra commands. The window and the command line always show the same engine.
 
 | Command | What it does |
 |---|---|
-| `bd why NAME` | shows where a container's startup time goes |
-| `bd clean` | shows where everything is and what can be deleted, then asks; `--volumes` and `--all-images` show more, `--unused-for 30d` only what was not used for that long |
-| `bd volume rename A B` | renames a volume, instantly |
-| `bd settings` | on a Mac: where things are kept, and how much containers may use |
-| `bd doctor 5432` | says what is using or blocking a port |
+| `cr8 why NAME` | shows where a container's startup time goes |
+| `cr8 clean` | shows where everything is and what can be deleted, then asks; `--volumes` and `--all-images` show more, `--unused-for 30d` only what was not used for that long |
+| `cr8 volume rename A B` | renames a volume, instantly |
+| `cr8 settings` | on a Mac: where things are kept, and how much containers may use |
+| `cr8 doctor 5432` | says what is using or blocking a port |
 
-With BetterDocker's own engine, so not when it controls another one:
+With Cr8's own engine, so not when it controls another one:
 
 - The window can change a container's ports, folders, variables and restarts: select it and press Change. The container
   keeps its name and what was saved inside. When the compose file it came from changes, that file counts again.
 - The window shows when an image was last used, and can tick what was not used for a week, a month or three months.
-- `--label betterdocker.restart-unhealthy=true` restarts a container whose health check keeps failing.
+- `--label cr8.restart-unhealthy=true` restarts a container whose health check keeps failing.
   The label `autoheal=true` works too.
 
 On Linux also:
 
-- `--label betterdocker.own-files=true`: files the container makes in shared folders belong to that folder's
+- `--label cr8.own-files=true`: files the container makes in shared folders belong to that folder's
   owner, so to you. Leave it off for images that ask for a `PUID`, because they already do this themselves.
 - `host.docker.internal` leads to your computer without any setup. It reaches programs that listen on every address,
   not those that only listen on 127.0.0.1.
 - A container sees the real address of whoever connects to its published ports.
-- `bd build --secret id=token,src=FILE --ssh default` works with `RUN --mount=type=secret` and `type=ssh`.
+- `cr8 build --secret id=token,src=FILE --ssh default` works with `RUN --mount=type=secret` and `type=ssh`.
 
 Both labels are ticks in the window as well, and work in compose files under `labels:`.
 
 Editors and other tools that use plain `docker` can connect through a context:
 
-    docker context create betterdocker --docker host=npipe:////./pipe/betterdocker     # Windows
-    docker context create betterdocker --docker host=unix:///run/betterdocker.sock     # Linux
-    docker context create betterdocker --docker host=unix://$HOME/.betterdocker.sock   # macOS
+    docker context create cr8 --docker host=npipe:////./pipe/cr8     # Windows
+    docker context create cr8 --docker host=unix:///run/cr8.sock     # Linux
+    docker context create cr8 --docker host=unix://$HOME/.cr8.sock   # macOS
 
 ## Where things are kept (macOS)
 
-The window has these under Settings, and the command line under `bd settings`:
+The window has these under Settings, and the command line under `cr8 settings`:
 
-    bd settings storage /Volumes/SSD/BetterDocker    # moves images, containers and volumes there
-    bd settings temp /Volumes/SSD/temp               # downloads and builds
-    bd settings memory 4g
-    bd settings cpus 4
-    bd settings sleep 5                              # minutes with nothing to do before it stops; "off" never stops
-    bd settings tidy 7                               # days before unused leftovers of builds go; "off" keeps them
+    cr8 settings storage /Volumes/SSD/Cr8    # moves images, containers and volumes there
+    cr8 settings temp /Volumes/SSD/temp               # downloads and builds
+    cr8 settings memory 4g
+    cr8 settings cpus 4
+    cr8 settings sleep 5                              # minutes with nothing to do before it stops; "off" never stops
+    cr8 settings tidy 7                               # days before unused leftovers of builds go; "off" keeps them
 
 - A move to another drive copies first and checks the copy. The original is deleted only after the engine runs from the new place.
   Other files in those folders are never touched.
-- If the drive is not connected, BetterDocker says so. It never starts empty in its place, unless you ask with `--new`.
+- If the drive is not connected, Cr8 says so. It never starts empty in its place, unless you ask with `--new`.
 - The drive must have the format APFS or Mac OS Extended.
-- Without a choice of your own it is all in `~/Library/Application Support/BetterDocker`.
-- Everything is in one file, `betterdocker.img`. It grows as needed and shrinks again a few seconds after something is deleted.
-  Finder shows the size it may grow to; `bd settings` shows what it really takes.
+- Without a choice of your own it is all in `~/Library/Application Support/Cr8`.
+- Everything is in one file, `cr8.img`. It grows as needed and shrinks again a few seconds after something is deleted.
+  Finder shows the size it may grow to; `cr8 settings` shows what it really takes.
 
 ## Disk space (macOS)
 
@@ -104,36 +106,36 @@ What happens by itself:
 - The build cache, and images that lost their name to a newer build, go when nothing used them for a week.
 - A container's log keeps at most about 20 MB.
 
-It never deletes containers, volumes or images with a name by itself. For those, use Free up space in the window, or `bd clean`. It separates
+It never deletes containers, volumes or images with a name by itself. For those, use Free up space in the window, or `cr8 clean`. It separates
 what can be downloaded or built again from what may hold something of yours, and nothing goes before you say yes.
-Do not delete files in BetterDocker's folder by hand.
+Do not delete files in Cr8's folder by hand.
 
-To remove BetterDocker: `bd uninstall` stops it and deletes its settings and tools, but keeps your images and volumes and says where they are.
-`bd uninstall --data` deletes those too. Then delete the program.
+To remove Cr8: `cr8 uninstall` stops it and deletes its settings and tools, but keeps your images and volumes and says where they are.
+`cr8 uninstall --data` deletes those too. Then delete the program.
 
 ## Coming from Colima or Docker Desktop (macOS)
 
-BetterDocker starts empty and does not touch what the other one has. Compose files work as they are: `bd compose up -d`.
+Cr8 starts empty and does not touch what the other one has. Compose files work as they are: `cr8 compose up -d`.
 Stop the other one first if both would publish the same ports. To take a volume along:
 
-    bd settings engine auto                          # with the other engine running
-    bd volume export NAME NAME.tar.gz
-    bd settings engine own
-    bd volume import NAME NAME.tar.gz
+    cr8 settings engine auto                          # with the other engine running
+    cr8 volume export NAME NAME.tar.gz
+    cr8 settings engine own
+    cr8 volume import NAME NAME.tar.gz
 
 ## If something goes wrong (macOS)
 
-- `bd doctor` looks for problems, `bd doctor 8080` says what uses a port.
-- `bd engine stop` stops everything; the next command starts it again.
-- A large project can need more than the usual quarter of the Mac's memory (at least 2 GB): `bd settings memory 4g`.
-- The logs are `service.log` and `machine.log` in `~/Library/Application Support/BetterDocker`.
-- After an update, run `bd engine stop` and `pkill -f "bd daemon"`, so that the new version starts.
+- `cr8 doctor` looks for problems, `cr8 doctor 8080` says what uses a port.
+- `cr8 engine stop` stops everything; the next command starts it again.
+- A large project can need more than the usual quarter of the Mac's memory (at least 2 GB): `cr8 settings memory 4g`.
+- The logs are `service.log` and `machine.log` in `~/Library/Application Support/Cr8`.
+- After an update, run `cr8 engine stop` and `pkill -f "cr8 daemon"`, so that the new version starts.
 
-To use another engine: `bd settings engine auto` follows Docker Desktop, OrbStack or Colima, whichever runs. `bd settings engine own` goes back.
+To use another engine: `cr8 settings engine auto` follows Docker Desktop, OrbStack or Colima, whichever runs. `cr8 settings engine own` goes back.
 
 ## AI tools (MCP)
 
-    claude mcp add betterdocker -- bd mcp
+    claude mcp add cr8 -- cr8 mcp
 
 Tools: `overview`, `logs`, `why_slow`, `start_and_wait`, `docker`, `disk`, `port`. The `docker` tool can run any
 docker command, including deleting things, so keep your AI tool's confirmation prompts on.
@@ -172,14 +174,14 @@ An image must be made for your Windows version or a compatible older one.
 
 - The Linux limits count here too.
 - Images for Intel run through Apple's Rosetta, if that is installed (`softwareupdate --install-rosetta`).
-- Containers can use folders in `/Users`, `/Volumes` and `/private` (so also `/tmp`). `bd settings folders` changes that.
+- Containers can use folders in `/Users`, `/Volumes` and `/private` (so also `/tmp`). `cr8 settings folders` changes that.
 - `host.docker.internal` reaches programs on the Mac that listen on every address, not those that only listen on 127.0.0.1.
-- `bd build --ssh` does not work, and a container does not see the real address of whoever connects.
-- It has only been tried on Apple processors. Intel Macs need `bd settings engine auto` and another engine.
+- `cr8 build --ssh` does not work, and a container does not see the real address of whoever connects.
+- It has only been tried on Apple processors. Intel Macs need `cr8 settings engine auto` and another engine.
 
 ## How it works
 
-`bd daemon` is a background service that owns a local pipe or socket. On Windows the engine is part of that service: it
+`cr8 daemon` is a background service that owns a local pipe or socket. On Windows the engine is part of that service: it
 downloads images from the registry itself and starts containers through Windows' own container functions. On Linux it is
 too: it stacks image layers with the kernel's overlay file system, and separates containers with namespaces and control
 groups. When a container is created, the service adds a one-second health check for the startup phase, unless you set your own. Docker's default first check comes after
@@ -191,7 +193,7 @@ About half a minute after containers stop needing memory, most of it goes back t
 for five minutes, the machine stops, and the next command starts it. When a shared file changes on the Mac, the service tells Linux, so programs that
 reload by themselves notice.
 
-Whoever can use BetterDocker can control the engine, which equals admin rights on that computer. Only the user who
+Whoever can use Cr8 can control the engine, which equals admin rights on that computer. Only the user who
 installed it, and admins, can connect.
 
 ## Tests and benchmarks
@@ -202,7 +204,7 @@ Measured in December 2026. Times are medians. Your numbers will differ; the mach
 
 A laptop with CachyOS, kernel 7.3.9 and Docker 29.10.2. Both ran the same images through the same `docker` command.
 
-| | BetterDocker | Docker |
+| | Cr8 | Docker |
 |---|---:|---:|
 | `run --rm hello-world` | 38 ms | 333 ms |
 | the same without a network | 21 ms | 304 ms |
@@ -213,14 +215,14 @@ A laptop with CachyOS, kernel 7.3.9 and Docker 29.10.2. Both ran the same images
 | First download of `hello-world` | 1.3 s | 2.3 s |
 | Pulling it again | 0.6 s | 1.3 s |
 
-`bd` answers the most common commands itself, which is faster than going through Docker's client: `bd ps` takes 1.6 ms instead
-of 9.8 ms, and `bd run` 29 ms instead of 42 ms. A download through a published port reached about 8 GB/s.
+`cr8` answers the most common commands itself, which is faster than going through Docker's client: `cr8 ps` takes 1.6 ms instead
+of 9.8 ms, and `cr8 run` 29 ms instead of 42 ms. A download through a published port reached about 8 GB/s.
 
 ### Windows against Docker's Windows engine
 
 A PC with Windows 11 Pro (build 26300) and Docker 29.10.2. Both ran the same Windows image.
 
-| | BetterDocker | Docker's `dockerd` |
+| | Cr8 | Docker's `dockerd` |
 |---|---:|---:|
 | `run --rm hello-world` | 8.35 s | 8.42 s |
 | 10 containers at once | 84.5 s | **79.7 s** |
@@ -243,7 +245,7 @@ stays in memory: 268 MB when idle and 2,067 MB after a few runs, against 1.1 MB 
 A MacBook with an M2 and 8 GB of memory, on 28 December 2026. "Docker" is Docker's own engine in Colima 0.10.1. Docker Desktop
 was not measured. Both had 4 processors, 4 GB and a new, empty disk. Memory is what macOS counts for the whole Linux machine.
 
-| | BetterDocker | Docker (Colima) |
+| | Cr8 | Docker (Colima) |
 |---|---:|---:|
 | Start the engine | 0.5 s | 12.4 s |
 | Run a container | 39 ms | 140 ms |
@@ -254,7 +256,7 @@ was not measured. Both had 4 processors, 4 GB and a new, empty disk. Memory is w
 
 A real project with 11 services (Kafka, ZooKeeper, PostgreSQL, Elasticsearch, six Python services and a web page):
 
-| | BetterDocker | Docker (Colima) |
+| | Cr8 | Docker (Colima) |
 |---|---:|---:|
 | Memory | 2.9 GB | 4.4 GB |
 | Processor time per minute | 19 s | 25 s |
@@ -265,7 +267,7 @@ A real project with 11 services (Kafka, ZooKeeper, PostgreSQL, Elasticsearch, si
 | Download its images | 127 s | 71 s |
 
 The project was measured once on each, so small differences mean little. Building and downloading also depend on the internet:
-earlier downloads with BetterDocker took 88 to 99 s, which is still slower than Docker.
+earlier downloads with Cr8 took 88 to 99 s, which is still slower than Docker.
 
 ### What is tested
 
@@ -279,7 +281,7 @@ earlier downloads with BetterDocker took 88 to 99 s, which is still slower than 
 | The engine on a Mac: ports, shared folders, volumes, builds, compose, sleep | 29 checks | by hand |
 
 Not tested on Windows yet: installing and removing the service, recovery after a crash, interactive terminals and UDP traffic.
-Known there: `bd stats` always shows 0 for the network. On macOS, the automatic checks build the Linux machine but cannot start it.
+Known there: `cr8 stats` always shows 0 for the network. On macOS, the automatic checks build the Linux machine but cannot start it.
 
 ## Contributing
 
@@ -290,4 +292,4 @@ Report security problems [in private](SECURITY.md).
 ## License
 
 [Apache License 2.0](LICENSE). The window uses Qt under the LGPL 3; its license is in [window/qt-license](window/qt-license).
-BetterDocker is not made by or connected to Docker, Inc.
+Cr8 is not made by or connected to Docker, Inc.

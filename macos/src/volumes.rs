@@ -13,7 +13,7 @@ use tokio::{
     process::Command,
 };
 
-const FOLDER: &str = "bd-volume";
+const FOLDER: &str = "cr8-volume";
 
 /// A container that is never started, only there so that the engine opens a volume for us.
 struct Helper {
@@ -24,10 +24,10 @@ struct Helper {
 impl Helper {
     async fn new(engine: &Arc<Engine>, volume: &str) -> Res<Self> {
         let images = engine.get("/images/json").await?;
-        let mut problem = "this needs an image, no matter which. Get one with: bd pull alpine".to_owned();
+        let mut problem = "this needs an image, no matter which. Get one with: cr8 pull alpine".to_owned();
         for image in images.as_array().into_iter().flatten().take(5) {
             let body = json!({
-                "Image": image["Id"], "Cmd": ["none"], "Labels": { "betterdocker.helper": "volume" },
+                "Image": image["Id"], "Cmd": ["none"], "Labels": { "cr8.helper": "volume" },
                 "HostConfig": { "NetworkMode": "none", "Mounts": [{
                     "Type": "volume", "Source": volume, "Target": format!("/{FOLDER}"), "VolumeOptions": { "NoCopy": true },
                 }] },
@@ -236,7 +236,7 @@ mod tests {
         head[100..107].copy_from_slice(b"0000750");
         head[156] = b'5';
         let tar = root_entry(&head).unwrap();
-        assert!(tar.len() == 1536 && tar.starts_with(b"bd-volume/\0") && &tar[100..107] == b"0000750");
+        assert!(tar.len() == 1536 && tar.starts_with(b"cr8-volume/\0") && &tar[100..107] == b"0000750");
         head[2] = b'f';
         assert!(root_entry(&head).is_none() && root_entry(b"short").is_none());
     }

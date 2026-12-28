@@ -12,7 +12,7 @@ use std::os::unix::fs::MetadataExt;
 /// Makes sure this folder and this computer are fit for the engine.
 pub fn prepare(root: &Path) -> Res<()> {
     if ["engine-id", "overlay2"].iter().any(|f| root.join(f).exists()) {
-        return Err(format!("{} belongs to Docker's own engine. Choose another folder with: bd install --data FOLDER", root.display()).into());
+        return Err(format!("{} belongs to Docker's own engine. Choose another folder with: cr8 install --data FOLDER", root.display()).into());
     }
     if let Some(up) = root.parent() {
         std::fs::create_dir_all(up)?;
@@ -37,7 +37,7 @@ pub fn prepare(root: &Path) -> Res<()> {
 pub fn check(host: &Value) -> Api<()> {
     let text = |k: &str| host[k].as_str().unwrap_or("");
     let filled = |k: &str| host[k].as_array().is_some_and(|a| !a.is_empty());
-    let sorry = |what: &str| Err(bad(format!("BetterDocker's Linux engine does not support {what} yet")));
+    let sorry = |what: &str| Err(bad(format!("Cr8's Linux engine does not support {what} yet")));
     if filled("DeviceRequests") {
         return sorry("--gpus. For Intel and AMD graphics use --device /dev/dri");
     }
@@ -128,7 +128,7 @@ impl Native {
             mounts.push(Mount { source: Some(path), target: target.into(), propagation: libc::MS_PRIVATE, ..Default::default() });
         }
         // The files a container leaves in your folders belong to whoever owns the folder, not to root.
-        let me = if m.config["Labels"]["betterdocker.own-files"] == "true" { Some(user_in(Path::new(root), m.config["User"].as_str().unwrap_or(""))?) } else { None };
+        let me = if m.config["Labels"]["cr8.own-files"] == "true" { Some(user_in(Path::new(root), m.config["User"].as_str().unwrap_or(""))?) } else { None };
         for v in &m.mounts {
             let text = |k: &str| v[k].as_str().unwrap_or("").to_owned();
             let propagation = match text("Propagation").trim_start_matches('r') {

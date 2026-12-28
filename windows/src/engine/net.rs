@@ -41,7 +41,7 @@ fn network() -> Res<*mut c_void> {
     for n in 0..8 {
         let (subnet, gateway) = (format!("172.{}.0.0/20", 24 + n), format!("172.{}.0.1", 24 + n));
         let settings = wide(&json!({
-            "Name": "betterdocker", "Type": "NAT", "SchemaVersion": { "Major": 2, "Minor": 0 },
+            "Name": "cr8", "Type": "NAT", "SchemaVersion": { "Major": 2, "Minor": 0 },
             "Ipams": [{ "Type": "Static", "Subnets": [{ "IpAddressPrefix": subnet, "Routes": [{ "NextHop": gateway, "DestinationPrefix": "0.0.0.0/0" }] }] }],
         }));
         match call("creating the container network failed", |e| unsafe { HcnCreateNetwork(&NETWORK, settings.as_ptr(), &mut net, e) }) {
@@ -119,7 +119,7 @@ fn disconnect_guid(id: &GUID) {
     let _ = call("", |e| unsafe { HcnDeleteEndpoint(id, e) });
 }
 
-/// Used by `bd uninstall`.
+/// Used by `cr8 uninstall`.
 pub fn remove_network() {
     // SAFETY: as above.
     let _ = call("", |e| unsafe { HcnDeleteNetwork(&NETWORK, e) });

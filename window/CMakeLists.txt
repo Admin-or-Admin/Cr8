@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(BetterDockerWindow LANGUAGES CXX)
+project(Cr8Window LANGUAGES CXX)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release)
 endif()
@@ -7,8 +7,8 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets Network) # 6.8 brought HTTP over local sockets and pipes
 
-qt_add_executable(BetterDocker WIN32 MACOSX_BUNDLE main.cpp)
-target_link_libraries(BetterDocker PRIVATE Qt6::Widgets Qt6::Network)
+qt_add_executable(Cr8 WIN32 MACOSX_BUNDLE main.cpp)
+target_link_libraries(Cr8 PRIVATE Qt6::Widgets Qt6::Network)
 if(WIN32)
   set(system windows)
 elseif(APPLE)
@@ -16,10 +16,25 @@ elseif(APPLE)
 else()
   set(system linux)
 endif()
-# Next to this system's bd, where `bd ui` and `bd install` look for it. The $<1:> keeps Visual Studio from adding a folder.
-set_target_properties(BetterDocker PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_CURRENT_SOURCE_DIR}/../${system}/target/release/window>")
+# Next to this system's cr8, where `cr8 ui` and `cr8 install` look for it. The $<1:> keeps Visual Studio from adding a folder.
+set_target_properties(Cr8 PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_CURRENT_SOURCE_DIR}/../${system}/target/release/window>")
 if(WIN32)
-  add_custom_command(TARGET BetterDocker POST_BUILD COMMAND Qt6::windeployqt --no-translations "$<TARGET_FILE:BetterDocker>")
+  add_custom_command(TARGET Cr8 POST_BUILD COMMAND Qt6::windeployqt --no-translations "$<TARGET_FILE:Cr8>")
+endif()
+
+
+# The logo: on the program itself, or on Linux next to it for the menu entry that `cr8 install` makes.
+set(logo ${CMAKE_CURRENT_SOURCE_DIR}/../logo)
+if(WIN32)
+  file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/icon.rc "1 ICON \"${logo}/cr8.ico\"\n")
+  enable_language(RC)
+  target_sources(Cr8 PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/icon.rc)
+elseif(APPLE)
+  target_sources(Cr8 PRIVATE ${logo}/cr8.icns)
+  set_source_files_properties(${logo}/cr8.icns PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+  set_target_properties(Cr8 PROPERTIES MACOSX_BUNDLE_ICON_FILE cr8.icns MACOSX_BUNDLE_BUNDLE_NAME Cr8 MACOSX_BUNDLE_GUI_IDENTIFIER io.github.admin-or-admin.cr8)
+else()
+  add_custom_command(TARGET Cr8 POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy ${logo}/cr8.png $<TARGET_FILE_DIR:Cr8>)
 endif()
 
 enable_testing()

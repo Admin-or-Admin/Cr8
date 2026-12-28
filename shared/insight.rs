@@ -111,7 +111,7 @@ pub async fn why(id: &str) -> Res<Report> {
     let h = &c["Config"]["Healthcheck"];
     let interval = h["Interval"].as_i64().filter(|i| *i > 0).unwrap_or(30_000 * MS);
     if h["Test"][0].as_str().is_some_and(|t| t != "NONE") && h["StartInterval"].as_i64().unwrap_or(0) == 0 && interval > 1000 * MS {
-        rep.findings.push(format!("Docker waits {} s before its first health check, and everything that depends on this container waits too. Recreate it with BetterDocker and it is checked every second while starting.", interval / (1000 * MS)));
+        rep.findings.push(format!("Docker waits {} s before its first health check, and everything that depends on this container waits too. Recreate it with Cr8 and it is checked every second while starting.", interval / (1000 * MS)));
     }
     if let Some(n) = c["RestartCount"].as_i64().filter(|n| *n > 0) {
         rep.findings.push(format!("It crashed and restarted {n} times. Read its log for the error."));
@@ -272,11 +272,11 @@ pub async fn clean_cli(flags: &[&str]) -> Res<()> {
         }
     }
     #[cfg(target_os = "macos")]
-    if let Ok(s) = get("/_bd/settings").await
+    if let Ok(s) = get("/_cr8/settings").await
         && s["engine"] == "own"
     {
         let gb = |k: &str| s[k].as_f64().unwrap_or(0.0) / 1e9;
-        println!("Everything is in {}/betterdocker.img and takes {:.1} GB. {:.0} GB are free on that disk.\n", s["storage"].as_str().unwrap_or(""), gb("used"), gb("free"));
+        println!("Everything is in {}/cr8.img and takes {:.1} GB. {:.0} GB are free on that disk.\n", s["storage"].as_str().unwrap_or(""), gb("used"), gb("free"));
     }
     let mut items = find_junk(flags.contains(&"--volumes"), flags.contains(&"--all-images")).await?;
     for (flag, kind, what) in [("--volumes", "volume", "volumes that no container uses"), ("--all-images", "image", "more images that no container uses")] {

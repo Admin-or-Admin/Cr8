@@ -1,4 +1,4 @@
-//! `bd mcp`: lets AI tools drive BetterDocker over MCP (JSON-RPC, one message per line on stdin and stdout).
+//! `cr8 mcp`: lets AI tools drive Cr8 over MCP (JSON-RPC, one message per line on stdin and stdout).
 //! Few tools with short plain-text answers, so an agent spends its context on the work and not on JSON.
 use crate::{Res, http::*, insight};
 use http_body_util::BodyExt;
@@ -55,7 +55,7 @@ async fn answer(line: &str) -> Option<Value> {
         "initialize" => json!({
             "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
             "capabilities": { "tools": {} },
-            "serverInfo": { "name": "betterdocker", "version": env!("CARGO_PKG_VERSION") },
+            "serverInfo": { "name": "cr8", "version": env!("CARGO_PKG_VERSION") },
         }),
         "ping" => json!({}),
         "tools/list" => json!({ "tools": tools() }),
@@ -145,7 +145,7 @@ async fn start_and_wait(id: &str, restart: bool, timeout: u64) -> Res<String> {
             _ if s["Running"] != true => return Err(format!("It stopped with exit code {}. Last log lines:\n{}", s["ExitCode"], logs(id, 30).await?).into()),
             Some("healthy") => return Ok(format!("Healthy after {took:.1} s.")),
             Some("unhealthy") => return Err(format!("Unhealthy after {took:.1} s. Last log lines:\n{}", logs(id, 30).await?).into()),
-            None | Some("none") if took > 1.0 => return Ok("Running. It has no health check, so BetterDocker cannot tell when it is ready.".into()),
+            None | Some("none") if took > 1.0 => return Ok("Running. It has no health check, so Cr8 cannot tell when it is ready.".into()),
             _ if took > timeout as f64 => return Err(format!("Still starting after {timeout} s. Last log lines:\n{}", logs(id, 30).await?).into()),
             _ => tokio::time::sleep(Duration::from_millis(200)).await,
         }

@@ -109,7 +109,7 @@ fn groups() -> Res<&'static PathBuf> {
     let top = Path::new("/sys/fs/cgroup");
     let own = std::fs::read_to_string("/proc/self/cgroup")?;
     let own = own.lines().find_map(|l| l.strip_prefix("0::")).filter(|_| top.join("cgroup.controllers").exists());
-    let base = top.join(own.ok_or("this Linux uses the old control groups. BetterDocker needs version 2, the default since about 2021")?.trim_start_matches('/'));
+    let base = top.join(own.ok_or("this Linux uses the old control groups. Cr8 needs version 2, the default since about 2021")?.trim_start_matches('/'));
     // A group that hands out limits may not hold processes itself, so the service moves into a group next to the containers.
     let (service, containers) = (base.join("service"), base.join("containers"));
     for d in [&service, &containers] {
@@ -161,7 +161,7 @@ fn program() -> Res<&'static OwnedFd> {
         return Ok(c);
     }
     let mounted = tree(Path::new("/proc/self/exe")).and_then(|t| restrict(t.as_raw_fd(), "", READ_ONLY, 0, false).map(|()| t));
-    let copy = mounted.or_else(|_| sealed("bd", &std::fs::read("/proc/self/exe")?))?;
+    let copy = mounted.or_else(|_| sealed("cr8", &std::fs::read("/proc/self/exe")?))?;
     Ok(COPY.get_or_init(|| copy))
 }
 
@@ -442,7 +442,7 @@ pub fn sandbox(host: &Value) -> Res<Sandbox> {
         match o.replace('=', ":").as_str() {
             "no-new-privileges" | "no-new-privileges:true" => s.no_new_rights = true,
             "seccomp:unconfined" => s.filter = false,
-            o if o.starts_with("seccomp:") => return Err("BetterDocker's Linux engine cannot use your own seccomp profile yet; only seccomp=unconfined".into()),
+            o if o.starts_with("seccomp:") => return Err("Cr8's Linux engine cannot use your own seccomp profile yet; only seccomp=unconfined".into()),
             _ => {} // AppArmor and SELinux names: this engine does not use them
         }
     }
@@ -504,7 +504,7 @@ pub fn tool(program: &str, args: &[&str], input: &str, network: Option<&OwnedFd>
         // SAFETY: setns is a plain system call, allowed between fork and exec.
         unsafe { cmd.pre_exec(move || setns(net, libc::CLONE_NEWNET)) };
     }
-    let mut child = cmd.spawn().map_err(|e| format!("{program} could not start ({e}). BetterDocker needs the programs ip and iptables"))?;
+    let mut child = cmd.spawn().map_err(|e| format!("{program} could not start ({e}). Cr8 needs the programs ip and iptables"))?;
     let mut text = String::new();
     let _ = child.stderr.take().unwrap().read_to_string(&mut text);
     if child.wait()?.success() { Ok(()) } else { Err(format!("{program}: {}", text.trim()).into()) }

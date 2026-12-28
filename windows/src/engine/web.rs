@@ -73,7 +73,7 @@ impl Read for Answer {
 
 /// One GET without following redirects. `head` holds complete header lines.
 pub fn get(line: &Line, secure: bool, host: &str, port: u16, path: &str, head: &str) -> Res<Answer> {
-    let agent = wide(concat!("BetterDocker/", env!("CARGO_PKG_VERSION")));
+    let agent = wide(concat!("Cr8/", env!("CARGO_PKG_VERSION")));
     // SAFETY: every string is NUL-terminated and outlives its call; option values are valid u32s.
     unsafe {
         if line.0.get().is_none() {

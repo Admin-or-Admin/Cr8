@@ -139,7 +139,7 @@ pub fn mac(s: &str) -> Option<[u8; 6]> {
 
 /// In this thread's network: questions to `ip`, port 53, go to these ports of the same address instead.
 pub fn redirect_names(ip: Ipv4Addr, udp: u16, tcp: u16) -> io::Result<()> {
-    const TABLE: &str = "betterdocker";
+    const TABLE: &str = "cr8";
     let head = |family: u8, part: u16| [&[family, 0][..], &part.to_be_bytes()].concat();
     let change = |kind: u16, body: &[Vec<u8>]| message(10 << 8 | kind, 0x404, &[vec![head(2, 0)], body.to_vec()].concat().concat()); // create, confirm
     let step = |kind: &str, body: &[Vec<u8>]| nest(1, &[name(1, kind), nest(2, body)]);

@@ -420,7 +420,7 @@ pub struct Gift {
 }
 
 /// The folder in memory that secrets are in while a step that needs them runs.
-const VAULT: &str = "/run/betterdocker-secrets";
+const VAULT: &str = "/run/cr8-secrets";
 
 pub struct Cache {
     /// Handed over, and waiting for the build that names them.
@@ -556,7 +556,7 @@ impl Native {
     pub(super) async fn build(self: &Arc<Self>, req: Request<Incoming>) -> Api<Response<Body>> {
         let q = |k: &str| query(req.uri(), k);
         if q("version") == "2" {
-            return Err(bad("BuildKit is not part of BetterDocker. Build with 'bd build', or set DOCKER_BUILDKIT=0"));
+            return Err(bad("BuildKit is not part of Cr8. Build with 'cr8 build', or set DOCKER_BUILDKIT=0"));
         }
         if !q("remote").is_empty() {
             return Err(bad("building from an address is not supported; clone it first and build the folder"));
@@ -586,7 +586,7 @@ impl Native {
             fresh: is_on(&req, "nocache"),
             pull: is_on(&req, "pull"),
             logins,
-            gift: req.headers().get("X-BD-Build").and_then(|t| self.cache.gifts.lock().unwrap().remove(t.to_str().ok()?)).map(|g| g.1).unwrap_or_default(),
+            gift: req.headers().get("X-Cr8-Build").and_then(|t| self.cache.gifts.lock().unwrap().remove(t.to_str().ok()?)).map(|g| g.1).unwrap_or_default(),
         };
         let upload = self.spool(req).await?;
         let (tx, body) = feed();
@@ -643,7 +643,7 @@ impl Native {
             let w = words(&s.rest, &look, false)?;
             let platform = words(s.flag("platform").unwrap_or(""), &look, true)?.concat();
             if !platform.is_empty() && !platform.starts_with(&format!("{OS}/{ARCH}")) {
-                return Err(format!("FROM --platform={platform}: BetterDocker builds for {OS}/{ARCH} only").into());
+                return Err(format!("FROM --platform={platform}: Cr8 builds for {OS}/{ARCH} only").into());
             }
             match w.iter().map(String::as_str).collect::<Vec<_>>()[..] {
                 [image] => stages.push((image.into(), String::new(), vec![])),
@@ -889,9 +889,9 @@ impl Native {
             if secret.is_none() && agent.is_none() {
                 let hint = if ssh { format!("--ssh {id}") } else { format!("--secret id={id},src=FILE") };
                 if get(&["required"]) == Some("true") {
-                    return Err(format!("this step needs 'bd build {hint}'").into());
+                    return Err(format!("this step needs 'cr8 build {hint}'").into());
                 }
-                say(tx, &format!(" ---> [Warning] this step can use 'bd build {hint}', and runs without it\n")).await?;
+                say(tx, &format!(" ---> [Warning] this step can use 'cr8 build {hint}', and runs without it\n")).await?;
                 continue;
             }
             let variable = get(&["env"]).filter(|_| !ssh);

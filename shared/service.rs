@@ -27,7 +27,7 @@ impl Engine {
 
     pub async fn handle(self: Arc<Self>, req: Request<Incoming>) -> Response<Body> {
         let path = req.uri().path().to_owned();
-        if path == "/_bd/status" {
+        if path == "/_cr8/status" {
             return reply(&json!({ "EngineRunning": self.running().await, "DataRoot": self.cfg.data_root, "Attached": self.attached().await }));
         }
         // What only one system knows. It gives back what it leaves to us.
@@ -40,20 +40,20 @@ impl Engine {
             Err(e) => fail(StatusCode::CONFLICT, e),
         };
         match (req.method().as_str(), path.as_str()) {
-            ("POST", "/_bd/engine/start") => done(self.ensure().await),
-            ("POST", "/_bd/engine/stop") if self.attached().await => fail(StatusCode::CONFLICT, "this engine is managed by the system, not by BetterDocker"),
-            ("POST", "/_bd/engine/stop") => {
+            ("POST", "/_cr8/engine/start") => done(self.ensure().await),
+            ("POST", "/_cr8/engine/stop") if self.attached().await => fail(StatusCode::CONFLICT, "this engine is managed by the system, not by Cr8"),
+            ("POST", "/_cr8/engine/stop") => {
                 self.stop().await;
                 done(Ok(()))
             }
-            ("POST", "/_bd/volumes/rename") => done(self.volume_rename(req.uri()).await),
-            ("POST", "/_bd/volumes/import") => done(self.volume_import(req).await),
+            ("POST", "/_cr8/volumes/rename") => done(self.volume_rename(req.uri()).await),
+            ("POST", "/_cr8/volumes/import") => done(self.volume_import(req).await),
             // For the window. These ask this same service for what they need.
-            ("GET", "/_bd/ready") => reply(&json!(insight::ready_times().await)),
-            ("GET", "/_bd/why") => insight::why(&query(req.uri(), "id")).await.map_or_else(|e| fail(StatusCode::CONFLICT, e), |r| reply(&json!(r))),
-            ("GET", "/_bd/junk") => insight::find_junk(true, true).await.map_or_else(|e| fail(StatusCode::BAD_GATEWAY, e), |j| reply(&json!(j))),
-            ("POST", "/_bd/junk") => remove_junk(req).await.unwrap_or_else(|e| fail(StatusCode::BAD_REQUEST, e)),
-            ("GET", "/_bd/volumes/export") => self.volume_export(req.uri()).await.unwrap_or_else(|e| fail(StatusCode::CONFLICT, e)),
+            ("GET", "/_cr8/ready") => reply(&json!(insight::ready_times().await)),
+            ("GET", "/_cr8/why") => insight::why(&query(req.uri(), "id")).await.map_or_else(|e| fail(StatusCode::CONFLICT, e), |r| reply(&json!(r))),
+            ("GET", "/_cr8/junk") => insight::find_junk(true, true).await.map_or_else(|e| fail(StatusCode::BAD_GATEWAY, e), |j| reply(&json!(j))),
+            ("POST", "/_cr8/junk") => remove_junk(req).await.unwrap_or_else(|e| fail(StatusCode::BAD_REQUEST, e)),
+            ("GET", "/_cr8/volumes/export") => self.volume_export(req.uri()).await.unwrap_or_else(|e| fail(StatusCode::CONFLICT, e)),
             _ => self.pass(req, &path).await.unwrap_or_else(|e| fail(StatusCode::BAD_GATEWAY, e)),
         }
     }
@@ -268,8 +268,8 @@ mod tests {
     #[test]
     fn proxy_end_to_end() {
         crate::runtime().block_on(async {
-            let base = std::env::temp_dir().join(format!("bd-test-{}", std::process::id()));
-            let path = |n: &str| if cfg!(windows) { format!(r"\\.\pipe\bd-test-{}-{n}", std::process::id()) } else { format!("{}-{n}", base.display()) };
+            let base = std::env::temp_dir().join(format!("cr8-test-{}", std::process::id()));
+            let path = |n: &str| if cfg!(windows) { format!(r"\\.\pipe\cr8-test-{}-{n}", std::process::id()) } else { format!("{}-{n}", base.display()) };
             let owner = platform::current_owner();
             // A stand-in engine: echoes created containers, and answers an upgraded stream only after its input ends.
             let mut fake = platform::Listener::bind(&path("engine"), &owner).unwrap();
@@ -317,7 +317,7 @@ mod tests {
             assert_eq!(res.status(), 101);
             let mut io = hyper_util::rt::TokioIo::new(hyper::upgrade::on(&mut res).await.unwrap());
             io.write_all(&vec![b'x'; 300_000]).await.unwrap();
-            io.shutdown().await.unwrap(); // like `echo hi | bd run -i ...`
+            io.shutdown().await.unwrap(); // like `echo hi | cr8 run -i ...`
             let mut out = String::new();
             tokio::time::timeout(Duration::from_secs(10), io.read_to_string(&mut out)).await.expect("the end of input was lost").unwrap();
             assert_eq!(out, "got 300000");

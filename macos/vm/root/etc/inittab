@@ -1,3 +1,3 @@
-::sysinit:/sbin/bd-start
-::respawn:/sbin/bd-engine
-::shutdown:/sbin/bd-stop
+::sysinit:/sbin/cr8-start
+::respawn:/sbin/cr8-engine
+::shutdown:/sbin/cr8-stop

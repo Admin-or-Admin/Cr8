@@ -121,7 +121,7 @@ fn ports(list: &Value) -> String {
     all.iter().map(|(inside, kind, ip, here)| if *here == 0 { format!("{inside}/{kind}") } else { format!("{}:{here}->{inside}/{kind}", if ip.contains(':') { format!("[{ip}]") } else { ip.to_string() }) }).collect::<Vec<_>>().join(", ")
 }
 
-/// Writes out at once. When nobody reads any more, as in `bd logs x | head`, there is nothing left to do.
+/// Writes out at once. When nobody reads any more, as in `cr8 logs x | head`, there is nothing left to do.
 fn show(stream: u8, data: &[u8]) {
     let done = if stream == 2 { std::io::stderr().write_all(data) } else { std::io::stdout().write_all(data).and_then(|()| std::io::stdout().flush()) };
     if done.is_err() {
@@ -257,7 +257,7 @@ async fn run(mut r: Run) -> Option<Res<u8>> {
         // Docker's client downloads the image and shows how far it is.
         Err(e) if e.to_string().contains("No such image") => return None,
         Err(e) => {
-            eprintln!("bd: {e}");
+            eprintln!("cr8: {e}");
             return Some(Ok(125));
         }
     };
@@ -268,7 +268,7 @@ async fn run(mut r: Run) -> Option<Res<u8>> {
 async fn run_made(r: &Run, id: &str, tty: bool, stdin: bool) -> Res<u8> {
     let start = format!("/containers/{id}/start");
     let failed = |e: crate::Error| {
-        eprintln!("bd: {e}");
+        eprintln!("cr8: {e}");
         Ok(failure(&e.to_string()))
     };
     if r.detach {
@@ -328,7 +328,7 @@ async fn exec(mut e: Exec) -> Res<u8> {
     let io = match raw(&start, begin).await {
         Ok(io) => io,
         Err(e) => {
-            eprintln!("bd: {e}");
+            eprintln!("cr8: {e}");
             return Ok(failure(&e.to_string()));
         }
     };
@@ -342,7 +342,7 @@ type Raw = TokioIo<hyper::upgrade::Upgraded>;
 
 /// A request whose connection then carries input and output.
 async fn raw(path: &str, body: Value) -> Res<Raw> {
-    let io = platform::dial(&crate::sock()).await.map_err(|e| format!("BetterDocker is not running. Run: bd doctor ({e})"))?;
+    let io = platform::dial(&crate::sock()).await.map_err(|e| format!("Cr8 is not running. Run: cr8 doctor ({e})"))?;
     let mut req = request(Method::POST, path, if body.is_null() { empty() } else { full(body.to_string()) })?;
     req.headers_mut().insert(header::CONNECTION, "Upgrade".parse()?);
     req.headers_mut().insert(header::UPGRADE, "tcp".parse()?);

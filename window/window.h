@@ -1,4 +1,4 @@
-// The BetterDocker window. It talks to the BetterDocker service over its local socket or pipe.
+// The Cr8 window. It talks to the Cr8 service over its local socket or pipe.
 // Names and logs come from containers we do not trust, so they are only ever shown as plain text.
 #pragma once
 #include "look.h"
@@ -15,8 +15,10 @@ public:
     enum View { Log, Startup, Settings };
 
     Window() {
-        setWindowTitle("BetterDocker");
+        setWindowTitle("Cr8");
+#ifndef Q_OS_MACOS // there the program itself has one, on a white tile like all others in the Dock
         setWindowIcon(appIcon());
+#endif
         setMinimumSize(820, 520);
         resize(1180, 760);
         net.setProxy(QNetworkProxy::NoProxy);
@@ -31,7 +33,7 @@ public:
         auto *wake = new Button(Button::Primary, "play", "Start the engine");
         connect(wake, &QPushButton::clicked, this, [this] {
             toast->say("Starting the engine", Tone::Plain, 0);
-            act({{"POST", "/_bd/engine/start", {}}}, "The engine is running");
+            act({{"POST", "/_cr8/engine/start", {}}}, "The engine is running");
         });
         pages->addWidget(offline = new Empty("warning", "The engine is not answering", {}, wake));
         pages->setObjectName("pages");
@@ -152,14 +154,14 @@ private:
 
     QNetworkReply *send(const QByteArray &method, const QString &path, const QByteArray &body = {}) {
 #ifdef Q_OS_WIN
-        const QString fallback = R"(\\.\pipe\betterdocker)";
+        const QString fallback = R"(\\.\pipe\cr8)";
 #elif defined(Q_OS_MACOS)
-        const QString fallback = QDir::home().filePath(".betterdocker.sock"); // `bd` serves it as the user there
+        const QString fallback = QDir::home().filePath(".cr8.sock"); // `cr8` serves it as the user there
 #else
-        const QString fallback = "/run/betterdocker.sock";
+        const QString fallback = "/run/cr8.sock";
 #endif
         QNetworkRequest req(QUrl::fromEncoded(("local+http://docker" + path).toUtf8()));
-        req.setAttribute(QNetworkRequest::FullLocalServerNameAttribute, qEnvironmentVariable("BD_SOCKET", fallback));
+        req.setAttribute(QNetworkRequest::FullLocalServerNameAttribute, qEnvironmentVariable("CR8_SOCKET", fallback));
         req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
         QHttp1Configuration many; // the log and the events each hold a connection for as long as they are open
         many.setNumberOfConnectionsPerHost(32);
@@ -175,9 +177,9 @@ private:
         if (!said.isEmpty()) return said;
         if (r->attribute(QNetworkRequest::HttpStatusCodeAttribute).isValid()) return r->errorString();
 #ifdef Q_OS_MACOS
-        return "The BetterDocker service does not answer. Start it with: bd ps\n" + r->errorString();
+        return "The Cr8 service does not answer. Start it with: cr8 ps\n" + r->errorString();
 #else
-        return "The BetterDocker service does not answer. Install or repair it with: bd install\n" + r->errorString();
+        return "The Cr8 service does not answer. Install or repair it with: cr8 install\n" + r->errorString();
 #endif
     }
 
@@ -213,7 +215,7 @@ private:
     void warn(const QString &text) { toast->say(text, Tone::Bad, 0); }
 
     bool sure(const QString &title, const QString &text, const QString &button) {
-        QMessageBox box(QMessageBox::Warning, "BetterDocker", title, QMessageBox::Cancel, this);
+        QMessageBox box(QMessageBox::Warning, "Cr8", title, QMessageBox::Cancel, this);
         box.setTextFormat(Qt::PlainText);
         box.setInformativeText(text);
         auto *yes = box.addButton(button, QMessageBox::DestructiveRole);
@@ -256,9 +258,9 @@ private:
         versionKnown = true;
         get("/version", [this](const QJsonDocument &v) {
             os = v["Os"].toString();
-            get("/_bd/status", [this](const QJsonDocument &s) { ownEngine = !s["Attached"].toBool(true); enableActions(); }, [](auto &, int) {});
+            get("/_cr8/status", [this](const QJsonDocument &s) { ownEngine = !s["Attached"].toBool(true); enableActions(); }, [](auto &, int) {});
             engine->setText(QString("Engine %1\n%2 containers").arg(v["Version"].toString(), os == "windows" ? "Windows" : "Linux"));
-            shelf(Containers)->code->setText(os == "windows" ? "bd run -d -p 8222:8222 nats" : "bd run -d -p 8080:80 nginx");
+            shelf(Containers)->code->setText(os == "windows" ? "cr8 run -d -p 8222:8222 nats" : "cr8 run -d -p 8080:80 nginx");
         }, [this](auto &, int) { versionKnown = false; });
     }
 
@@ -267,11 +269,11 @@ private:
         get("/containers/json?all=1", [=, this](const QJsonDocument &d) {
             engineState({});
             showContainers(d);
-            get("/_bd/ready", [this](const QJsonDocument &r) { showReady(r); }, quiet);
+            get("/_cr8/ready", [this](const QJsonDocument &r) { showReady(r); }, quiet);
             get("/images/json", [this](const QJsonDocument &i) { imageList = i.array(); showImages(); }, quiet);
             get("/volumes", [this](const QJsonDocument &v) { volumeList = v["Volumes"].toArray(); showVolumes(); }, quiet);
             // Adding up sizes is slow, so only while someone looks.
-            if (page == Clean) get("/_bd/junk", [this](const QJsonDocument &j) { showJunk(j); });
+            if (page == Clean) get("/_cr8/junk", [this](const QJsonDocument &j) { showJunk(j); });
         }, [this](const QString &e, int) { engineState(e); });
     }
 
@@ -333,10 +335,16 @@ private:
         l->setSpacing(3);
         auto *top = new QHBoxLayout;
         auto *mark = new QLabel;
-        mark->setPixmap(appIcon().pixmap(QSize(28, 28), devicePixelRatioF()));
+        QPixmap logo(QSize(22, 34) * 2);
+        logo.fill(Qt::transparent);
+        QPainter p(&logo);
+        drawLogo(&p, logo.rect());
+        p.end();
+        logo.setDevicePixelRatio(2);
+        mark->setPixmap(logo);
         top->addWidget(mark);
-        top->addSpacing(4);
-        top->addWidget(label("BetterDocker", 1.15, QFont::DemiBold), 1);
+        top->addSpacing(6);
+        top->addWidget(label("Cr8", 1.3, QFont::DemiBold), 1);
         l->addLayout(top);
         l->addSpacing(16);
         const std::pair<const char *, const char *> items[]{{"container", "Containers"}, {"image", "Images"}, {"volume", "Volumes"}, {"clean", "Free up space"}};
@@ -522,7 +530,7 @@ private:
 
         noMatch = new Empty("search", "No container matches", {});
         auto *empty = new Empty("container", "No containers yet", "Run an image here or from a terminal. Whatever you start there shows up here at once.", runButton());
-        empty->code->setText("bd run -d -p 8080:80 nginx");
+        empty->code->setText("cr8 run -d -p 8080:80 nginx");
         empty->code->show();
         shelve(Containers, containers, empty)->addWidget(noMatch);
         split = new QSplitter(Qt::Vertical);
@@ -603,18 +611,18 @@ private:
     }
 
     void openShell(const QString &id) {
-        const QString bd = QDir(QCoreApplication::applicationDirPath()).absoluteFilePath(
+        const QString cr8 = QDir(QCoreApplication::applicationDirPath()).absoluteFilePath(
 #ifdef Q_OS_WIN
-            "../bd.exe"
+            "../cr8.exe"
 #elif defined(Q_OS_MACOS)
-            "../../../../bd" // out of BetterDocker.app/Contents/MacOS
+            "../../../../cr8" // out of Cr8.app/Contents/MacOS
 #else
-            "../bd"
+            "../cr8"
 #endif
         );
         QProcess p;
 #ifdef Q_OS_WIN
-        p.setProgram(bd);
+        p.setProgram(cr8);
         p.setArguments({"exec", "-it", id, "cmd"});
         p.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *a) {
             a->flags |= CREATE_NEW_CONSOLE;
@@ -623,7 +631,7 @@ private:
         if (!p.startDetached()) warn("The shell could not open: " + p.errorString());
 #elif defined(Q_OS_MACOS)
         p.setProgram("osascript");
-        p.setArguments({"-e", "on run argv", "-e", "tell application \"Terminal\"", "-e", "activate", "-e", "do script (quoted form of item 1 of argv) & \" exec -it \" & (quoted form of item 2 of argv) & \" sh\"", "-e", "end tell", "-e", "end run", bd, id});
+        p.setArguments({"-e", "on run argv", "-e", "tell application \"Terminal\"", "-e", "activate", "-e", "do script (quoted form of item 1 of argv) & \" exec -it \" & (quoted form of item 2 of argv) & \" sh\"", "-e", "end tell", "-e", "end run", cr8, id});
         if (!p.startDetached()) warn("The shell could not open: " + p.errorString());
 #else
         const QList<QStringList> terminals{{"xdg-terminal-exec"}, {"konsole", "-e"}, {"ptyxis", "--"}, {"gnome-terminal", "--"}, {"alacritty", "-e"}, {"kitty"}, {"foot"}, {"ghostty", "-e"}, {"xfce4-terminal", "-x"}, {"xterm", "-e"}};
@@ -632,7 +640,7 @@ private:
             names << t.first();
             if (QStandardPaths::findExecutable(t.first()).isEmpty()) continue;
             p.setProgram(t.first());
-            p.setArguments(t.mid(1) + QStringList{bd, "exec", "-it", id, "sh"});
+            p.setArguments(t.mid(1) + QStringList{cr8, "exec", "-it", id, "sh"});
             if (p.startDetached()) return;
         }
         warn("None of these terminals is installed: " + names.join(", "));
@@ -888,7 +896,7 @@ private:
         };
         if (view == Startup) {
             place(startup, note("Looking at the last start"));
-            get("/_bd/why?id=" + id, [=, this](const QJsonDocument &d) { place(startup, startReport(d)); }, [=, this](const QString &e, int) { place(startup, note(e)); });
+            get("/_cr8/why?id=" + id, [=, this](const QJsonDocument &d) { place(startup, startReport(d)); }, [=, this](const QString &e, int) { place(startup, note(e)); });
         } else if (view == Settings) {
             get("/containers/" + id + "/json", [=, this](const QJsonDocument &d) { place(settings, settingsReport(d)); }, [=, this](const QString &e, int) { place(settings, note(e)); });
         }
@@ -1084,7 +1092,7 @@ private:
         const auto rename = [this](const QString &from) {
             bool ok = false;
             const QString to = QInputDialog::getText(this, "Rename volume", "New name for " + from.toHtmlEscaped() + ":", QLineEdit::Normal, from, &ok).trimmed();
-            if (ok && !to.isEmpty() && to != from) act({{"POST", "/_bd/volumes/rename?from=" + enc(from) + "&to=" + enc(to), {}}}, "Renamed to " + to);
+            if (ok && !to.isEmpty() && to != from) act({{"POST", "/_cr8/volumes/rename?from=" + enc(from) + "&to=" + enc(to), {}}}, "Renamed to " + to);
         };
         const auto picked = [this] { return volumes->selectedItems().isEmpty() ? QString() : volumes->selectedItems().first()->text(0); };
         action(volumes, "save", "Back up…", [=, this] { if (!picked().isEmpty()) backUp(picked()); });
@@ -1128,7 +1136,7 @@ private:
         // QSaveFile only puts the file in place when all of it was written, so half a backup never looks like a whole one.
         auto file = std::make_shared<QSaveFile>(path);
         if (!file->open(QIODevice::WriteOnly)) return warn(path + ": " + file->errorString());
-        auto *r = send("GET", "/_bd/volumes/export?name=" + enc(name));
+        auto *r = send("GET", "/_cr8/volumes/export?name=" + enc(name));
         auto refused = std::make_shared<QByteArray>();
         connect(r, &QNetworkReply::readyRead, this, [=, this] {
             const QByteArray data = r->readAll();
@@ -1259,7 +1267,7 @@ private:
         if (!sure("Delete " + plural(picked.size(), "item") + "?", about.join("\n\n"), "Delete")) return;
         cleanButton->setEnabled(false);
         toast->say("Deleting " + plural(picked.size(), "item"), Tone::Plain, 0);
-        call("POST", "/_bd/junk", QJsonDocument(picked).toJson(), [this](const QJsonDocument &d) {
+        call("POST", "/_cr8/junk", QJsonDocument(picked).toJson(), [this](const QJsonDocument &d) {
             const auto problems = d["problems"].toVariant().toStringList();
             const QString freed = "Freed about " + sizeText(d["freed"].toDouble());
             if (problems.isEmpty()) good(freed);
@@ -1284,7 +1292,7 @@ private:
     // Where things are kept, and how much containers may use.
     void settingsDialog() {
         if (findChild<QDialog *>("preferences")) return;
-        get("/_bd/settings", [this](const QJsonDocument &now) {
+        get("/_cr8/settings", [this](const QJsonDocument &now) {
             if (findChild<QDialog *>("preferences")) return;
             auto *d = new QDialog(this);
             d->setObjectName("preferences");
@@ -1376,7 +1384,7 @@ private:
                 save->setEnabled(false);
                 status->setText(change.contains("storage") ? "Moving everything. You can close this window; the move goes on." : "Restarting the engine");
                 status->setStyleSheet("color: " + Colors::now().text.name());
-                call("POST", "/_bd/settings", QJsonDocument(change).toJson(QJsonDocument::Compact), [=, this, d = QPointer(d)](auto &) {
+                call("POST", "/_cr8/settings", QJsonDocument(change).toJson(QJsonDocument::Compact), [=, this, d = QPointer(d)](auto &) {
                     if (d) d->accept();
                     good("The settings are saved");
                     refresh();
@@ -1412,7 +1420,7 @@ private:
         auto *all = new QVBoxLayout(form);
         all->setContentsMargins(0, 0, 12, 0); // room for the scroll bar
         all->setSpacing(6);
-        const auto setting = [&](const char *name) { return labels[QString("betterdocker.") + name].toString() == "true"; };
+        const auto setting = [&](const char *name) { return labels[QString("cr8.") + name].toString() == "true"; };
         const auto title = [](const QString &t, const QString &about, QBoxLayout *to, QWidget *buddy) {
             auto *l = label(t, 1, QFont::DemiBold);
             l->setBuddy(buddy);
@@ -1588,9 +1596,9 @@ private:
             const QString from = image->text().trimmed(), called = name->text().trimmed();
             const QJsonObject again{{"Name", policy->checkedButton()->property("policy").toString()}};
             QJsonObject marks;
-            if (sick->isChecked() != wasSick) marks["betterdocker.restart-unhealthy"] = sick->isChecked() ? "true" : "false";
-            if (sick->isChecked() != wasSick && labels["autoheal"].isString()) marks["autoheal"] = marks["betterdocker.restart-unhealthy"];
-            if (mine->isChecked() != wasMine) marks["betterdocker.own-files"] = mine->isChecked() ? "true" : "false";
+            if (sick->isChecked() != wasSick) marks["cr8.restart-unhealthy"] = sick->isChecked() ? "true" : "false";
+            if (sick->isChecked() != wasSick && labels["autoheal"].isString()) marks["autoheal"] = marks["cr8.restart-unhealthy"];
+            if (mine->isChecked() != wasMine) marks["cr8.own-files"] = mine->isChecked() ? "true" : "false";
             if (change) {
                 // Only what was changed, so the rest stays exactly as it was.
                 QJsonObject body;
@@ -1601,7 +1609,7 @@ private:
                 if (!marks.isEmpty()) body["Labels"] = marks;
                 if (body.isEmpty()) return d->accept();
                 say("Saving", -1, false);
-                return call("POST", "/_bd/containers/" + id + "/edit", QJsonDocument(body).toJson(), [=, this, d = QPointer(d)](auto &) {
+                return call("POST", "/_cr8/containers/" + id + "/edit", QJsonDocument(body).toJson(), [=, this, d = QPointer(d)](auto &) {
                     if (d) d->accept();
                     good("Changed " + known);
                     if (shown == id) showDetails(true);

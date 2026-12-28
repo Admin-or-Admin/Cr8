@@ -149,7 +149,7 @@ mod tests {
 
     #[test]
     fn readers_miss_nothing() {
-        let dir = std::env::temp_dir().join(format!("bd-log-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("cr8-log-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let log = Log::new(&dir);
         let mut early = log.reader(true);

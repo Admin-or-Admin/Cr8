@@ -160,7 +160,7 @@ impl Registry {
         match answer.status {
             200 | 206 => Ok(answer),
             401 | 403 | 404 => Err(format!("pull access denied for {}, repository or tag does not exist or may require 'docker login'", self.image.full()).into()),
-            429 => Err(format!("{} says you have reached its download limit. Sign in with 'bd login' or try again later", self.image.host).into()),
+            429 => Err(format!("{} says you have reached its download limit. Sign in with 'cr8 login' or try again later", self.image.host).into()),
             code => Err(format!("{} answered with error {code}", self.image.host).into()),
         }
     }
@@ -188,7 +188,7 @@ impl Registry {
         Ok(auth)
     }
 
-    /// Used by `bd login`.
+    /// Used by `cr8 login`.
     pub fn check_login(host: &str, login: String) -> Res<()> {
         let host = host.trim_start_matches("https://").split('/').next().unwrap_or("");
         let host = if host.is_empty() || host.ends_with("docker.io") { "registry-1.docker.io" } else { host };
@@ -359,10 +359,10 @@ mod tests {
         let manifest = reg.manifest(&digest).unwrap().0;
         assert_eq!(reg.config(manifest["config"]["digest"].as_str().unwrap()).unwrap()["os"], super::super::OS);
         let small = manifest["layers"].as_array().unwrap().last().unwrap();
-        let path = std::env::temp_dir().join(format!("bd-hub-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("cr8-hub-{}", std::process::id()));
         reg.layer(small, &mut std::fs::File::create(&path).unwrap(), |_| true).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().len(), small["size"].as_u64().unwrap());
         std::fs::remove_file(path).unwrap();
-        assert!(Registry::new(&Ref::parse("bd-no/such-image").unwrap(), String::new()).manifest("latest").unwrap_err().to_string().contains("pull access denied"));
+        assert!(Registry::new(&Ref::parse("cr8-no/such-image").unwrap(), String::new()).manifest("latest").unwrap_err().to_string().contains("pull access denied"));
     }
 }

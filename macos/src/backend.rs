@@ -6,7 +6,7 @@ use hyper::{Method, Request, Response, StatusCode, Uri, body::Incoming, header};
 use serde_json::{Value, json};
 use std::{sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst}}, time::Duration};
 
-pub const NO_ENGINE: &str = "no Docker engine is running. Start Docker Desktop, OrbStack or Colima, or use BetterDocker's own: bd settings engine own";
+pub const NO_ENGINE: &str = "no Docker engine is running. Start Docker Desktop, OrbStack or Colima, or use Cr8's own: cr8 settings engine own";
 
 pub struct State {
     /// The other engine in use. It changes when the user stops one and starts another.
@@ -138,7 +138,7 @@ impl Engine {
             } else {
                 settings::change(&old, &name, &value)?;
             }
-            *e.state.busy.lock().unwrap() = Some(if moves { "BetterDocker is moving its storage. Please wait" } else { "BetterDocker is changing its settings. Please wait" });
+            *e.state.busy.lock().unwrap() = Some(if moves { "Cr8 is moving its storage. Please wait" } else { "Cr8 is changing its settings. Please wait" });
             if let Some(m) = own.machine.take() {
                 m.stop().await;
             }
@@ -165,8 +165,8 @@ impl Engine {
     pub async fn pass_machine(&self, m: Arc<Machine>, req: Request<Incoming>, path: &str) -> Res<Response<Body>> {
         let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && !p.starts_with("v1.")).collect();
         let method = req.method().clone();
-        let starts = method == Method::POST && matches!(parts[..], ["containers", _, "start" | "restart"] | ["_bd", "containers", _, "edit"]);
-        let deletes = method == Method::DELETE || parts.last() == Some(&"prune") || path == "/_bd/junk" && method == Method::POST;
+        let starts = method == Method::POST && matches!(parts[..], ["containers", _, "start" | "restart"] | ["_cr8", "containers", _, "edit"]);
+        let deletes = method == Method::DELETE || parts.last() == Some(&"prune") || path == "/_cr8/junk" && method == Method::POST;
         if let (true, ["containers", id, _]) = (starts, &parts[..])
             && let Err(e) = m.ports_free(id).await
         {
@@ -210,15 +210,15 @@ impl Engine {
     /// Answers what our own machine or its settings are asked. Gives back what is about the engine itself or for another engine.
     pub async fn before(self: &Arc<Self>, req: Request<Incoming>) -> Result<Response<Body>, Box<Request<Incoming>>> {
         let path = req.uri().path().to_owned();
-        if path == "/_bd/quit" && req.method() == Method::POST {
+        if path == "/_cr8/quit" && req.method() == Method::POST {
             // SAFETY: plain call; the service ends as when the system asks it to.
             unsafe { libc::raise(libc::SIGTERM) };
             return Ok(reply(&json!("ok")));
         }
-        if path == "/_bd/settings" {
+        if path == "/_cr8/settings" {
             return Ok(settings::handle(self, req).await.map_or_else(|e| fail(StatusCode::CONFLICT, e), |v| reply(&v)));
         }
-        if path.starts_with("/_bd/engine/") {
+        if path.starts_with("/_cr8/engine/") {
             return Err(req.into());
         }
         // The service in the machine knows the rest as well, and is next to the data.

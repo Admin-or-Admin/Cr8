@@ -14,6 +14,7 @@ Each system is a complete project of its own. Open only the folder you need:
 | `macos/` | the macOS side: the small Linux machine (`macos/vm`) that the Linux engine runs in, and its settings | macOS |
 | `shared/` | the command line, the service, and what else is the same everywhere | all three |
 | `window/` | the Qt window | all three |
+| `logo/` | the logo in every format, drawn by `logo/make.py` | nothing |
 
 In each system folder, `src/main.rs` lists the files it uses, `src/platform.rs` talks to the operating system, and
 `src/engine/` (Linux and Windows) is the container engine. The files from `shared/` are compiled into each project.
@@ -28,23 +29,23 @@ You need Rust and, for the window, CMake, a C++ compiler and Qt 6.8 or newer (on
 Build on the system you want to run it on. For Linux:
 
     cd linux
-    cargo build --release                     # the program: linux/target/release/bd
+    cargo build --release                     # the program: linux/target/release/cr8
     cd ..
     cmake -S window -B linux/target/window    # the window, placed next to the program
     cmake --build linux/target/window --config Release
-    linux/target/release/bd
+    linux/target/release/cr8
 
 For the others, write `windows` or `macos` in place of `linux`. On Windows, tell the first cmake line where Qt is:
 `-DCMAKE_PREFIX_PATH=C:\Qt\6.8.0\msvc2022_64`.
 
-On a Mac the Linux machine has to be built once more, with a docker for ARM. BetterDocker itself will do once it works:
+On a Mac the Linux machine has to be built once more, with a docker for ARM. Cr8 itself will do once it works:
 
-    DOCKER=macos/target/release/bd macos/vm/build.sh     # into macos/target/release/vm
+    DOCKER=macos/target/release/cr8 macos/vm/build.sh     # into macos/target/release/vm
 
 Without another docker, take the `machine` file from a run of the checks on GitHub, and put `kernel` and `initrd` into that folder.
 Do the same after a change to the Linux engine that you want to try on a Mac.
 
-On Linux and Windows, `bd install` sets up the background service, with the version you just built. Run it again after a change.
+On Linux and Windows, `cr8 install` sets up the background service, with the version you just built. Run it again after a change.
 
 ## Test
 
@@ -52,7 +53,8 @@ On Linux and Windows, `bd install` sets up the background service, with the vers
 |---|---|
 | Rust code | `cargo test` and `cargo clippy --tests` in the system's folder |
 | The window | `ctest --test-dir linux/target/window -C Release` (sample data, needs no engine) |
-| The Linux engine for real | `bash linux/tests/e2e.sh ~/.cache/bd-test` (no root, does not touch your containers) |
+| The Linux engine for real | `bash linux/tests/e2e.sh ~/.cache/cr8-test` (no root, does not touch your containers) |
+| The engine on a Mac for real | `macos/tests/e2e.sh NEW_FOLDER` (does not touch your containers) |
 
 Please add a test when you change how something behaves. The code uses long lines and is not formatted with `rustfmt`:
 keep the style of the code around your change, so that the diff shows only what you changed.

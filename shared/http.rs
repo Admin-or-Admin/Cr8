@@ -75,9 +75,9 @@ pub async fn checked(res: Response<Incoming>) -> Res<Response<Incoming>> {
     Err(msg.unwrap_or_else(|| status.to_string()).into())
 }
 
-/// Calls the BetterDocker service.
+/// Calls the Cr8 service.
 pub async fn call(method: Method, path: &str, body: Body) -> Res<Response<Incoming>> {
-    let io = platform::dial(&crate::sock()).await.map_err(|e| format!("BetterDocker is not running. Run: bd doctor ({e})"))?;
+    let io = platform::dial(&crate::sock()).await.map_err(|e| format!("Cr8 is not running. Run: cr8 doctor ({e})"))?;
     checked(send(io, request(method, path, body)?).await?).await
 }
 

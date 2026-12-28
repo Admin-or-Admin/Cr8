@@ -489,7 +489,7 @@ mod tests {
 
     #[test]
     fn archives_cannot_leave_their_folder() {
-        let dir = std::env::temp_dir().join(format!("bd-layer-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("cr8-layer-{}", std::process::id()));
         let to = dir.join("to");
         let unpack = |e: &[(&str, tar::EntryType, &str)]| extract(&archive(e)[..], &to, &How::default()).map_err(|e| e.to_string());
         use tar::EntryType::{Directory, Link, Regular, Symlink};

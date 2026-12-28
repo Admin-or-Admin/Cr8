@@ -1,9 +1,9 @@
-//! `bd settings`: where BetterDocker keeps things on a Mac, and how much it may use.
+//! `cr8 settings`: where Cr8 keeps things on a Mac, and how much it may use.
 use crate::{Config, Res, http::*, install_dir, machine, service::Engine};
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
 
-pub const HELP: &str = "Change one with: bd settings NAME VALUE
+pub const HELP: &str = "Change one with: cr8 settings NAME VALUE
 
   storage FOLDER        moves images, containers and volumes there, also to another drive
   storage --use FOLDER  uses what is already in that folder, and leaves the old folder as it is
@@ -17,7 +17,7 @@ pub const HELP: &str = "Change one with: bd settings NAME VALUE
                         it uses no memory. The next command starts it in about half a second. \"off\" keeps it on
   tidy 7                days after which unused leftovers of builds are deleted: the build cache, and images that
                         lost their name to a newer one. Never containers, volumes or images with a name. \"off\" keeps all
-  engine own            BetterDocker's own engine; \"auto\" uses Docker Desktop, OrbStack or Colima, a path uses that socket
+  engine own            Cr8's own engine; \"auto\" uses Docker Desktop, OrbStack or Colima, a path uses that socket
 ";
 
 pub fn save(cfg: &Config) -> Res<()> {
@@ -40,7 +40,7 @@ pub fn show(cfg: &Config) -> Value {
 
 fn folder(v: &str) -> Res<PathBuf> {
     // The command line already made it complete, and a window always sends a whole path.
-    Some(PathBuf::from(v)).filter(|p| p.is_absolute()).ok_or_else(|| format!("{v:?} is not a whole path, like /Volumes/Drive/BetterDocker").into())
+    Some(PathBuf::from(v)).filter(|p| p.is_absolute()).ok_or_else(|| format!("{v:?} is not a whole path, like /Volumes/Drive/Cr8").into())
 }
 
 fn size(v: &str, least: u64, name: &str) -> Res<u64> {
@@ -141,9 +141,9 @@ pub async fn cli(args: &[&str]) -> Res<()> {
         if *name == "storage" {
             println!("Moving everything to {value}. Containers stop meanwhile. This can take a while on another drive.");
         }
-        post("/_bd/settings", json!({ *name: value })).await?;
+        post("/_cr8/settings", json!({ *name: value })).await?;
     }
-    let s = get("/_bd/settings").await?;
+    let s = get("/_cr8/settings").await?;
     let t = |k: &str| s[k].as_str().unwrap_or("").to_owned();
     println!("storage   {}   ({} used, {} free on that disk)", t("storage"), gb(&s["used"]), gb(&s["free"]));
     println!("temp      {}", if s["temp"].is_null() { "with the storage".into() } else { t("temp") });

@@ -1,4 +1,4 @@
-//! BetterDocker's own Linux engine. No virtual machine and no Docker code: images come straight from the registry,
+//! Cr8's own Linux engine. No virtual machine and no Docker code: images come straight from the registry,
 //! and the Linux kernel itself isolates the processes.
 //! `api.rs` answers in the Docker Engine format, so docker, compose and the window all work with it.
 mod api;
@@ -252,7 +252,7 @@ impl Native {
         // A folder of our own in there, because what is left in it gets deleted.
         let temp = match temp {
             Some(t) => {
-                let t = t.join("betterdocker-temp");
+                let t = t.join("cr8-temp");
                 std::fs::create_dir_all(&t).map_err(|e| format!("the folder for temporary files, {}: {e}", t.display()))?;
                 std::fs::set_permissions(&t, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
                 t
@@ -1425,9 +1425,9 @@ fn main_process(config: &Value, host: &Value) -> Spec {
     }
 }
 
-/// `--label betterdocker.restart-unhealthy=true`, or the label the well-known autoheal container looks for.
+/// `--label cr8.restart-unhealthy=true`, or the label the well-known autoheal container looks for.
 fn wants_restart(m: &Meta) -> bool {
-    ["betterdocker.restart-unhealthy", "autoheal"].iter().any(|l| m.config["Labels"][l] == "true") && m.host["AutoRemove"] != true
+    ["cr8.restart-unhealthy", "autoheal"].iter().any(|l| m.config["Labels"][l] == "true") && m.host["AutoRemove"] != true
 }
 
 /// Without a network of its own there is nothing to publish.

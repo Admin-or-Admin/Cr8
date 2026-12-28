@@ -68,8 +68,8 @@ async fn hand_over(args: &[String]) -> Res<(Vec<String>, Option<String>)> {
         return Ok((rest, None));
     }
     let body = json!({ "secrets": secrets, "agents": agents }).to_string();
-    let token = json_body(call(hyper::Method::POST, "/_bd/build-gift", full(body)).await?).await?;
-    Ok((rest, Some(format!("X-BD-Build={}", token["token"].as_str().unwrap_or("")))))
+    let token = json_body(call(hyper::Method::POST, "/_cr8/build-gift", full(body)).await?).await?;
+    Ok((rest, Some(format!("X-Cr8-Build={}", token["token"].as_str().unwrap_or("")))))
 }
 
 #[cfg(test)]

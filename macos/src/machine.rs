@@ -1,4 +1,4 @@
-//! The small Linux machine that BetterDocker's own engine lives in on a Mac, because Linux containers need a Linux kernel.
+//! The small Linux machine that Cr8's own engine lives in on a Mac, because Linux containers need a Linux kernel.
 //! Everything it keeps is in one file, in the folder the user chose. What gets deleted inside is given back to the Mac.
 use crate::{Config, Res, http::*, install_dir};
 use hyper::Method;
@@ -21,13 +21,13 @@ use tokio::{
 
 type Done = extern "C" fn(*mut c_void, c_int, *const c_char);
 unsafe extern "C" {
-    fn bd_vm_start(kernel: *const c_char, initrd: *const c_char, data: *const c_char, temp: *const c_char, log: *const c_char, cpus: c_uint, memory: u64, folders: *const *const c_char, names: *const *const c_char, count: usize, done: Done, context: *mut c_void) -> *mut c_void;
-    fn bd_vm_connect(vm: *mut c_void, port: u32, done: Done, context: *mut c_void);
-    fn bd_vm_running(vm: *mut c_void) -> c_int;
-    fn bd_vm_memory(vm: *mut c_void, bytes: u64);
-    fn bd_vm_free(vm: *mut c_void);
-    fn bd_watch(folders: *const *const c_char, count: usize, each: extern "C" fn(*mut c_void, *const c_char), context: *mut c_void) -> *mut c_void;
-    fn bd_watch_free(watch: *mut c_void);
+    fn cr8_vm_start(kernel: *const c_char, initrd: *const c_char, data: *const c_char, temp: *const c_char, log: *const c_char, cpus: c_uint, memory: u64, folders: *const *const c_char, names: *const *const c_char, count: usize, done: Done, context: *mut c_void) -> *mut c_void;
+    fn cr8_vm_connect(vm: *mut c_void, port: u32, done: Done, context: *mut c_void);
+    fn cr8_vm_running(vm: *mut c_void) -> c_int;
+    fn cr8_vm_memory(vm: *mut c_void, bytes: u64);
+    fn cr8_vm_free(vm: *mut c_void);
+    fn cr8_watch(folders: *const *const c_char, count: usize, each: extern "C" fn(*mut c_void, *const c_char), context: *mut c_void) -> *mut c_void;
+    fn cr8_watch_free(watch: *mut c_void);
 }
 
 type Answer = Result<c_int, String>;
@@ -54,8 +54,8 @@ unsafe impl Send for Vm {}
 unsafe impl Sync for Vm {}
 impl Drop for Vm {
     fn drop(&mut self) {
-        // SAFETY: made by bd_vm_start and freed only here.
-        unsafe { bd_vm_free(self.0) }
+        // SAFETY: made by cr8_vm_start and freed only here.
+        unsafe { cr8_vm_free(self.0) }
     }
 }
 
@@ -80,8 +80,8 @@ impl Watch {
         let texts = folders.iter().map(|f| CString::new(f.as_str())).collect::<Result<Vec<_>, _>>().ok().filter(|t| !t.is_empty())?;
         let list: Vec<_> = texts.iter().map(|t| t.as_ptr()).collect();
         let to = Box::into_raw(Box::new(to));
-        // SAFETY: the texts are copied during the call; `to` is freed only after bd_watch_free.
-        let handle = unsafe { bd_watch(list.as_ptr(), list.len(), file_changed, to.cast()) };
+        // SAFETY: the texts are copied during the call; `to` is freed only after cr8_watch_free.
+        let handle = unsafe { cr8_watch(list.as_ptr(), list.len(), file_changed, to.cast()) };
         let w = Watch { handle, folders, to };
         (!handle.is_null()).then_some(w)
     }
@@ -91,15 +91,15 @@ impl Drop for Watch {
         // SAFETY: both were made in `new`, and no call is under way after the first line.
         unsafe {
             if !self.handle.is_null() {
-                bd_watch_free(self.handle);
+                cr8_watch_free(self.handle);
             }
             drop(Box::from_raw(self.to));
         }
     }
 }
 
-pub const DISK: &str = "betterdocker.img";
-const TEMP: &str = "betterdocker-temp.img";
+pub const DISK: &str = "cr8.img";
+const TEMP: &str = "cr8-temp.img";
 /// Where the guest listens, see guest.rs.
 const API: u32 = 1;
 const PORTS: u32 = 2;
@@ -187,27 +187,27 @@ fn grow(path: &Path, size: u64) -> Res<()> {
 
 impl Machine {
     pub async fn start(cfg: &Config) -> Res<Arc<Machine>> {
-        let me = std::env::current_exe()?;
+        let me = crate::me()?;
         let files = me.parent().ok_or("bad program path")?.join("vm");
         let (kernel, initrd) = (files.join("kernel"), files.join("initrd"));
         if !kernel.exists() || !initrd.exists() {
-            return Err(format!("BetterDocker's Linux machine is missing from {}. Build it with vm/build.sh", files.display()).into());
+            return Err(format!("Cr8's Linux machine is missing from {}. Build it with vm/build.sh", files.display()).into());
         }
         fit(&cfg.data_root)?;
         let data = cfg.data_root.join(DISK);
         // An empty disk in place of a lost one would look as if everything had been deleted.
         if cfg.made_at.as_ref() == Some(&data) && !data.exists() {
-            return Err(format!("{} is gone. Put it back, or start with an empty one: bd settings storage --new", data.display()).into());
+            return Err(format!("{} is gone. Put it back, or start with an empty one: cr8 settings storage --new", data.display()).into());
         }
         grow(&data, disk_limit(cfg))?;
         // Not on the disk itself, because macOS locks that one too.
-        let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(cfg.data_root.join("betterdocker.lock"))?;
+        let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(cfg.data_root.join("cr8.lock"))?;
         // One that is just stopping gets the time to finish.
         let begin = Instant::now();
         // SAFETY: plain call on a descriptor we own.
         while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             if begin.elapsed() > Duration::from_secs(30) {
-                return Err(format!("another BetterDocker already uses {}", data.display()).into());
+                return Err(format!("another Cr8 already uses {}", data.display()).into());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -234,7 +234,7 @@ impl Machine {
             let (paths, names): (Vec<_>, Vec<_>) = (texts.iter().map(|t| t.as_ptr()).collect(), names.iter().map(|t| t.as_ptr()).collect());
             let (context, rx) = asking();
             // SAFETY: all texts and lists outlive the call, which copies them; `context` goes to `answered` once.
-            let vm = unsafe { bd_vm_start(kernel.as_ptr(), initrd.as_ptr(), data.as_ptr(), extra.as_ref().map_or(std::ptr::null(), |t| t.as_ptr()), log.as_ptr(), cpus(cfg), memory(cfg), paths.as_ptr(), names.as_ptr(), paths.len(), answered, context) };
+            let vm = unsafe { cr8_vm_start(kernel.as_ptr(), initrd.as_ptr(), data.as_ptr(), extra.as_ref().map_or(std::ptr::null(), |t| t.as_ptr()), log.as_ptr(), cpus(cfg), memory(cfg), paths.as_ptr(), names.as_ptr(), paths.len(), answered, context) };
             (rx, (!vm.is_null()).then(|| Vm(vm)))
         };
         rx.await?.map_err(|e| format!("the Linux machine could not start: {e}"))?;
@@ -244,7 +244,7 @@ impl Machine {
         let begin = Instant::now();
         while !matches!(tokio::time::timeout(Duration::from_secs(2), m.call(Method::GET, "/_ping")).await, Ok(Ok(_))) {
             let log = std::fs::read(log_file()).unwrap_or_default();
-            if let Some(why) = String::from_utf8_lossy(&log).lines().find_map(|l| l.split_once("bd: FAILED ").map(|(_, w)| w.trim().to_owned())) {
+            if let Some(why) = String::from_utf8_lossy(&log).lines().find_map(|l| l.split_once("cr8: FAILED ").map(|(_, w)| w.trim().to_owned())) {
                 return Err(format!("the Linux machine could not start: {why}. More in {}", log_file().display()).into());
             }
             if begin.elapsed() > Duration::from_secs(60) || !m.running() {
@@ -266,14 +266,14 @@ impl Machine {
 
     pub fn running(&self) -> bool {
         // SAFETY: the machine lives as long as `self`.
-        unsafe { bd_vm_running(self.vm.0) != 0 }
+        unsafe { cr8_vm_running(self.vm.0) != 0 }
     }
 
     async fn connect(&self, port: u32) -> Res<UnixStream> {
         let rx = {
             let (context, rx) = asking();
             // SAFETY: as above.
-            unsafe { bd_vm_connect(self.vm.0, port, answered, context) };
+            unsafe { cr8_vm_connect(self.vm.0, port, answered, context) };
             rx
         };
         let fd = rx.await??;
@@ -516,7 +516,7 @@ async fn keep(m: Weak<Machine>, full: u64) {
         if wanted > target || calm >= 6 {
             (target, calm) = (wanted, 0);
             // SAFETY: the machine lives as long as `m`.
-            unsafe { bd_vm_memory(m.vm.0, target) };
+            unsafe { cr8_vm_memory(m.vm.0, target) };
         }
     }
 }
@@ -637,7 +637,7 @@ pub fn can_move(from: &Path, to: &Path) -> Res<()> {
     fit(to)?;
     let (old, new) = (from.join(DISK), to.join(DISK));
     if from != to && new.exists() {
-        return Err(format!("{} already exists. Choose another folder, or use what is in there: bd settings storage --use {}", new.display(), to.display()).into());
+        return Err(format!("{} already exists. Choose another folder, or use what is in there: cr8 settings storage --use {}", new.display(), to.display()).into());
     }
     let (need, free) = (taken(&old), space(to)?.1);
     if old.exists() && !same_disk(from, to)? && need + (1 << 30) > free {
@@ -675,12 +675,12 @@ pub fn move_disk(from: &Path, to: &Path) -> Res<()> {
 
 /// Waits until no service uses the disk in this folder any more.
 pub async fn unused(dir: &Path) -> Res<()> {
-    let Ok(lock) = std::fs::File::open(dir.join("betterdocker.lock")) else { return Ok(()) };
+    let Ok(lock) = std::fs::File::open(dir.join("cr8.lock")) else { return Ok(()) };
     let begin = Instant::now();
     // SAFETY: plain call on a descriptor we own.
     while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         if begin.elapsed() > Duration::from_secs(40) {
-            return Err("BetterDocker does not stop, so nothing was deleted".into());
+            return Err("Cr8 does not stop, so nothing was deleted".into());
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -696,7 +696,7 @@ pub fn forget_temp(cfg: &Config) {
 
 /// Removes our files from a folder that the disk has moved out of, and the folder if nothing else is in it.
 pub fn forget_disk(from: &Path) {
-    for f in [DISK, "betterdocker.lock"] {
+    for f in [DISK, "cr8.lock"] {
         let _ = std::fs::remove_file(from.join(f));
     }
     let _ = std::fs::remove_dir(from);
@@ -742,8 +742,8 @@ fn copy_sparse(from: &Path, to: &Path) -> Res<()> {
 /// Paths as the machine knows them, which has the real folders and not the Mac's short names for them.
 pub fn real_path(path: &str) -> String {
     // The engine's own socket: inside the machine, that is the engine there.
-    if path.ends_with("/docker.sock") || path.ends_with("/.betterdocker.sock") {
-        return "/run/betterdocker.sock".into();
+    if path.ends_with("/docker.sock") || path.ends_with("/.cr8.sock") {
+        return "/run/cr8.sock".into();
     }
     // The nearest folder that exists, because the engine makes the rest.
     let p = Path::new(path);
@@ -760,8 +760,8 @@ pub fn real_path(path: &str) -> String {
 pub fn translate(body: &mut Value, shared: &[String]) -> Res<()> {
     let fix = |path: &str| -> Res<String> {
         let real = real_path(path);
-        if real != "/run/betterdocker.sock" && !shared.iter().any(|s| Path::new(&real).starts_with(s)) {
-            return Err(format!("{path} is not in a folder that containers may use. Those are {}. Add one with: bd settings folders {},{real}", shared.join(", "), shared.join(",")).into());
+        if real != "/run/cr8.sock" && !shared.iter().any(|s| Path::new(&real).starts_with(s)) {
+            return Err(format!("{path} is not in a folder that containers may use. Those are {}. Add one with: cr8 settings folders {},{real}", shared.join(", "), shared.join(",")).into());
         }
         Ok(real)
     };
@@ -795,7 +795,7 @@ mod tests {
         let shared = ["/Users".to_owned(), "/private".to_owned()];
         let mut b = json!({ "HostConfig": { "Binds": ["/tmp/x/y:/a:ro", "data:/b", "/var/run/docker.sock:/var/run/docker.sock"], "Mounts": [{ "Type": "bind", "Source": "/tmp" }, { "Type": "volume", "Source": "v" }] } });
         translate(&mut b, &shared).unwrap();
-        assert_eq!(b["HostConfig"]["Binds"], json!(["/private/tmp/x/y:/a:ro", "data:/b", "/run/betterdocker.sock:/var/run/docker.sock"]));
+        assert_eq!(b["HostConfig"]["Binds"], json!(["/private/tmp/x/y:/a:ro", "data:/b", "/run/cr8.sock:/var/run/docker.sock"]));
         assert_eq!((&b["HostConfig"]["Mounts"][0]["Source"], &b["HostConfig"]["Mounts"][1]["Source"]), (&json!("/private/tmp"), &json!("v")));
         assert!(translate(&mut json!({ "HostConfig": { "Binds": ["/opt/x:/x"] } }), &shared).is_err());
         assert!(translate(&mut json!({ "HostConfig": { "Binds": ["/Users2/x:/x"] } }), &shared).is_err());
@@ -813,7 +813,7 @@ mod tests {
     #[test]
     fn moving_the_disk() {
         use std::os::unix::fs::FileExt;
-        let base = std::env::temp_dir().join(format!("bd-move-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("cr8-move-{}", std::process::id()));
         let mkdir = |n: &str| std::process::Command::new("mkdir").arg("-pm755").arg(base.join(n)).status().unwrap(); // another test changes the umask
         for d in ["", "a", "b"] {
             mkdir(d);

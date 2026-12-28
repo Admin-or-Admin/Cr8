@@ -1,7 +1,7 @@
 #!/bin/sh
 # The engine has stopped its containers by now. Only when nobody holds the disk any more can it be closed cleanly.
 exec >/dev/hvc0 2>&1
-pkill -KILL -x bd
+pkill -KILL -x cr8
 for i in 1 2 3 4 5 6 7 8 9 10; do umount /data/engine/layers 2>/dev/null; losetup -D; umount /data 2>/dev/null && exit; sleep 0.1; done
 sync
 mount -o remount,ro /data

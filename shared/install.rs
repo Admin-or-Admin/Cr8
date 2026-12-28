@@ -1,5 +1,5 @@
-//! `bd install` and `bd uninstall`.
-use crate::{Config, Res, download::fetch, flag, install_dir, load_config, platform, tool_name};
+//! `cr8 install` and `cr8 uninstall`.
+use crate::{Config, Res, download::fetch, flag, install_dir, load_config, me, platform, tool_name};
 use std::path::{Path, PathBuf};
 
 pub async fn install(args: &[String]) -> Res<()> {
@@ -29,8 +29,8 @@ pub async fn install(args: &[String]) -> Res<()> {
     let dir = install_dir();
     let tools = dir.join("engine");
     std::fs::create_dir_all(&tools)?;
-    let me = std::env::current_exe()?;
-    let to = dir.join(tool_name("bd"));
+    let me = me()?;
+    let to = dir.join(tool_name("cr8"));
     if me != to {
         let _ = std::fs::remove_file(&to); // Linux cannot overwrite a program that is running
         std::fs::copy(&me, &to).map_err(|e| format!("{}: {e}", me.display()))?;
@@ -43,7 +43,7 @@ pub async fn install(args: &[String]) -> Res<()> {
         }
     }
     if cfg!(target_os = "linux") {
-        // Docker's engine, from before BetterDocker had its own.
+        // Docker's engine, from before Cr8 had its own.
         for old in ["dockerd", "docker-proxy", "docker-init", "docker-buildx", "containerd", "containerd-shim-runc-v2", "ctr", "runc"] {
             let _ = std::fs::remove_file(tools.join(old));
         }
@@ -54,11 +54,11 @@ pub async fn install(args: &[String]) -> Res<()> {
     if !cfg.attach.is_empty() {
         println!("Using the engine at {}, with all its containers and images.", cfg.attach);
     } else if cfg!(target_os = "linux") && Path::new("/var/run/docker.sock").exists() {
-        println!("Docker is also installed here. Its containers, images and volumes stay with Docker and do not show up in BetterDocker.\nTo work with those instead: bd install --attach /var/run/docker.sock");
+        println!("Docker is also installed here. Its containers, images and volumes stay with Docker and do not show up in Cr8.\nTo work with those instead: cr8 install --attach /var/run/docker.sock");
     }
     std::fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&cfg)?)?;
     platform::install(&dir)?;
-    println!("\nOpen the window with: bd\nConnect an AI tool with: claude mcp add betterdocker -- bd mcp");
+    println!("\nOpen the window with: cr8\nConnect an AI tool with: claude mcp add cr8 -- cr8 mcp");
     Ok(())
 }
 
@@ -69,9 +69,9 @@ pub async fn uninstall(_: &[String]) -> Res<()> {
     let cfg = load_config(&[]);
     platform::uninstall(&install_dir())?;
     if cfg.attach.is_empty() {
-        println!("BetterDocker is removed. Your images and volumes are still in {}", cfg.data_root.display());
+        println!("Cr8 is removed. Your images and volumes are still in {}", cfg.data_root.display());
     } else {
-        println!("BetterDocker is removed. Your Docker engine was not touched.");
+        println!("Cr8 is removed. Your Docker engine was not touched.");
     }
     Ok(())
 }

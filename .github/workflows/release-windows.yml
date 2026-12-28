@@ -49,9 +49,9 @@ jobs:
           ctest --test-dir windows/target/window -C Release --output-on-failure
       - name: Pack
         run: |
-          name=betterdocker-$VERSION-windows-x86_64
+          name=cr8-$VERSION-windows-x86_64
           mkdir "$name"
-          cp -r windows/target/release/bd.exe windows/target/release/window window/qt-license LICENSE README.md "$name"
+          cp -r windows/target/release/cr8.exe windows/target/release/window window/qt-license LICENSE README.md "$name"
           # The window and Qt need Microsoft's C++ runtime, which not every Windows has.
           cp "$(cygpath "$(vswhere -latest -property installationPath)")"/VC/Redist/MSVC/14.*/x64/Microsoft.VC*.CRT/*.dll "$name/window"
           7z a -bso0 "$name.zip" "$name"

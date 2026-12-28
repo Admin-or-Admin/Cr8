@@ -1,6 +1,6 @@
-//! The part of `bd` that becomes a container: started by the engine as a small process of its own,
+//! The part of `cr8` that becomes a container: started by the engine as a small process of its own,
 //! it moves into new namespaces, gives up what a container may not do, and turns into the container's program.
-//! It works on a sealed copy of `bd` in memory, so nothing in a container can reach the program file.
+//! It works on a sealed copy of `cr8` in memory, so nothing in a container can reach the program file.
 use super::{
     run::{Job, Mount, Sandbox, Setup, Spec},
     sys::*,
@@ -25,11 +25,11 @@ const NODES: [(&str, u32, u32); 6] = [("null", 1, 3), ("zero", 1, 5), ("full", 1
 const HIDDEN: [&str; 12] = ["/proc/acpi", "/proc/asound", "/proc/interrupts", "/proc/kcore", "/proc/keys", "/proc/latency_stats", "/proc/sched_debug", "/proc/scsi", "/proc/timer_list", "/proc/timer_stats", "/sys/firmware", "/sys/devices/virtual/powercap"];
 const FIXED: [&str; 5] = ["/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"];
 
-/// `bd __container JOB CONTROL`, where both are open files handed down by the engine.
+/// `cr8 __container JOB CONTROL`, where both are open files handed down by the engine.
 pub fn main(args: &[String]) -> u8 {
     let fd = |i: usize| args.get(i).and_then(|a| a.parse::<RawFd>().ok()).filter(|n| *n > 2);
     let (Some(job), Some(control)) = (fd(0), fd(1)) else {
-        eprintln!("bd: this command is only for the engine itself");
+        eprintln!("cr8: this command is only for the engine itself");
         return 1;
     };
     let Err(e) = work(job, control);
@@ -98,7 +98,7 @@ impl Files {
                 Some(path) => {
                     let t = tree(path)?;
                     if let Some((users, groups)) = m.owners {
-                        swap_owners(&t, users, groups).map_err(|e| format!("{}: {e}. Leave out betterdocker.own-files for this container", path.display()))?;
+                        swap_owners(&t, users, groups).map_err(|e| format!("{}: {e}. Leave out cr8.own-files for this container", path.display()))?;
                     }
                     let forbid = if m.read_only { READ_ONLY } else { 0 } | if m.devices { 0 } else { NO_DEVICES };
                     restrict(t.as_raw_fd(), "", forbid, m.propagation, true)?;

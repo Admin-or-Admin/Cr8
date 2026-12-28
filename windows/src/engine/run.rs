@@ -94,7 +94,7 @@ impl System {
     }
 
     pub fn pause(&self, _on: bool) -> Res<()> {
-        Err("Windows can only pause containers that are virtual machines, and BetterDocker does not use those".into())
+        Err("Windows can only pause containers that are virtual machines, and Cr8 does not use those".into())
     }
 
     fn query(&self, kind: &str) -> Res<Value> {

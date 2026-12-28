@@ -1,4 +1,4 @@
-//! BetterDocker's own Windows engine. No virtual machine and no Docker code: images come straight from the registry,
+//! Cr8's own Windows engine. No virtual machine and no Docker code: images come straight from the registry,
 //! and Windows itself isolates the processes.
 //! `api.rs` answers in the Docker Engine format, so docker, compose and the window all work with it.
 mod api;
@@ -238,7 +238,7 @@ impl Native {
         // Loading these first gives a readable error instead of a crash on the first call.
         for dll in ["vmcompute.dll", "computecore.dll", "computenetwork.dll"] {
             if !platform::system_library_exists(dll) {
-                return Err("Windows' container support is off. Run bd install, then restart Windows.".into());
+                return Err("Windows' container support is off. Run cr8 install, then restart Windows.".into());
             }
         }
         layer::enable_privileges()?;
@@ -248,7 +248,7 @@ impl Native {
         // A folder of our own in there, because what is left in it gets deleted.
         let temp = match temp {
             Some(t) => {
-                let t = t.join("betterdocker-temp");
+                let t = t.join("cr8-temp");
                 std::fs::create_dir_all(&t).map_err(|e| format!("the folder for temporary files, {}: {e}", t.display()))?;
                 t
             }
@@ -685,11 +685,11 @@ impl Native {
         // One network, so the other names it was given are all there is to remember.
         let nets: Map<String, Value> = body["NetworkingConfig"]["EndpointsConfig"].as_object().into_iter().flatten().take(1).map(|(_, end)| ("nat".into(), json!({ "Aliases": end["Aliases"] }))).collect();
         if body["HostConfig"]["Isolation"] == "hyperv" {
-            return Err(bad("BetterDocker does not use virtual machines, so --isolation=hyperv is not available"));
+            return Err(bad("Cr8 does not use virtual machines, so --isolation=hyperv is not available"));
         }
         match host["NetworkMode"].as_str().unwrap_or("") {
             "" | "default" | "nat" | "bridge" | "none" => {}
-            other => return Err(missing(format!("network {other} not found. BetterDocker's Windows engine has one network, nat"))),
+            other => return Err(missing(format!("network {other} not found. Cr8's Windows engine has one network, nat"))),
         }
         let ports = if shares_network(&host) { vec![] } else { wanted_ports(&config, &host)? };
 
@@ -1096,7 +1096,7 @@ impl Native {
         } else if let Some(n) = m.host["CpuCount"].as_u64().filter(|n| *n > 0) {
             doc["Processor"] = json!({ "Count": n });
         }
-        Ok(json!({ "Owner": "BetterDocker", "SchemaVersion": { "Major": 2, "Minor": 1 }, "ShouldTerminateOnLastHandleClosed": true, "Container": doc }))
+        Ok(json!({ "Owner": "Cr8", "SchemaVersion": { "Major": 2, "Minor": 1 }, "ShouldTerminateOnLastHandleClosed": true, "Container": doc }))
     }
 
     async fn stop(self: &Arc<Self>, c: &Arc<Container>, seconds: u64) -> Api<()> {
@@ -1336,7 +1336,7 @@ fn choose(list: &[Value], build: u32) -> Res<String> {
     let fits = |m: &&Value| m["platform"]["os"] == "windows" && m["platform"]["architecture"] == "amd64";
     let of = |m: &Value| m["platform"]["os.version"].as_str().and_then(|v| v.split('.').nth(2)?.parse::<u32>().ok()).unwrap_or(0);
     if !list.iter().any(|m| fits(&m)) {
-        return Err("this image is made for Linux only. BetterDocker on Windows runs Windows images; run this one on a Linux computer".into());
+        return Err("this image is made for Linux only. Cr8 on Windows runs Windows images; run this one on a Linux computer".into());
     }
     let best = list.iter().filter(fits).filter(|m| of(m) == 0 || of(m) == build || (20348..=build).contains(&of(m))).max_by_key(|m| of(m));
     let digest = best.and_then(|m| m["digest"].as_str());
@@ -1438,9 +1438,9 @@ fn main_process(config: &Value, host: &Value) -> Spec {
     }
 }
 
-/// `--label betterdocker.restart-unhealthy=true`, or the label the well-known autoheal container looks for.
+/// `--label cr8.restart-unhealthy=true`, or the label the well-known autoheal container looks for.
 fn wants_restart(m: &Meta) -> bool {
-    ["betterdocker.restart-unhealthy", "autoheal"].iter().any(|l| m.config["Labels"][l] == "true") && m.host["AutoRemove"] != true
+    ["cr8.restart-unhealthy", "autoheal"].iter().any(|l| m.config["Labels"][l] == "true") && m.host["AutoRemove"] != true
 }
 
 /// Without a network of its own there is nothing to publish.
