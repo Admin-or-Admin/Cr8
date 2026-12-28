@@ -27,6 +27,8 @@ pub struct Build {
     pub pull: bool,
     pub secrets: Vec<String>,
     pub ssh: Vec<String>,
+    /// Not empty: the engine drops what the last build with this name left behind and this one does not use.
+    pub slot: String,
 }
 
 pub async fn build(args: &[String]) -> Res<u8> {
@@ -48,7 +50,7 @@ pub async fn build(args: &[String]) -> Res<u8> {
     let build_args: Vec<String> = a.all("build-arg").into_iter().filter_map(super::containers::from_here).collect();
     let memory = a.get("memory").map(|m| need_bytes("--memory", m)).transpose()?.unwrap_or(0);
     let shm = a.get("shm-size").map(|m| need_bytes("--shm-size", m)).transpose()?.unwrap_or(0);
-    let b = Build { context: context.clone(), file: a.text("file"), inline: None, tags: a.all("tag"), args: pairs(&build_args), labels: pairs(&a.all("label")), target: a.text("target"), network: a.text("network"), platform: a.get("platform").map(str::to_owned).unwrap_or_else(default_platform), hosts: a.all("add-host"), memory, shm, fresh: a.on("no-cache"), pull: a.on("pull"), secrets: a.all("secret"), ssh: a.all("ssh") };
+    let b = Build { context: context.clone(), file: a.text("file"), inline: None, tags: a.all("tag"), args: pairs(&build_args), labels: pairs(&a.all("label")), target: a.text("target"), network: a.text("network"), platform: a.get("platform").map(str::to_owned).unwrap_or_else(default_platform), hosts: a.all("add-host"), memory, shm, fresh: a.on("no-cache"), pull: a.on("pull"), secrets: a.all("secret"), ssh: a.all("ssh"), slot: String::new() };
     let quiet = a.on("quiet");
     let mut kept = String::new();
     let id = match go(b, |s| if quiet { kept += s } else { super::terminal::show(1, s.as_bytes()) }).await {
@@ -100,24 +102,23 @@ pub async fn go(b: Build, mut out: impl FnMut(&str)) -> Res<String> {
         io::stdin().lock().read_to_string(&mut all)?;
         given = Some(all);
     }
-    let mut ignore = Ignore::default();
+    let mut ignore = Rules::default();
     if raw.is_none() && given.is_none() {
         let path = if b.file.is_empty() { folder.join("Dockerfile") } else { PathBuf::from(&b.file) };
         let real = path.canonicalize().map_err(|_| format!("there is no {}", path.display()))?;
-        let own = path.with_file_name(format!("{}.dockerignore", path.file_name().unwrap_or_default().to_string_lossy()));
-        ignore = Ignore::read(&own)?.map_or_else(|| Ignore::read(&folder.join(".dockerignore")), |i| Ok(Some(i)))?.unwrap_or_default();
+        ignore = Rules::of(&folder, &path)?;
         match real.strip_prefix(folder.canonicalize()?) {
             Ok(inside) if !ignore.skips(&slashes(inside)) => dockerfile = slashes(inside),
             // The engine needs it, but the image must not get it.
             _ => given = Some(std::fs::read_to_string(&real).map_err(|e| format!("{}: {e}", path.display()))?),
         }
     } else if raw.is_none() && b.context != "-" {
-        ignore = Ignore::read(&folder.join(".dockerignore"))?.unwrap_or_default();
+        ignore = Rules::read(&folder.join(".dockerignore"))?.unwrap_or_default();
     }
     if given.is_some() {
         dockerfile = ".cr8-dockerfile".into();
     }
-    let mut query = format!("dockerfile={}&target={}&networkmode={}&platform={}&nocache={}&pull={}&rm=1&forcerm=1&memory={}&shmsize={}", enc(&dockerfile), enc(&b.target), enc(&b.network), enc(&b.platform), b.fresh as u8, b.pull as u8, b.memory, b.shm);
+    let mut query = format!("dockerfile={}&target={}&networkmode={}&platform={}&nocache={}&pull={}&rm=1&forcerm=1&memory={}&shmsize={}&slot={}", enc(&dockerfile), enc(&b.target), enc(&b.network), enc(&b.platform), b.fresh as u8, b.pull as u8, b.memory, b.shm, enc(&b.slot));
     query += &format!("&buildargs={}&labels={}&extrahosts={}", enc(&object(&b.args)), enc(&object(&b.labels)), enc(&b.hosts.iter().map(|h| if h.contains('=') { h.replacen('=', ":", 1) } else { h.clone() }).collect::<Vec<_>>().join(",")));
     for t in &b.tags {
         query += &format!("&t={}", enc(t));
@@ -170,27 +171,33 @@ fn object(v: &Value) -> String {
     if v.is_null() { json!({}).to_string() } else { v.to_string() }
 }
 
-fn slashes(p: &Path) -> String {
+pub fn slashes(p: &Path) -> String {
     p.to_string_lossy().replace('\\', if cfg!(windows) { "/" } else { "\\" })
 }
 
 // ---- .dockerignore ----
 
-#[derive(Default)]
-struct Ignore(Vec<(bool, Vec<String>)>);
+#[derive(Default, Clone, PartialEq)]
+pub struct Rules(Vec<(bool, Vec<String>)>);
 
-impl Ignore {
-    fn read(file: &Path) -> Res<Option<Ignore>> {
+impl Rules {
+    /// Those for a folder that is built with this Dockerfile, which may have its own.
+    pub fn of(folder: &Path, dockerfile: &Path) -> Res<Rules> {
+        let own = dockerfile.with_file_name(format!("{}.dockerignore", dockerfile.file_name().unwrap_or_default().to_string_lossy()));
+        Ok(Rules::read(&own)?.map_or_else(|| Rules::read(&folder.join(".dockerignore")), |i| Ok(Some(i)))?.unwrap_or_default())
+    }
+
+    fn read(file: &Path) -> Res<Option<Rules>> {
         match std::fs::read_to_string(file) {
-            Ok(s) => Ok(Some(Ignore::parse(&s))),
+            Ok(s) => Ok(Some(Rules::parse(&s))),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(format!("{}: {e}", file.display()).into()),
         }
     }
 
-    fn parse(s: &str) -> Ignore {
+    pub fn parse(s: &str) -> Rules {
         let rules = s.trim_start_matches('\u{feff}').lines().filter(|l| !l.starts_with('#')).map(str::trim).filter(|l| !l.is_empty() && *l != "!");
-        Ignore(rules.map(|l| {
+        Rules(rules.map(|l| {
             let (back, l) = l.strip_prefix('!').map_or((false, l), |l| (true, l.trim_start()));
             let mut parts: Vec<String> = vec![];
             for p in l.replace('\\', if cfg!(windows) { "/" } else { "\\" }).split('/') {
@@ -205,7 +212,7 @@ impl Ignore {
     }
 
     /// Whether a file stays out. The last rule that fits it, or a folder above it, decides.
-    fn skips(&self, path: &str) -> bool {
+    pub fn skips(&self, path: &str) -> bool {
         let path: Vec<&str> = path.split('/').collect();
         let mut out = false;
         for (back, rule) in &self.0 {
@@ -217,7 +224,7 @@ impl Ignore {
     }
 
     /// Whether anything in a folder may be wanted.
-    fn enters(&self, path: &str) -> bool {
+    pub fn enters(&self, path: &str) -> bool {
         !self.skips(path) || self.0.iter().any(|r| r.0)
     }
 }
@@ -399,15 +406,15 @@ mod tests {
 
     #[test]
     fn ignored_files() {
-        let i = Ignore::parse("# no\n**/*.log\n/node_modules\nbuild/\n!build/keep.txt\ndocs/*.m[dk]\n*.tmp\n**/cache\n");
+        let i = Rules::parse("# no\n**/*.log\n/node_modules\nbuild/\n!build/keep.txt\ndocs/*.m[dk]\n*.tmp\n**/cache\n");
         for (path, skipped) in [
             ("a.log", true), ("x/y/a.log", true), ("a.logs", false), ("node_modules", true), ("node_modules/a/b", true), ("x/node_modules", false),
             ("build/a", true), ("build/keep.txt", false), ("docs/a.md", true), ("docs/a.mx", false), ("docs/x/a.md", false), ("a.tmp", true), ("x/a.tmp", false), ("x/y/cache/z", true), ("cache", true),
         ] {
             assert_eq!(i.skips(path), skipped, "{path}");
         }
-        assert!(i.enters("build") && !Ignore::parse("a").enters("a"));
-        assert!(Ignore::parse("*\n!src").skips("x") && !Ignore::parse("*\n!src").skips("src/a"));
+        assert!(i.enters("build") && !Rules::parse("a").enters("a"));
+        assert!(Rules::parse("*\n!src").skips("x") && !Rules::parse("*\n!src").skips("src/a"));
     }
 
     #[test]

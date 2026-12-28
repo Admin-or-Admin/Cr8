@@ -12,13 +12,13 @@ if [ -z "${CR8_INSIDE:-}" ]; then
   [ -n "${CR8_BIN:-}" ] || (cd "$src" && cargo build --release -q)
   cp --remove-destination "${CR8_BIN:-$src/target/release/cr8}" home/cr8
   set +e; pids=()
-  for part in ${@:-core run net files build compose}; do
+  for part in ${@:-core run net files build compose watch}; do
     mkdir -p "$work/$part"
     CR8_INSIDE=$part systemd-run --user --scope -q -p Delegate=yes \
       unshare --user --map-root-user --map-auto --mount --cgroup timeout -k 5 "${LIMIT:-150}" bash "$(realpath "$src/tests/e2e.sh")" "$work" >"$work/$part.log" 2>&1 & pids+=($!)
   done
   failed=0; for p in "${pids[@]}"; do wait $p || failed=1; done
-  for part in ${@:-core run net files build compose}; do sed "s/^/[$part] /" "$work/$part.log"; done
+  for part in ${@:-core run net files build compose watch}; do sed "s/^/[$part] /" "$work/$part.log"; done
   exit $failed
 fi
 
@@ -421,6 +421,40 @@ Y
   $c up -d >/dev/null 2>&1; id=$($c ps -q); $c -f bad.yaml up -d >out.txt 2>&1; same "a failed change is an error" $? 1
   $c up -d >/dev/null 2>&1; same "and the way back" "$($c ps --format '{{.Name}} {{.State}}')" "two-a-1 running"; $c down >/dev/null 2>&1; cd ..
   same "nothing is left" "$($cr8 ps -aq | grep -c .) $($cr8 network ls -q | grep -c .)" "0 3"
+}
+
+watch() {
+  mkdir -p hot/web hot/api hot/live; cd hot; c="$cr8 compose"
+  serve='while :; do { printf "HTTP/1.0 200 OK\\r\\nContent-Type: text/html\\r\\n\\r\\n"; cat /page; } | nc -l -p 80 >/dev/null; done'
+  printf 'FROM test:1 AS maker\nCOPY page /in\nRUN tr a-z A-Z </in >/out; dd if=/dev/urandom of=/big bs=1M count=3 2>/dev/null\nFROM test:1\nCOPY --from=maker /out /page\nCMD %s\n' "[\"sh\",\"-c\",\"$(sed 's/"/\\"/g' <<<"$serve")\"]" >web/Dockerfile
+  echo one >web/page; echo '*.log' >web/.dockerignore; printf 'FROM test:1\nCOPY v /v\nCMD ["sleep","1000"]\n' >api/Dockerfile; echo 1 >api/v; echo a >live/f
+  cat >compose.yaml <<'Y'
+services:
+  web: {build: web, init: true, ports: ["7300:80"]}
+  api: {build: api, init: true, scale: 2, environment: {M: "${M:-m}"}}
+  live: {image: "test:1", init: true, command: ["sh","-c","date +%s%N >/began; exec sleep 1000"], develop: {watch: [{path: live, action: sync, target: /live, ignore: ["*.no"]}, {path: conf, action: sync+restart, target: /conf}]}}
+Y
+  page() { curl -s -m 2 -H 'Accept: text/html' "http://127.0.0.1:$1/"; }; sees() { [ "$(page 7300)" = "$1" ]; }; inside() { [ "$($c exec -T "$1" cat "$2" 2>/dev/null)" = "$3" ]; }
+  check "hot reload starts" $c watch -d --every 200ms --page 7400:7300; until_ok sees ONE; same "the first version" "$(page 7300)" ONE
+  has "status" "$($c watch --status)" 'every 200 ms'; has "the page reloads itself" "$(page 7400)" 'ONE.*_cr8/reload.js|_cr8/reload.js'
+  changed() { curl -s "http://127.0.0.1:7400/_cr8/changed"; }; v=$(changed | grep -o '"version":[0-9]*'); api=$($c ps -q api | sort)
+  t=$(now); echo two >web/page; until_ok sees TWO; same "a change shows" "$(page 7300)" TWO; echo "TIME from saving a file to seeing it, build included: $(since $t)"
+  newer() { [ "$(changed | grep -o '"version":[0-9]*')" != "$v" ]; }; check "the browser is told" until_ok newer
+  same "others keep running" "$($c ps -q api | sort)" "$api"
+  web=$($c ps -q web); echo x >web/x.log; sleep 1; same "ignored files change nothing" "$($c ps -q web)" "$web"
+  echo 'RUN exit 3' >>web/Dockerfile; bad() { changed | grep -q 'code: 3'; }; check "a broken build is shown" until_ok bad
+  same "and the old version runs on" "$(page 7300) $($c ps -q web)" "TWO $web"; sed -i.bak '$d' web/Dockerfile; echo three >web/page; until_ok sees THREE; same "until it is repaired" "$(page 7300)$(changed | grep -o '"problem":""')" 'THREE"problem":""'
+  echo 2 >api/v; both() { [ "$(for i in 1 2; do $c exec -T --index $i api cat /v; done | tr -d '\n')" = 22 ]; }; check "every copy of a service is new" until_ok both
+  live=$($c ps -q live); began=$($c exec -T live cat /began); mkdir -p live/sub; echo b >live/sub/g; until_ok inside live /live/sub/g b; same "files are copied without a restart" "$($c exec -T live cat /live/sub/g) $($c exec -T live cat /began)" "b $began"
+  rm live/sub/g; gone() { ! $c exec -T live test -e /live/sub/g; }; check "and deleted" until_ok gone
+  mkdir conf; echo c >conf/c; restarted() { inside live /conf/c c && [ "$($c exec -T live cat /began)" != "$began" ]; }; check "or with a restart" until_ok restarted; same "of the same container" "$($c ps -q live)" "$live"
+  echo 'M=new' >.env; env() { [ "$($c exec -T api sh -c 'echo $M')" = new ]; }; check "a changed .env counts too" until_ok env
+  images=$($cr8 images -aq | sort -u | wc -l); layers() { $cr8 system df --format '{{.Type}} {{.TotalCount}}' | tr '\n' ' '; }; $c watch -d --every 100ms --page 7400:7300 >/dev/null; before=$(layers)
+  for i in 1 2 3 4 5; do echo "again$i" >web/page; until_ok sees "AGAIN$i"; done; same "five versions" "$(page 7300)" AGAIN5; sleep .5
+  same "leave nothing behind" "$(layers)" "$before"; has "another timer is remembered" "$($c watch --status)" 'every 100 ms'
+  check "stop" $c watch --stop; sleep 1.5; has "off" "$($c watch --status)" Off; echo four >web/page; sleep 1; same "nothing happens any more" "$(page 7300)" AGAIN5
+  $c up -d --watch >/dev/null 2>&1; until_ok sees FOUR; same "up -d --watch" "$(page 7300)" FOUR; $c down -t 1 >/dev/null 2>&1; sleep 1.5; has "down ends it" "$($c watch --status)" Off
+  $c up --watch >up.txt 2>&1 & up=$!; until_ok sees FOUR; echo five >web/page; until_ok sees FIVE; kill -INT $up; wait $up; same "up --watch, and Ctrl+C" "$? $($c ps -q | wc -l | tr -d ' ')" "130 0"; $c down >/dev/null 2>&1; cd ..
 }
 
 $part; finish

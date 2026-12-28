@@ -224,7 +224,7 @@ fn service(all: &Value, name: &str, file: &Path, dir: &Path, env: &Env, seen: &m
 
 // ---- the long form of everything ----
 
-fn list(v: &Value) -> Vec<Value> {
+pub fn list(v: &Value) -> Vec<Value> {
     match v {
         Value::Null => vec![],
         Value::Array(a) => a.clone(),
@@ -407,7 +407,7 @@ const TEXTS: &[&str] = &[
 ];
 const LISTS: &[&str] = &["tmpfs", "dns", "dns_search", "dns_opt", "cap_add", "cap_drop", "devices", "security_opt", "group_add", "profiles", "volumes_from", "links", "external_links", "expose", "device_cgroup_rules"];
 const TABLES: &[&str] = &["environment", "labels", "sysctls", "annotations", "storage_opt"];
-const UNUSED: &[&str] = &["develop", "post_start", "pre_stop", "credential_spec", "blkio_config", "label_file", "use_api_socket"];
+const UNUSED: &[&str] = &["post_start", "pre_stop", "credential_spec", "blkio_config", "label_file", "use_api_socket"];
 
 fn normal(s: &Value, dir: &Path) -> Res<Value> {
     let Some(s) = s.as_object() else { return Err("a service needs at least an image or a build".into()) };
@@ -437,6 +437,13 @@ fn field(k: &str, v: &Value, dir: &Path) -> Res<Value> {
         _ if LISTS.contains(&k) => strings(v)?,
         _ if TABLES.contains(&k) => table(v)?,
         "extends" | "logging" => v.clone(),
+        "develop" => {
+            let mut d = v.clone();
+            for w in d["watch"].as_array_mut().into_iter().flatten() {
+                w["path"] = json!(path(w["path"].as_str().ok_or("watch needs a path")?, dir)?);
+            }
+            d
+        }
         "gpus" => v.clone(),
         "command" | "entrypoint" => match v {
             Value::String(s) => json!(split(s)?),
@@ -623,7 +630,7 @@ impl Project {
                     }
                 }
             }
-            let unused: Vec<&str> = UNUSED.iter().copied().filter(|k| !s[*k].is_null() && *k != "develop").collect();
+            let unused: Vec<&str> = UNUSED.iter().copied().filter(|k| !s[*k].is_null()).collect();
             if !unused.is_empty() {
                 eprintln!("cr8: service {name}: {} has no effect yet", unused.join(", "));
             }

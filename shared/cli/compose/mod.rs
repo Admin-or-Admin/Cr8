@@ -1,9 +1,12 @@
 //! `cr8 compose`: several containers together, as a compose file describes them.
-//! file.rs reads the file, body.rs turns a service into a container's settings, up.rs makes it so.
+//! file.rs reads the file, body.rs turns a service into a container's settings, up.rs makes it so, and watch.rs keeps it
+//! so while someone works on it. page.rs reloads the browser.
 mod body;
 mod env;
 mod file;
+mod page;
 mod up;
+mod watch;
 mod yaml;
 
 pub use file::duration;
@@ -23,6 +26,7 @@ const USAGE: &str = "Usage: cr8 compose [-f FILE] [-p NAME] [--profile NAME] [--
   up [-d] [--build]       make and start everything the file describes
   down [-v]               stop and delete it again; -v also deletes its volumes
   ps, logs [-f], top, stats, port, images, volumes, config, ls, version
+  watch [-d] [--every 2s] hot reload: when a file changes, build and swap in the background
   build, pull, push       images only
   create, start, stop, restart, kill, pause, unpause, rm, scale, wait
   exec SERVICE COMMAND    run something in a container that runs
@@ -57,6 +61,7 @@ pub async fn main(args: &[String]) -> Res<u8> {
         "pause" => simple(&wish, "pause", rest).await,
         "unpause" => simple(&wish, "unpause", rest).await,
         "rm" => rm(&wish, rest).await,
+        "watch" => watch::watch(&wish, rest).await,
         "scale" => scale(&wish, rest).await,
         "wait" => wait(&wish, rest).await,
         "exec" => exec(&wish, rest).await,
@@ -75,7 +80,7 @@ pub async fn main(args: &[String]) -> Res<u8> {
             say(USAGE);
             Ok(0)
         }
-        "watch" | "publish" | "events" | "export" | "commit" | "bridge" | "alpha" => Err(format!("cr8 compose does not have {name} yet").into()),
+        "publish" | "events" | "export" | "commit" | "bridge" | "alpha" => Err(format!("cr8 compose does not have {name} yet").into()),
         _ => Err(format!("there is no command cr8 compose {name:?}. See: cr8 compose --help").into()),
     }
 }
@@ -129,13 +134,10 @@ async fn up(wish: &Wish, args: &[String]) -> Res<u8> {
         args,
         &[
             "d,detach", ",build", ",no-build", ",force-recreate", ",no-recreate", ",no-deps", ",no-start", ",always-recreate-deps", "V,renew-anon-volumes", ",remove-orphans", ",abort-on-container-exit", ",abort-on-container-failure", ",exit-code-from=",
-            ",attach=", ",no-attach=", ",attach-dependencies", ",no-color", ",no-log-prefix", ",timestamps", ",wait", ",wait-timeout=", "t,timeout=", ",scale=", ",pull=", ",quiet-pull", ",quiet-build", ",menu", "w,watch", "y,yes",
+            ",attach=", ",no-attach=", ",attach-dependencies", ",no-color", ",no-log-prefix", ",timestamps", ",wait", ",wait-timeout=", "t,timeout=", ",scale=", ",pull=", ",quiet-pull", ",quiet-build", ",menu", "w,watch", ",every=", ",page=", "y,yes",
         ],
         true,
     )?;
-    if a.on("watch") {
-        return Err("cr8 compose does not have --watch yet".into());
-    }
     let mut p = up::ready(wish).await?;
     let names = p.choose(&a.rest, !a.on("no-deps"))?;
     let named = if a.rest.is_empty() || a.on("always-recreate-deps") { names.clone() } else { a.rest.clone() };
@@ -148,8 +150,8 @@ async fn up(wish: &Wish, args: &[String]) -> Res<u8> {
     let timeout = a.number("timeout")?;
     let (tell, mut started) = mpsc::unbounded_channel();
     let how = How {
-        again: if a.on("force-recreate") { Again::Always } else if a.on("no-recreate") { Again::Never } else { Again::Changed }, start: !a.on("no-start"), build: a.on("build"), no_build: a.on("no-build"), pull: a.get("pull").map(str::to_owned), scale: scales(&a)?, timeout,
-        fresh_volumes: a.on("renew-anon-volumes"), quiet: a.on("quiet-pull") || a.on("quiet-build"), started: front.then_some(tell),
+        again: if a.on("force-recreate") { Again::Always } else if a.on("no-recreate") { Again::Never } else { Again::Changed }, start: !a.on("no-start"), build: a.on("build") || a.on("watch"), no_build: a.on("no-build"), pull: a.get("pull").map(str::to_owned), scale: scales(&a)?, timeout,
+        fresh_volumes: a.on("renew-anon-volumes"), quiet: a.on("quiet-pull") || a.on("quiet-build"), started: front.then(|| tell.clone()),
     };
     let work = async {
         up::fetch(&p, &names, &how, &screen).await?;
@@ -166,6 +168,9 @@ async fn up(wish: &Wish, args: &[String]) -> Res<u8> {
                 r?;
             }
         }
+        if a.on("watch") {
+            return watch::detach(wish, &a, &p.name, watch::chosen_timer(&a, &p.name)?).await;
+        }
         return Ok(0);
     }
 
@@ -180,13 +185,17 @@ async fn up(wish: &Wish, args: &[String]) -> Res<u8> {
     let (mut running, mut number, mut ready) = (0, 0, false);
     let mut code = None;
     let interrupted = terminal::interrupted();
-    tokio::pin!(interrupted, work);
+    let watching = async {
+        if a.on("watch") { watch::beside_up(wish, &a, &p.name, Some(tell)).await } else { std::future::pending().await }
+    };
+    tokio::pin!(interrupted, work, watching);
     loop {
         tokio::select! {
             r = &mut work, if !ready => {
                 r?;
                 ready = true;
             }
+            r = &mut watching, if ready => return r.map(|()| 0),
             Some(mut c) = started.recv() => {
                 if wanted(&text(&c["Service"])) || abort {
                     c["Short"] = json!(short_name(&p.name, &text(&c["Name"])));
@@ -210,10 +219,11 @@ async fn up(wish: &Wish, args: &[String]) -> Res<u8> {
             }
         }
         // What was started is on its way through the channel before the work is done.
-        if ready && running == 0 && started.is_empty() {
+        if ready && running == 0 && started.is_empty() && !a.on("watch") {
             return Ok(0);
         }
     }
+    watch::end(&p.name);
     eprintln!("Stopping. Press Ctrl+C again to end everything at once.");
     let all: Vec<Value> = containers_of(&p.name, false).await?.into_iter().filter(|c| names.contains(&label(c, SERVICE))).collect();
     let groups = levels(all.clone());
@@ -251,6 +261,9 @@ async fn stop_all(groups: &[Vec<Value>], timeout: Option<i64>, screen: &Shown) -
 async fn down(wish: &Wish, args: &[String]) -> Res<u8> {
     let a = args::read("compose down", args, &["v,volumes", ",remove-orphans", ",rmi=", "t,timeout="], true)?;
     let p = load(wish, false)?;
+    if a.rest.is_empty() {
+        watch::end(&p.name);
+    }
     let (screen, timeout) = (Shown::new(), a.number("timeout")?);
     // Those of `run` go too, because the networks are taken away from under them.
     let all: Vec<Value> = some(&p, &a.rest, true).await?.into_iter().filter(|c| a.on("remove-orphans") || p.services.is_empty() || p.services.contains_key(&label(c, SERVICE)) || p.asleep.contains_key(&label(c, SERVICE))).collect();
@@ -329,7 +342,7 @@ async fn build(wish: &Wish, args: &[String]) -> Res<u8> {
     if names.is_empty() {
         eprintln!("There is nothing to build.");
     }
-    build_all(&p, &names, a.on("no-cache"), a.on("pull"), a.on("quiet")).await?;
+    build_all(&p, &names, a.on("no-cache"), a.on("pull"), a.on("quiet"), None).await?;
     for n in &names {
         let image = image_name(&p, n, &p.services[n]);
         eprintln!("Image {image} Built");
@@ -436,6 +449,9 @@ async fn start(wish: &Wish, args: &[String]) -> Res<u8> {
 async fn stop(wish: &Wish, args: &[String]) -> Res<u8> {
     let a = args::read("compose stop", args, &["t,timeout="], true)?;
     let p = load(wish, false)?;
+    if a.rest.is_empty() {
+        watch::end(&p.name);
+    }
     stop_all(&levels(some(&p, &a.rest, false).await?), a.number("timeout")?, &Shown::new()).await.map(|()| 0)
 }
 

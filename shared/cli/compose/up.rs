@@ -35,19 +35,22 @@ impl Default for How {
 }
 
 /// What is shown on the way. Shared by everything that happens at the same time.
-pub struct Shown(RefCell<Layers>);
+pub struct Shown(Option<RefCell<Layers>>);
 
 impl Shown {
     pub fn new() -> Shown {
-        Shown(RefCell::new(Layers::new()))
+        Shown(Some(RefCell::new(Layers::new())))
     }
     pub fn plain() -> Shown {
         let s = Self::new();
-        s.0.borrow_mut().still();
+        s.0.iter().for_each(|l| l.borrow_mut().still());
         s
     }
+    pub fn silent() -> Shown {
+        Shown(None)
+    }
     pub fn set(&self, what: &str, state: &str) {
-        self.0.borrow_mut().set(what, state);
+        self.0.iter().for_each(|l| l.borrow_mut().set(what, state));
     }
 }
 
@@ -166,7 +169,7 @@ pub async fn fetch(p: &Project, names: &[String], how: &How, show: &Shown) -> Re
         }
     }
     pull(pulls, show, how.quiet).await?;
-    build_all(p, &builds, false, false, how.quiet).await.map(drop)
+    build_all(p, &builds, false, false, how.quiet, None).await.map(drop)
 }
 
 /// Downloads images, a few at a time.
@@ -188,7 +191,7 @@ pub async fn pull(list: BTreeMap<String, String>, show: &Shown, quiet: bool) -> 
                     if !quiet && last.elapsed() > Duration::from_millis(200) {
                         last = Instant::now();
                         let (now, all) = parts.values().fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
-                        show.0.borrow_mut().passing(&title, &format!("Pulling {} of {}", size(now), size(all)));
+                        show.0.iter().for_each(|l| l.borrow_mut().passing(&title, &format!("Pulling {} of {}", size(now), size(all))));
                     }
                 }
             })
@@ -208,8 +211,8 @@ fn first_problem(all: Vec<Res<()>>) -> Res<()> {
     if problems.is_empty() { Ok(()) } else { Err(problems.join("\ncr8: ").into()) }
 }
 
-/// Builds the images of these services, a few at a time. Each line says whose it is.
-pub async fn build_all(p: &Project, names: &[String], fresh: bool, pull: bool, quiet: bool) -> Res<()> {
+/// Builds the images of these services, a few at a time. Each line says whose it is. `slot`: see `Build`.
+pub async fn build_all(p: &Project, names: &[String], fresh: bool, pull: bool, quiet: bool, slot: Option<&str>) -> Res<()> {
     let room = Semaphore::new(4);
     let wide = names.iter().map(String::len).max().unwrap_or(0);
     let tasks = names.iter().map(|n| {
@@ -245,7 +248,7 @@ pub async fn build_all(p: &Project, names: &[String], fresh: bool, pull: bool, q
             };
             let wish = Build {
                 context: text(&b["context"]), file: text(&b["dockerfile"]), inline: b["dockerfile_inline"].as_str().map(str::to_owned), tags, args, labels, target: text(&b["target"]), network: text(&b["network"]), platform: text(&s["platform"]),
-                hosts: words("extra_hosts"), memory: 0, shm: b["shm_size"].as_str().map(|v| containers::need_bytes("shm_size", v)).transpose()?.unwrap_or(0), fresh: fresh || is_on(&b["no_cache"]), pull: pull || is_on(&b["pull"]), secrets, ssh: words("ssh"),
+                hosts: words("extra_hosts"), memory: 0, shm: b["shm_size"].as_str().map(|v| containers::need_bytes("shm_size", v)).transpose()?.unwrap_or(0), fresh: fresh || is_on(&b["no_cache"]), pull: pull || is_on(&b["pull"]), secrets, ssh: words("ssh"), slot: slot.map_or(String::new(), |s| format!("{s}/{}/{n}", p.name)),
             };
             let (mut line, mut all) = (String::new(), String::new());
             let result = build::go(wish, |s| {
