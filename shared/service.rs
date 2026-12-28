@@ -28,15 +28,20 @@ impl Engine {
     pub async fn handle(self: Arc<Self>, req: Request<Incoming>) -> Response<Body> {
         let path = req.uri().path().to_owned();
         if path == "/_bd/status" {
-            return reply(&json!({ "EngineRunning": self.running().await, "DataRoot": self.cfg.data_root, "Attached": self.attached() }));
+            return reply(&json!({ "EngineRunning": self.running().await, "DataRoot": self.cfg.data_root, "Attached": self.attached().await }));
         }
+        // What only one system knows. It gives back what it leaves to us.
+        let req = match platform::before(&self, req).await {
+            Ok(answer) => return answer,
+            Err(req) => *req,
+        };
         let done = |r: Res<()>| match r {
             Ok(()) => reply(&json!("ok")),
             Err(e) => fail(StatusCode::CONFLICT, e),
         };
         match (req.method().as_str(), path.as_str()) {
             ("POST", "/_bd/engine/start") => done(self.ensure().await),
-            ("POST", "/_bd/engine/stop") if self.attached() => fail(StatusCode::CONFLICT, "this engine is managed by the system, not by BetterDocker"),
+            ("POST", "/_bd/engine/stop") if self.attached().await => fail(StatusCode::CONFLICT, "this engine is managed by the system, not by BetterDocker"),
             ("POST", "/_bd/engine/stop") => {
                 self.stop().await;
                 done(Ok(()))
@@ -52,7 +57,6 @@ impl Engine {
             _ => self.pass(req, &path).await.unwrap_or_else(|e| fail(StatusCode::BAD_GATEWAY, e)),
         }
     }
-
 
     async fn pass(&self, req: Request<Incoming>, path: &str) -> Res<Response<Body>> {
         let (mut head, body) = req.into_parts();
@@ -112,10 +116,6 @@ impl Engine {
         }
         self.remove_volume(&from).await.map_err(|e| format!("the data is now in {to}, but the volume {from} could not be removed: {e}").into())
     }
-
-
-
-
 }
 
 async fn remove_junk(req: Request<Incoming>) -> Res<Response<Body>> {
@@ -173,6 +173,7 @@ fn fast_health(req: &mut Value, inherited: &Value) -> bool {
 pub async fn serve(cfg: Config, stop: impl Future<Output = ()>) -> Res<()> {
     let engine = Engine::new(cfg);
     let mut listener = platform::Listener::bind(&crate::sock(), &engine.cfg.owner)?;
+    platform::serving(&engine)?;
     // Containers with a restart policy must come back after a reboot.
     let e = engine.clone();
     tokio::spawn(async move {
@@ -185,10 +186,10 @@ pub async fn serve(cfg: Config, stop: impl Future<Output = ()>) -> Res<()> {
             match listener.accept().await {
                 Ok(io) => {
                     let e = engine.clone();
-                    tokio::spawn(serve_connection(io, move |req| {
+                    tokio::spawn(platform::visit(serve_connection(io, move |req| {
                         platform::on_request();
                         e.clone().handle(req)
-                    }));
+                    })));
                 }
                 Err(err) => {
                     eprintln!("accept: {err}");
@@ -198,6 +199,7 @@ pub async fn serve(cfg: Config, stop: impl Future<Output = ()>) -> Res<()> {
         }
     };
     tokio::select! { () = accept => {}, () = stop => {} }
+    platform::closing();
     engine.stop().await;
     Ok(())
 }
@@ -293,7 +295,7 @@ mod tests {
                     }));
                 }
             });
-            let engine = Engine::new(Config { data_root: base.clone(), owner: owner.clone(), attach: path("engine") });
+            let engine = Engine::new(Config { data_root: base.clone(), owner: owner.clone(), attach: path("engine"), ..Default::default() });
             let mut front = platform::Listener::bind(&path("front"), &owner).unwrap();
             assert!(platform::Listener::bind(&path("front"), &owner).is_err(), "two services must not share a socket");
             let e = engine.clone();

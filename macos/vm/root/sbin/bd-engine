@@ -1,0 +1,6 @@
+#!/bin/sh
+exec >/dev/hvc0 2>&1
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin BD_GUEST=1 HOME=/root TMPDIR=/tmp
+mountpoint -q /data || { sleep 5; exit 1; }
+mountpoint -q /temp && set -- --temp /temp
+exec bd daemon --data /data/engine "$@"

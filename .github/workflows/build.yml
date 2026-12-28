@@ -18,6 +18,7 @@ jobs:
     outputs:
       systems: ${{ steps.find.outputs.systems }}
       window: ${{ steps.find.outputs.window }}
+      machine: ${{ steps.find.outputs.machine }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -32,6 +33,7 @@ jobs:
             if grep -qE "^$system/|$all" <<<"$files"; then systems+=("\"$system\""); fi
           done
           echo "systems=[$(IFS=,; echo "${systems[*]}")]" | tee -a "$GITHUB_OUTPUT"
+          echo "machine=$(grep -qE "^(linux|macos)/|^\.dockerignore$|$all" <<<"$files" && echo true || echo false)" | tee -a "$GITHUB_OUTPUT"
           echo "window=$(grep -qE "$all" <<<"$files" && echo true || echo false)" | tee -a "$GITHUB_OUTPUT"
 
   system:
@@ -84,10 +86,22 @@ jobs:
           (cd linux && cargo build)
           BD_BIN=$PWD/linux/target/debug/bd bash linux/tests/e2e.sh "$RUNNER_TEMP/engine"
 
+  machine: # the Linux that runs containers on a Mac, with the engine from `linux`
+    needs: changes
+    if: needs.changes.outputs.machine == 'true'
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - run: macos/vm/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: machine
+          path: macos/target/release/vm
+
   passed: # the one check that a merge waits for
-    needs: [changes, system]
+    needs: [changes, system, machine]
     if: always()
     runs-on: ubuntu-latest
     steps:
       # Asks for success by name: a job that found no free computer is neither failed nor cancelled. Skipped: nothing to check.
-      - run: ${{ needs.changes.result == 'success' && (needs.system.result == 'success' || needs.system.result == 'skipped') }}
+      - run: ${{ needs.changes.result == 'success' && (needs.system.result == 'success' || needs.system.result == 'skipped') && (needs.machine.result == 'success' || needs.machine.result == 'skipped') }}

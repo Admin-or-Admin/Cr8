@@ -248,7 +248,13 @@ pub fn junk_text(items: &[Junk]) -> String {
         1 => "used yesterday".into(),
         n => format!("used {n} days ago"),
     };
-    let lines: String = items.iter().map(|j| format!("{:<12} {:>11}  {:<18} {}\n", j.kind, mb(j.size), days(j), j.name)).collect();
+    let mut lines = String::new();
+    for (title, yours) in [("Can be built or downloaded again:", false), ("May hold something of yours:", true)] {
+        let some: String = items.iter().filter(|j| ["container", "volume"].contains(&j.kind.as_str()) == yours).map(|j| format!("  {:<12} {:>11}  {:<18} {}\n", j.kind, mb(j.size), days(j), j.name)).collect();
+        if !some.is_empty() {
+            lines += &format!("{title}\n{some}\n");
+        }
+    }
     format!("{lines}{} items, about {}", items.len(), mb(items.iter().map(|j| j.size).sum()))
 }
 
@@ -265,7 +271,22 @@ pub async fn clean_cli(flags: &[&str]) -> Res<()> {
             bad => return Err(format!("unknown option {bad}; use --volumes, --all-images, --unused-for 30d or --yes").into()),
         }
     }
+    #[cfg(target_os = "macos")]
+    if let Ok(s) = get("/_bd/settings").await
+        && s["engine"] == "own"
+    {
+        let gb = |k: &str| s[k].as_f64().unwrap_or(0.0) / 1e9;
+        println!("Everything is in {}/betterdocker.img and takes {:.1} GB. {:.0} GB are free on that disk.\n", s["storage"].as_str().unwrap_or(""), gb("used"), gb("free"));
+    }
     let mut items = find_junk(flags.contains(&"--volumes"), flags.contains(&"--all-images")).await?;
+    for (flag, kind, what) in [("--volumes", "volume", "volumes that no container uses"), ("--all-images", "image", "more images that no container uses")] {
+        if !flags.contains(&flag) {
+            let hidden: Vec<Junk> = find_junk(true, true).await?.into_iter().filter(|j| j.kind == kind && !items.iter().any(|i| i.id == j.id)).collect();
+            if !hidden.is_empty() {
+                println!("Not included: {} {what}, {:.1} MB. Add {flag} to see them.\n", hidden.len(), hidden.iter().map(|j| j.size).sum::<i64>() as f64 / 1e6);
+            }
+        }
+    }
     if age > 0 {
         // What has no known date is kept: it could have been used a minute ago.
         items.retain(|j| j.used > 0 && now() / 1_000_000_000 - j.used >= age);

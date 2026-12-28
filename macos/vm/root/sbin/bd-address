@@ -1,0 +1,10 @@
+#!/bin/sh
+# udhcpc calls this with the address it got.
+[ "$1" = bound ] || [ "$1" = renew ] || exit 0
+ip addr replace "$ip/$mask" dev "$interface"
+[ -n "$router" ] && ip route replace default via "${router%% *}"
+echo "options timeout:1 attempts:5" > /etc/resolv.conf
+for d in $dns; do echo "nameserver $d" >> /etc/resolv.conf; done
+echo "${router%% *}" > /run/mac-address
+# macOS drops the first question while its side wakes up, so that one is asked now and not by a user.
+(for i in 1 2 3; do timeout 1 nslookup -type=a apple.com "${dns%% *}" && break; done) >/dev/null 2>&1 &

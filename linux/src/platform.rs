@@ -1,15 +1,19 @@
 //! What BetterDocker needs from Linux itself: sockets, the systemd service, installing, and facts about this computer.
-use crate::{Config, Res, install::Download, sock};
+use crate::{Config, Res, download::Download, guest, http::Body, service::Engine, sock};
+use hyper::{Request, Response, body::Incoming};
 use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
 };
 
 pub use crate::socket::{Listener, dial};
 
 /// What `bd engine status` says when there is no engine.
-pub const STOPPED: &str = "stopped (starts on the next command)";
+pub fn stopped() -> &'static str {
+    "stopped (starts on the next command)"
+}
 /// The window's program, inside the folder `window`.
 pub const WINDOW: &str = "BetterDocker";
 pub const TAR: &str = "tar";
@@ -218,3 +222,17 @@ fn give_back_memory() {
         });
     }
 }
+
+/// The service is about to answer. Inside the machine on a Mac, the Mac asks through a line of its own.
+pub fn serving(engine: &Arc<Engine>) -> Res<()> {
+    if guest::is_guest() { guest::listen(engine) } else { Ok(()) }
+}
+
+pub async fn before(engine: &Arc<Engine>, req: Request<Incoming>) -> Result<Response<Body>, Box<Request<Incoming>>> {
+    if guest::is_guest() && req.uri().path().starts_with("/_vm/") { Ok(guest::handle(engine, req).await) } else { Err(req.into()) }
+}
+
+pub async fn visit(talk: impl Future<Output = ()>) {
+    talk.await;
+}
+pub fn closing() {}

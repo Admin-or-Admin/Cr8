@@ -96,8 +96,10 @@ impl Netlink {
         self.ask(libc::RTM_DELLINK, 0, &[link(0, 0), name(libc::IFLA_IFNAME, device)])
     }
 
-    pub fn bridge(&self, device: &str) -> io::Result<()> {
-        self.ask(libc::RTM_NEWLINK, NEW, &[link(0, UP), name(libc::IFLA_IFNAME, device), nest(libc::IFLA_LINKINFO, &[name(1, "bridge")])])
+    /// With an address of its own. Otherwise Linux gives it one of its members', which changes when that one leaves,
+    /// and then every container on it talks to an address that is gone until it notices.
+    pub fn bridge(&self, device: &str, mac: [u8; 6]) -> io::Result<()> {
+        self.ask(libc::RTM_NEWLINK, NEW, &[link(0, UP), name(libc::IFLA_IFNAME, device), a(libc::IFLA_ADDRESS, &mac), nest(libc::IFLA_LINKINFO, &[name(1, "bridge")])])
     }
 
     /// A cable from a bridge here to a new network card `inside` of another network, where it still has to be switched on.

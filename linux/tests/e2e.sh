@@ -58,6 +58,8 @@ $bd import --change 'CMD ["sh","-c","trap exit TERM; sleep 1000 & wait"]' "$work
 run="$bd run --rm test:1"
 
 core() {
+  for i in 1 2 3 4 5 6 7 8; do $bd create --name race$i test:1 >/dev/null; $bd start race$i >/dev/null & sleep 0.0$i; timeout 10 $bd rm -f race$i >/dev/null 2>&1; done; wait $(jobs -p | grep -v "^$daemon$")
+  same "removing one that is just starting" "$($bd ps -aq --filter name=race)" ""
   run5() { local t=$(now); for i in 1 2 3 4 5; do $bd run --rm "$@" test:1 true; done; echo "$((($(now)-t)/5000000)) ms"; }
   echo "TIME container run: $(run5), without network: $(run5 --network none)"
   same "piped input" "$(head -c 300000 /dev/zero | $bd run --rm -i test:1 wc -c)" 300000
@@ -197,6 +199,9 @@ P
 }
 
 net() {
+  $bd run -d --name steady test:1 >/dev/null; router() { $bd exec steady sh -c 'ping -c1 -W1 $(ip route | awk "/default/ {print \$3}") >/dev/null; ip neigh | grep -o "lladdr [^ ]*"'; }
+  before=$(router); $bd run --rm test:1 true; $bd run --rm test:1 true
+  same "the router keeps its address when containers come and go" "$(router)" "$before"; $bd rm -f steady >/dev/null
   serve='while :; do printf "HTTP/1.0 200 OK\r\n\r\nhi" | nc -l -p 80 >/dev/null; done'
   $bd run -d --name web -p 8088:80 -p 127.0.0.1:0:80 test:1 sh -c "$serve" >/dev/null; until_ok curl -sf --max-time 2 http://127.0.0.1:8088/
   same "published port" "$(curl -sf --max-time 5 http://127.0.0.1:8088/)" hi

@@ -62,14 +62,19 @@ fn named(repo: &str, tag: &str) -> Api<Vec<String>> {
 }
 
 impl Native {
-    /// A new, empty place on the same disk as everything else.
+    /// A new, empty place next to the layers, because what is made there often becomes one.
     pub(super) fn scratch(&self) -> Res<Scratch> {
-        Ok(Scratch(self.root.join("downloads").join(new_id()?)))
+        Ok(Scratch(self.root.join("layers/work").join(new_id()?)))
+    }
+
+    /// A place for a file that is only needed for a moment.
+    fn passing(&self) -> Res<Scratch> {
+        Ok(Scratch(self.temp.join(new_id()?)))
     }
 
     /// Writes an upload to disk first, because unpacking is slow work for another thread.
     pub(super) async fn spool(&self, req: Request<Incoming>) -> Res<Scratch> {
-        let path = self.scratch()?;
+        let path = self.passing()?;
         let mut file = tokio::fs::File::create(&path.0).await?;
         let mut body = req.into_body();
         while let Some(frame) = body.frame().await {
@@ -329,7 +334,7 @@ impl Native {
             for i in list {
                 let config: Value = serde_json::from_reader(open(i["Config"].as_str().unwrap_or(""))?)?;
                 let (files, diffs) = (strings(&i["Layers"]), strings(&config["rootfs"]["diff_ids"]));
-                if config["os"] != OS || config["architecture"] != ARCH || files.len() != diffs.len() {
+                if config["os"] != OS || !runs(config["architecture"].as_str().unwrap_or("")) || files.len() != diffs.len() {
                     return Err(format!("this image is not made for {OS} on {ARCH}, or it is damaged").into());
                 }
                 let mut chains: Vec<String> = vec![];
@@ -400,7 +405,7 @@ impl Native {
             if !tell(json!({ "status": "Preparing", "progressDetail": {}, "id": label })) {
                 return Err("cancelled".into());
             }
-            let file = self.scratch()?;
+            let file = self.passing()?;
             let mut zip = flate2::write::GzEncoder::new(File::create(&file.0)?, flate2::Compression::fast());
             diffs.push(self.write_layer(l, &mut zip)?);
             zip.finish()?;
@@ -410,7 +415,7 @@ impl Native {
             layers.push(json!({ "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": digest, "size": size }));
         }
         config["rootfs"]["diff_ids"] = json!(diffs);
-        let file = self.scratch()?;
+        let file = self.passing()?;
         std::fs::write(&file.0, serde_json::to_vec(&config)?)?;
         let (digest, size, _) = reg.upload(&file.0)?;
         let manifest = json!({ "schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json", "config": { "mediaType": "application/vnd.oci.image.config.v1+json", "digest": digest, "size": size }, "layers": layers });

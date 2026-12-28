@@ -1,20 +1,51 @@
-//! macOS has no containers of its own, so an engine that already runs does the work.
-use crate::{Config, Res, http::*, platform, service::Engine, volumes};
-use hyper::{Method, Request, Response, StatusCode, Uri, body::Incoming};
-use serde_json::Value;
-use std::{sync::Arc, time::Duration};
+//! Our own engine, which lives in a small Linux machine because macOS has no containers of its own.
+//! Or an engine that already runs does the work, when the user chose that.
+use crate::{Config, Res, http::*, machine::{self, Machine}, platform, service::Engine, settings, volumes};
+use http_body_util::{BodyExt, Limited};
+use hyper::{Method, Request, Response, StatusCode, Uri, body::Incoming, header};
+use serde_json::{Value, json};
+use std::{sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst}}, time::Duration};
 
-pub const NO_ENGINE: &str = "no Docker engine is running. Start Docker Desktop, OrbStack or Colima first";
+pub const NO_ENGINE: &str = "no Docker engine is running. Start Docker Desktop, OrbStack or Colima, or use BetterDocker's own: bd settings engine own";
 
-/// The engine in use. It changes when the user stops one and starts another.
-pub type State = std::sync::Mutex<String>;
-
-pub fn state(cfg: &Config) -> State {
-    cfg.attach.clone().into()
+pub struct State {
+    /// The other engine in use. It changes when the user stops one and starts another.
+    found: std::sync::Mutex<String>,
+    own: tokio::sync::Mutex<Own>,
+    /// Why nobody can use the engine at the moment.
+    busy: std::sync::Mutex<Option<&'static str>>,
 }
 
+pub fn state(cfg: &Config) -> State {
+    State { found: if cfg.attach == "auto" { String::new() } else { cfg.attach.clone() }.into(), own: Own { cfg: cfg.clone(), machine: None }.into(), busy: Default::default() }
+}
+
+/// How many programs are connected, and whether one was since the last look.
+static VISITORS: AtomicUsize = AtomicUsize::new(0);
+static VISITS: AtomicBool = AtomicBool::new(false);
+
+#[derive(Default)]
+struct Own {
+    cfg: Config,
+    machine: Option<Arc<Machine>>,
+}
+
+/// A program that is connected to us keeps the machine awake.
+pub async fn visit(talk: impl Future<Output = ()>) {
+    VISITORS.fetch_add(1, SeqCst);
+    VISITS.store(true, SeqCst);
+    talk.await;
+    VISITORS.fetch_sub(1, SeqCst);
+}
+
+/// macOS: our own engine lives in a small Linux machine. Or an engine that already runs does the work.
 impl Engine {
     pub async fn running(&self) -> bool {
+        let own = self.state.own.lock().await;
+        if own.cfg.attach.is_empty() {
+            return own.machine.as_ref().is_some_and(|m| m.running());
+        }
+        drop(own);
         self.ensure().await.is_ok()
     }
 
@@ -22,8 +53,34 @@ impl Engine {
         self.call(Method::GET, "/_ping", Value::Null).await.map(drop)
     }
 
+    /// Our own machine, started if needed. None: the user chose another engine.
+    pub async fn machine(&self) -> Res<Option<Arc<Machine>>> {
+        if let Some(what) = *self.state.busy.lock().unwrap() {
+            return Err(what.into());
+        }
+        let mut own = self.state.own.lock().await;
+        if !own.cfg.attach.is_empty() {
+            return Ok(None);
+        }
+        if let Some(m) = own.machine.as_ref().filter(|m| m.running()) {
+            return Ok(Some(m.clone()));
+        }
+        own.machine = None;
+        let m = Machine::start(&own.cfg).await?;
+        let disk = Some(own.cfg.data_root.join(machine::DISK));
+        if own.cfg.made_at != disk {
+            own.cfg.made_at = disk;
+            settings::save(&own.cfg)?;
+        }
+        own.machine = Some(m.clone());
+        Ok(Some(m))
+    }
+
     pub async fn dial(&self) -> Res<Box<dyn Io>> {
-        let known = self.state.lock().unwrap().clone();
+        if let Some(m) = self.machine().await? {
+            return Ok(Box::new(m.dial().await?));
+        }
+        let known = self.state.found.lock().unwrap().clone();
         if !known.is_empty()
             && let Ok(io) = platform::dial(&known).await
         {
@@ -31,15 +88,145 @@ impl Engine {
         }
         let engine = find_engine().await.ok_or(NO_ENGINE)?;
         let io = platform::dial(&engine).await?;
-        *self.state.lock().unwrap() = engine;
+        *self.state.found.lock().unwrap() = engine;
         Ok(Box::new(io))
     }
 
-    pub async fn stop(&self) {}
+    /// Stops the machine while nobody needs it: no container runs, and no program is connected.
+    pub async fn doze(self: Arc<Self>) {
+        let mut idle = std::time::Instant::now();
+        loop {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let mut own = self.state.own.lock().await; // whoever comes meanwhile waits, and then starts it again
+            let minutes = machine::sleep_after(&own.cfg);
+            let Some(m) = own.machine.clone().filter(|m| m.running() && minutes > 0) else {
+                idle = std::time::Instant::now();
+                continue;
+            };
+            let busy = VISITS.swap(false, SeqCst) || VISITORS.load(SeqCst) > 0 || m.call(Method::GET, "/containers/json").await.map_or(true, |l| l != json!([]));
+            if busy {
+                idle = std::time::Instant::now();
+            } else if idle.elapsed() >= Duration::from_secs(u64::from(minutes) * 60) {
+                own.machine = None;
+                m.stop().await;
+            }
+        }
+    }
 
-    /// The engine is never our own here.
-    pub fn attached(&self) -> bool {
-        true
+    pub async fn stop(&self) {
+        let machine = self.state.own.lock().await.machine.take();
+        if let Some(m) = machine {
+            m.stop().await;
+        }
+    }
+
+    pub async fn settings(&self) -> Config {
+        self.state.own.lock().await.cfg.clone()
+    }
+
+    /// Changes one setting. The machine stops for it and starts again with the next command.
+    pub async fn change(self: &Arc<Self>, name: &str, value: &str) -> Res<()> {
+        // In a task of its own, so that closing the window or pressing Ctrl+C does not stop a move halfway.
+        let (e, name, value) = (self.clone(), name.to_owned(), value.to_owned());
+        tokio::spawn(async move {
+            let mut own = e.state.own.lock().await;
+            let old = own.cfg.clone();
+            let moves = name == "storage";
+            // What cannot work is refused before anything stops for it.
+            if moves {
+                machine::can_move(&old.data_root, std::path::Path::new(&value))?;
+            } else {
+                settings::change(&old, &name, &value)?;
+            }
+            *e.state.busy.lock().unwrap() = Some(if moves { "BetterDocker is moving its storage. Please wait" } else { "BetterDocker is changing its settings. Please wait" });
+            if let Some(m) = own.machine.take() {
+                m.stop().await;
+            }
+            let from = old.data_root.clone();
+            let new = tokio::task::spawn_blocking(move || settings::change(&old, &name, &value)).await;
+            *e.state.busy.lock().unwrap() = None;
+            let new = new??;
+            settings::save(&new)?;
+            *e.state.found.lock().unwrap() = if new.attach == "auto" { String::new() } else { new.attach.clone() };
+            let moved = moves && new.data_root != from;
+            own.cfg = new;
+            drop(own);
+            e.ensure().await?;
+            // Only now, when the engine runs from the new place, may the old copy go.
+            if moved {
+                machine::forget_disk(&from);
+            }
+            Ok(())
+        })
+        .await?
+    }
+
+    /// What our own machine needs to know or do around a request. The rest passes through unchanged.
+    pub async fn pass_machine(&self, m: Arc<Machine>, req: Request<Incoming>, path: &str) -> Res<Response<Body>> {
+        let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && !p.starts_with("v1.")).collect();
+        let method = req.method().clone();
+        let starts = method == Method::POST && matches!(parts[..], ["containers", _, "start" | "restart"] | ["_bd", "containers", _, "edit"]);
+        let deletes = method == Method::DELETE || parts.last() == Some(&"prune") || path == "/_bd/junk" && method == Method::POST;
+        if let (true, ["containers", id, _]) = (starts, &parts[..])
+            && let Err(e) = m.ports_free(id).await
+        {
+            // As when a start fails: one that was made with --rm does not stay.
+            if m.call(Method::GET, &format!("/containers/{id}/json")).await.is_ok_and(|c| c["HostConfig"]["AutoRemove"] == true && c["State"]["Status"] == "created") {
+                let _ = m.call(Method::DELETE, &format!("/containers/{id}")).await;
+            }
+            return Err(e);
+        }
+        let (mut head, body) = req.into_parts();
+        let body = if method == Method::POST && parts == ["containers", "create"] {
+            let raw = Limited::new(body, 16 << 20).collect().await?.to_bytes();
+            let raw = match serde_json::from_slice::<Value>(&raw) {
+                Ok(mut v) => {
+                    machine::translate(&mut v, &machine::folders(&self.settings().await))?;
+                    v.to_string().into()
+                }
+                Err(_) => raw,
+            };
+            head.headers.remove(header::TRANSFER_ENCODING);
+            head.headers.insert(header::CONTENT_LENGTH, raw.len().into());
+            full(raw)
+        } else {
+            stream(body)
+        };
+        let answer = forward(m.dial().await?, Request::from_parts(head, body)).await?;
+        if starts {
+            m.publish().await?; // so that a port answers as soon as the command returns
+        }
+        if deletes {
+            m.deleted();
+        }
+        Ok(answer)
+    }
+
+    /// Whether the engine is not our own.
+    pub async fn attached(&self) -> bool {
+        !self.state.own.lock().await.cfg.attach.is_empty()
+    }
+
+    /// Answers what our own machine or its settings are asked. Gives back what is about the engine itself or for another engine.
+    pub async fn before(self: &Arc<Self>, req: Request<Incoming>) -> Result<Response<Body>, Box<Request<Incoming>>> {
+        let path = req.uri().path().to_owned();
+        if path == "/_bd/quit" && req.method() == Method::POST {
+            // SAFETY: plain call; the service ends as when the system asks it to.
+            unsafe { libc::raise(libc::SIGTERM) };
+            return Ok(reply(&json!("ok")));
+        }
+        if path == "/_bd/settings" {
+            return Ok(settings::handle(self, req).await.map_or_else(|e| fail(StatusCode::CONFLICT, e), |v| reply(&v)));
+        }
+        if path.starts_with("/_bd/engine/") {
+            return Err(req.into());
+        }
+        // The service in the machine knows the rest as well, and is next to the data.
+        match self.machine().await {
+            Ok(Some(m)) => Ok(self.pass_machine(m, req, &path).await.unwrap_or_else(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))),
+            Ok(None) => Err(req.into()),
+            Err(e) => Ok(fail(StatusCode::BAD_GATEWAY, e)),
+        }
     }
 
     /// The data is inside the engine's virtual machine, so it is copied.

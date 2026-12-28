@@ -3,6 +3,8 @@
 #![recursion_limit = "256"] // for one large json!
 #[path = "../../shared/app.rs"]
 mod app;
+#[path = "../../shared/download.rs"]
+mod download;
 #[path = "../../shared/backend.rs"]
 mod backend;
 #[path = "../../shared/cli.rs"]
@@ -15,14 +17,16 @@ mod insight;
 mod install;
 #[path = "../../shared/mcp.rs"]
 mod mcp;
+#[path = "../../shared/secrets.rs"]
+mod secrets;
 #[path = "../../shared/service.rs"]
 mod service;
 #[path = "../../shared/socket.rs"]
 mod socket;
 
 mod engine;
+mod guest;
 mod platform;
-mod secrets;
 
 use app::*;
 use std::process::ExitCode;
@@ -42,16 +46,5 @@ async fn command(args: &[String]) -> Res<u8> {
     if let Some(code) = cli::own(args).await {
         return code;
     }
-    let builds = args[0] == "build" || args.len() > 1 && ["image", "builder"].contains(&args[0].as_str()) && args[1] == "build";
-    // An engine that is not ours builds with BuildKit, which has its own way for secrets.
-    if builds
-        && load_config(&[]).attach.is_empty()
-        && let (rest, Some(header)) = secrets::hand_over(args).await?
-    {
-        let mut command = docker_command(&rest);
-        let more = std::env::var("DOCKER_CUSTOM_HEADERS").map(|h| format!("{h},{header}")).unwrap_or(header);
-        command.env("DOCKER_CUSTOM_HEADERS", more);
-        return docker(command).await;
-    }
-    docker(docker_command(args)).await
+    docker(secrets::docker_command(args).await?).await
 }

@@ -3,7 +3,7 @@ name: release macos
 on:
   push:
     branches: [main]
-    paths: ["macos/**", "shared/**", "window/**", ".github/workflows/release-macos.yml", "!**.md"]
+    paths: ["macos/**", "linux/**", "shared/**", "window/**", ".github/workflows/release-macos.yml", "!**.md"]
   workflow_dispatch:
 permissions:
   contents: write
@@ -12,8 +12,18 @@ env:
 concurrency: release-macos # one after the other, so that each gets its own number
 
 jobs:
-  release:
+  machine: # the Linux that runs the containers, with the engine from `linux`
     if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - run: macos/vm/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: machine
+          path: macos/target/release/vm
+  release:
+    needs: machine
     runs-on: macos-latest
     defaults:
       run:
@@ -47,6 +57,10 @@ jobs:
           cmake -S window -B macos/target/window
           cmake --build macos/target/window --config Release --parallel
           ctest --test-dir macos/target/window -C Release --output-on-failure
+      - uses: actions/download-artifact@v4
+        with:
+          name: machine
+          path: macos/target/release/vm
       - name: Pack
         run: |
           name=betterdocker-$VERSION-macos-arm64
@@ -54,8 +68,9 @@ jobs:
           macdeployqt "$app"
           codesign --force --deep --sign - "$app"
           codesign --verify --deep --strict "$app"
+          codesign --force --sign - --entitlements macos/src/entitlements.plist macos/target/release/bd # may run virtual machines
           mkdir "$name"
-          cp -R macos/target/release/bd macos/target/release/window window/qt-license LICENSE README.md "$name"
+          cp -R macos/target/release/bd macos/target/release/vm macos/target/release/window window/qt-license LICENSE README.md "$name"
           tar -czf "$name.tar.gz" "$name"
           echo "FILE=$name.tar.gz" >>"$GITHUB_ENV"
       - name: Publish

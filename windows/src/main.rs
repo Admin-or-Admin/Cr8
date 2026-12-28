@@ -3,6 +3,8 @@
 #![recursion_limit = "256"] // for one large json!
 #[path = "../../shared/app.rs"]
 mod app;
+#[path = "../../shared/download.rs"]
+mod download;
 #[path = "../../shared/backend.rs"]
 mod backend;
 #[path = "../../shared/http.rs"]

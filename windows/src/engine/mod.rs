@@ -188,6 +188,13 @@ impl Container {
     fn running(&self) -> bool {
         self.meta.lock().unwrap().running
     }
+    /// Lets a start or an end that is under way finish. `busy` stays taken for as long as the container runs,
+    /// so whoever stops or removes one that is just starting must not wait for that.
+    async fn settled(&self) {
+        while if self.running() { self.run.lock().unwrap().is_none() } else { self.busy.try_lock().is_err() } {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
     fn tty(&self) -> bool {
         self.meta.lock().unwrap().config["Tty"] == true
     }
@@ -210,6 +217,8 @@ struct Exec {
 
 pub struct Native {
     root: PathBuf,
+    /// For files that are only needed while something is downloaded or sent.
+    temp: PathBuf,
     containers: Mutex<Vec<Arc<Container>>>,
     images: Mutex<Vec<Image>>,
     execs: Mutex<HashMap<String, Arc<Exec>>>,
@@ -225,7 +234,7 @@ fn new_id() -> Res<String> {
 }
 
 impl Native {
-    pub fn open(root: PathBuf) -> Res<Arc<Self>> {
+    pub fn open(root: PathBuf, temp: Option<PathBuf>) -> Res<Arc<Self>> {
         // Loading these first gives a readable error instead of a crash on the first call.
         for dll in ["vmcompute.dll", "computecore.dll", "computenetwork.dll"] {
             if !platform::system_library_exists(dll) {
@@ -236,7 +245,16 @@ impl Native {
         for d in ["layers", "containers", "volumes", "downloads"] {
             std::fs::create_dir_all(root.join(d))?;
         }
-        for f in std::fs::read_dir(root.join("downloads"))?.flatten() {
+        // A folder of our own in there, because what is left in it gets deleted.
+        let temp = match temp {
+            Some(t) => {
+                let t = t.join("betterdocker-temp");
+                std::fs::create_dir_all(&t).map_err(|e| format!("the folder for temporary files, {}: {e}", t.display()))?;
+                t
+            }
+            None => root.join("downloads"),
+        };
+        for f in std::fs::read_dir(root.join("downloads"))?.chain(std::fs::read_dir(&temp)?).flatten() {
             let _ = std::fs::remove_file(f.path());
         }
         let read = |p: PathBuf| std::fs::read(p).ok();
@@ -259,7 +277,7 @@ impl Native {
             }
         }
         containers.sort_by_key(|c| c.meta.lock().unwrap().created);
-        let n = Arc::new(Native { root, containers: Mutex::new(containers), images: Mutex::new(images), execs: Default::default(), past: Default::default(), events: broadcast::channel(256).0, pulling: Default::default(), closing: AtomicBool::new(false) });
+        let n = Arc::new(Native { root, temp, containers: Mutex::new(containers), images: Mutex::new(images), execs: Default::default(), past: Default::default(), events: broadcast::channel(256).0, pulling: Default::default(), closing: AtomicBool::new(false) });
         for c in n.list() {
             let was_running = c.running();
             if was_running {
@@ -455,7 +473,7 @@ impl Native {
         let download = |i: usize| -> Res<std::fs::File> {
             let (l, label) = (&layers[i], short(&layers[i]));
             let total = l["size"].as_u64().unwrap_or(0);
-            let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(self.root.join("downloads").join(&chains[i]))?;
+            let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(self.temp.join(&chains[i]))?;
             let mut last = Instant::now();
             reg.clone().layer(l, &mut f, |done| {
                 if last.elapsed() < Duration::from_millis(100) && done != total {
@@ -479,7 +497,7 @@ impl Native {
                 last = Instant::now();
                 tell(json!({ "status": "Extracting", "progressDetail": { "current": done, "total": total }, "progress": bar(done, total), "id": label })) && !stop.load(SeqCst)
             });
-            let _ = std::fs::remove_file(self.root.join("downloads").join(&chains[i]));
+            let _ = std::fs::remove_file(self.temp.join(&chains[i]));
             if size.is_err() {
                 let _ = layer::remove_tree(&dir);
             }
@@ -1082,6 +1100,8 @@ impl Native {
     }
 
     async fn stop(self: &Arc<Self>, c: &Arc<Container>, seconds: u64) -> Api<()> {
+        c.change(|m| m.stopped = true); // also ends the wait before a restart
+        c.settled().await;
         c.change(|m| m.stopped = true);
         if !c.running() {
             return Err(Fail(StatusCode::NOT_MODIFIED, String::new()));
@@ -1140,6 +1160,7 @@ impl Native {
     }
 
     async fn remove(self: &Arc<Self>, c: &Arc<Container>, force: bool) -> Api<()> {
+        c.settled().await;
         if c.running() {
             if !force {
                 return Err(conflict(format!("cannot remove container \"{}\": container is running: stop the container before removing or force remove", c.meta().name)));

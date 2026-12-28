@@ -526,23 +526,30 @@ impl Native {
         steps.values().filter(|k| seen.insert(&k.layer)).map(|k| json!({ "ID": k.layer[..25], "Type": "regular", "Description": k.step, "InUse": false, "Shared": images.contains(&k.layer), "Size": self.layer_size(&k.layer), "CreatedAt": stamp(k.created), "LastUsedAt": stamp(k.used), "UsageCount": 1 })).collect()
     }
 
-    pub(super) async fn cache_prune(&self) -> Api<Value> {
+    pub(super) async fn cache_prune(&self, until: i64) -> Api<Value> {
         let _one = self.pulling.lock().await;
         if self.cache.running.load(SeqCst) > 0 {
             return Err(conflict("a build is running and needs the build cache"));
         }
         let old: Vec<String> = self.cached_layers();
-        self.cache.steps.lock().unwrap().clear();
-        save(&self.cache.file, &json!({}))?;
+        let empty = {
+            let mut steps = self.cache.steps.lock().unwrap();
+            steps.retain(|_, k| k.used >= until);
+            save(&self.cache.file, &json!(&*steps))?;
+            steps.is_empty()
+        };
         let (used, mut freed, mut gone) = (self.layers_in_use(), 0, vec![]);
         for l in old.into_iter().collect::<HashSet<_>>().into_iter().filter(|l| !used.contains(l)) {
             freed += self.layer_size(&l);
             self.delete_layer(&l).await?;
             gone.push(l);
         }
+        // What RUN --mount=type=cache keeps has no date of its own. It goes when no build is left that could want it.
         let folder = self.root.join("build-cache");
-        freed += api::folder_size(&folder);
-        blocking(move || layer::remove_tree(&folder)).await?;
+        if empty && folder.exists() {
+            freed += api::folder_size(&folder);
+            blocking(move || layer::remove_tree(&folder)).await?;
+        }
         Ok(json!({ "CachesDeleted": gone, "SpaceReclaimed": freed }))
     }
 
@@ -708,7 +715,7 @@ impl Native {
         let r = Ref::parse(name)?;
         let hub = "https://index.docker.io/v1/";
         let login = wish.logins.get(if r.host == "docker.io" { hub } else { &r.host }).map(api::login).transpose().map_err(|e| e.1)?.unwrap_or_default();
-        self.pull(r, login, tx.clone()).await?;
+        self.pull(r, login, None, tx.clone()).await?;
         Ok(self.image(name).map_err(|e| e.1)?)
     }
 

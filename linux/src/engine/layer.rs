@@ -26,6 +26,7 @@ fn base(layers: &Path) -> PathBuf {
 
 pub fn prepare(root: &Path) -> Res<()> {
     let base = base(&root.join("layers"));
+    std::fs::create_dir_all(root.join("layers/work"))?;
     for d in ["proc", "sys", "dev", "etc", "tmp"] {
         std::fs::create_dir_all(base.join(d))?;
     }
