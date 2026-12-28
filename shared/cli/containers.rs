@@ -1086,11 +1086,11 @@ mod tests {
 
     #[test]
     fn run_options() {
-        let b = run("-dit --rm -p80 -p 127.0.0.1:8080:80/udp -e A=b=c -v /x:/y:ro -m 64m --name=n --restart on-failure:3 --ulimit nofile=1:2 --network a --network-alias z img:1 sh -c -x").unwrap();
+        let b = run("-dit --rm -p80 -p 127.0.0.1:8080:80/udp -e A=b=c -v vol:/y:ro -m 64m --name=n --restart on-failure:3 --ulimit nofile=1:2 --network a --network-alias z img:1 sh -c -x").unwrap();
         assert_eq!((b.detach, b.name.as_str(), &b.body["Cmd"], &b.body["Image"]), (true, "n", &json!(["sh", "-c", "-x"]), &json!("img:1")));
         let h = &b.body["HostConfig"];
         assert_eq!(h["PortBindings"], json!({ "80/tcp": [{ "HostIp": "", "HostPort": "" }], "80/udp": [{ "HostIp": "127.0.0.1", "HostPort": "8080" }] }));
-        assert_eq!((&h["Memory"], &h["Binds"], &h["RestartPolicy"]["MaximumRetryCount"], &h["AutoRemove"]), (&json!(64 << 20), &json!(["/x:/y:ro"]), &json!(3), &json!(true)));
+        assert_eq!((&h["Memory"], &h["Binds"], &h["RestartPolicy"]["MaximumRetryCount"], &h["AutoRemove"]), (&json!(64 << 20), &json!(["vol:/y:ro"]), &json!(3), &json!(true)));
         assert_eq!((&b.body["OpenStdin"], &b.body["AttachStdin"], &b.body["Env"]), (&json!(true), &json!(false), &json!(["A=b=c"])));
         assert_eq!((&h["Ulimits"], &b.body["NetworkingConfig"]), (&json!([{ "Name": "nofile", "Soft": 1, "Hard": 2 }]), &json!({ "EndpointsConfig": { "a": { "Aliases": ["z"] } } })));
         for wrong in ["-it", "-v", "-m lots img", "-x img", "-p 0 img", "-p a:b img", "-p 1-2:1-3 img", "--restart sometimes img", "--ulimit x img", "--mount type=bind,dst=/x img"] {

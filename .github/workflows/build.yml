@@ -72,6 +72,11 @@ jobs:
           cmake -S window -B $build
           cmake --build $build --config Release --parallel --target window-test
           ctest --test-dir $build -C Release --output-on-failure
+      - name: Windows engine, with real containers
+        if: matrix.system == 'windows'
+        run: |
+          (cd windows && cargo build)
+          CR8_BIN=$PWD/windows/target/debug/cr8.exe NANO=ltsc$(powershell -c "(Get-CimInstance Win32_OperatingSystem).Caption" | grep -oE '20[0-9]{2}') bash windows/tests/e2e.sh "$RUNNER_TEMP/engine"
       - name: Linux engine, with real containers
         if: matrix.system == 'linux'
         run: |

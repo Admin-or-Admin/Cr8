@@ -139,12 +139,12 @@ fn unit(mut n: f64, step: f64, units: [&str; 5], digits: i32) -> String {
 
 /// 1234567 as "1.23MB".
 pub fn size(n: f64) -> String {
-    unit(n, 1000.0, ["B", "kB", "MB", "GB", "TB"], 3)
+    unit(n + 0.0, 1000.0, ["B", "kB", "MB", "GB", "TB"], 3) // the sum of nothing is -0
 }
 
 /// 1048576 as "1MiB".
 pub fn binary(n: f64) -> String {
-    unit(n, 1024.0, ["B", "KiB", "MiB", "GiB", "TiB"], 4)
+    unit(n + 0.0, 1024.0, ["B", "KiB", "MiB", "GiB", "TiB"], 4)
 }
 
 /// "64m", "1.5g" and friends in bytes.
@@ -251,7 +251,7 @@ mod tests {
 
     #[test]
     fn sizes() {
-        assert_eq!([size(0.0), size(999.0), size(1_234_567.0), size(775e6), size(10e9)], ["0B", "999B", "1.23MB", "775MB", "10GB"]);
+        assert_eq!([size(-0.0), size(999.0), size(1_234_567.0), size(775e6), size(10e9)], ["0B", "999B", "1.23MB", "775MB", "10GB"]);
         assert_eq!([binary(1048576.0), binary(97.5 * 1048576.0), binary(3.824 * 1073741824.0)], ["1MiB", "97.5MiB", "3.824GiB"]);
         assert_eq!(date(0), "1970-01-01 00:00:00 +0000 UTC");
     }

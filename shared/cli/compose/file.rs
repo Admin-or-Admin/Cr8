@@ -824,7 +824,7 @@ mod tests {
         assert_eq!(p.choose(&["tool".into()], true).unwrap(), ["db", "web", "tool"]);
         assert!(p.choose(&["nope".into()], true).is_err());
         assert_eq!(load(&wish(&["dev"]), true).unwrap().services.len(), 4);
-        for (wrong, why) in [("services: {a: {image: x, depends_on: [b]}, b: {image: x, depends_on: [a]}}", "circle"), ("services: {a: {image: x, depends_on: [z]}}", "z"), ("services: {a: {image: x, volumes: ['v:/v']}}", "volumes"), ("services: {a: {}}", "image"), ("servces: {}", "servces"), ("services: {a: {image: '${NOPE_X:?set}'}}", "set")] {
+        for (wrong, why) in [("services: {a: {image: x, depends_on: [b]}, b: {image: x, depends_on: [a]}}", "circle"), ("services: {a: {image: x, depends_on: [z]}}", "z"), ("services: {a: {image: x, volumes: ['data:/v']}}", "volumes"), ("services: {a: {}}", "image"), ("servces: {}", "servces"), ("services: {a: {image: '${NOPE_X:?set}'}}", "set")] {
             write("bad.yaml", wrong);
             let e = load(&Wish { files: vec![dir.join("bad.yaml").to_string_lossy().into_owned()], ..Default::default() }, true).err().unwrap().to_string();
             assert!(e.contains(why), "{wrong}: {e}");
