@@ -78,7 +78,7 @@ jobs:
           codesign --verify --deep --strict "$app"
           codesign --force --sign - --entitlements macos/src/entitlements.plist macos/target/release/cr8 # may run virtual machines
           mkdir "$name"
-          cp -R macos/target/release/cr8 macos/target/release/vm macos/target/release/window window/qt-license LICENSE README.md "$name"
+          cp -R macos/target/release/cr8 macos/target/release/vm macos/target/release/window window/qt-license LICENSE TRADEMARK.md README.md "$name"
           tar -czf "$name.tar.gz" "$name"
           echo "FILE=$name.tar.gz" >>"$GITHUB_ENV"
       - name: Publish
