@@ -139,7 +139,7 @@ struct Run {
 }
 
 /// "64m" and friends in bytes.
-fn bytes(s: &str) -> Option<u64> {
+pub fn bytes(s: &str) -> Option<u64> {
     let s = s.to_lowercase();
     let s = s.trim_end_matches('b');
     let at = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());

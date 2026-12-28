@@ -208,7 +208,8 @@ impl Nets {
         let b = net.bridge();
         let link = Netlink::open()?;
         let _ = link.delete(&b);
-        at(link.bridge(&b), "creating the network's bridge")?;
+        let [w, x, y, z] = net.gateway.octets();
+        at(link.bridge(&b, [2, 0xbd, w, x, y, z]), "creating the network's bridge")?;
         at(link.address(netlink::index(&b)?, net.gateway, net.prefix), "giving the bridge its address")?;
         up.insert(net.id.clone());
         drop(up);
@@ -413,13 +414,15 @@ impl Native {
         let mut hosts = String::from("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\nff02::1\tip6-allnodes\nff02::2\tip6-allrouters\n");
         // How a container reaches this computer. Empty: it cannot.
         let gateway = address.map_or("127.0.0.1", |a| a.nets.values().filter_map(|e| e["Gateway"].as_str()).find(|g| !g.is_empty()).unwrap_or(""));
+        // Inside the machine on a Mac, "this computer" means the Mac.
+        let mac = if crate::guest::is_guest() { std::fs::read_to_string("/run/mac-address").unwrap_or_default().trim().to_owned() } else { String::new() };
         let mut extra = strings(&m.host["ExtraHosts"]);
         if !extra.iter().any(|h| h.starts_with("host.docker.internal")) {
             extra.push("host.docker.internal:host-gateway".into());
         }
         for h in extra {
             if let Some((name, ip)) = h.split_once([':', '=']) {
-                let ip = if ip == "host-gateway" { gateway } else { ip.trim_matches(['[', ']']) };
+                let ip = if ip == "host-gateway" { crate::first(if gateway.is_empty() { "" } else { &mac }, gateway) } else { ip.trim_matches(['[', ']']) };
                 if !ip.is_empty() {
                     hosts += &format!("{ip}\t{name}\n");
                 }

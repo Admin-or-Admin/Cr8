@@ -195,6 +195,13 @@ impl Container {
     fn running(&self) -> bool {
         self.meta.lock().unwrap().running
     }
+    /// Lets a start or an end that is under way finish. `busy` stays taken for as long as the container runs,
+    /// so whoever stops or removes one that is just starting must not wait for that.
+    async fn settled(&self) {
+        while if self.running() { self.run.lock().unwrap().is_none() } else { self.busy.try_lock().is_err() } {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
     fn tty(&self) -> bool {
         self.meta.lock().unwrap().config["Tty"] == true
     }
@@ -217,6 +224,8 @@ struct Exec {
 
 pub struct Native {
     root: PathBuf,
+    /// For files that are only needed while something is downloaded or sent.
+    temp: PathBuf,
     containers: Mutex<Vec<Arc<Container>>>,
     images: Mutex<Vec<Image>>,
     execs: Mutex<HashMap<String, Arc<Exec>>>,
@@ -234,14 +243,33 @@ fn new_id() -> Res<String> {
 }
 
 impl Native {
-    pub fn open(root: PathBuf) -> Res<Arc<Self>> {
+    pub fn open(root: PathBuf, temp: Option<PathBuf>) -> Res<Arc<Self>> {
         setup::prepare(&root)?;
         // Loading these first gives a readable error instead of a crash on the first call.
         for d in ["layers", "containers", "volumes", "downloads"] {
             std::fs::create_dir_all(root.join(d))?;
         }
-        for f in std::fs::read_dir(root.join("downloads"))?.flatten() {
-            let _ = std::fs::remove_file(f.path());
+        // A folder of our own in there, because what is left in it gets deleted.
+        let temp = match temp {
+            Some(t) => {
+                let t = t.join("betterdocker-temp");
+                std::fs::create_dir_all(&t).map_err(|e| format!("the folder for temporary files, {}: {e}", t.display()))?;
+                std::fs::set_permissions(&t, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+                t
+            }
+            None => root.join("downloads"),
+        };
+        // What a crash in the middle of a download or build left behind.
+        let work = std::fs::read_dir(root.join("layers/work")).into_iter().flatten();
+        for f in std::fs::read_dir(root.join("downloads"))?.chain(std::fs::read_dir(&temp)?).chain(work).flatten() {
+            let path = f.path();
+            if path.is_dir() {
+                layer::unmount(&path);
+                layer::unmount(&path.join("disk"));
+                let _ = layer::remove_tree(&path);
+            } else {
+                let _ = std::fs::remove_file(path);
+            }
         }
         let read = |p: PathBuf| std::fs::read(p).ok();
         let images = match read(root.join("images.json")) {
@@ -263,7 +291,10 @@ impl Native {
         }
         containers.sort_by_key(|c| c.meta.lock().unwrap().created);
         let nets = net::Nets::open(&root)?;
-        let n = Arc::new(Native { nets, cache: build::Cache::open(&root), root, containers: Mutex::new(containers), images: Mutex::new(images), execs: Default::default(), past: Default::default(), events: broadcast::channel(256).0, pulling: Default::default(), closing: AtomicBool::new(false) });
+        let n = Arc::new(Native { nets, cache: build::Cache::open(&root), root, temp, containers: Mutex::new(containers), images: Mutex::new(images), execs: Default::default(), past: Default::default(), events: broadcast::channel(256).0, pulling: Default::default(), closing: AtomicBool::new(false) });
+        if n.root.join("images.json").exists() {
+            n.forget_strays();
+        }
         for c in n.list() {
             let was_running = c.running();
             if was_running {
@@ -383,31 +414,35 @@ impl Native {
     }
 
     /// Downloads an image. Everything reported to `say` is shown by the docker CLI and the window.
-    async fn pull(self: &Arc<Self>, name: Ref, login: String, say: mpsc::Sender<Bytes>) -> Res<()> {
+    async fn pull(self: &Arc<Self>, name: Ref, login: String, arch: Option<&'static str>, say: mpsc::Sender<Bytes>) -> Res<()> {
         let _one = self.pulling.lock().await;
         let n = self.clone();
-        blocking(move || n.pull_now(&name, login, &say)).await
+        blocking(move || n.pull_now(&name, login, arch, &say)).await
     }
 
-    fn pull_now(&self, name: &Ref, login: String, say: &mpsc::Sender<Bytes>) -> Res<()> {
+    fn pull_now(&self, name: &Ref, login: String, arch: Option<&'static str>, say: &mpsc::Sender<Bytes>) -> Res<()> {
         let tell = |v: Value| say.blocking_send(Bytes::from(format!("{v}\r\n"))).is_ok();
         tell(json!({ "status": format!("Pulling from {}", name.repo), "id": name.tag }));
         let mut reg = Registry::new(name, login);
         let (mut manifest, digest) = reg.manifest(&name.tag)?;
         let have = |chain: &String| self.root.join("layers").join(format!("{chain}.json")).exists();
-        let same = |i: &&Image| i.digests.iter().any(|d| d.ends_with(&format!("@{digest}"))) && i.layers.iter().all(have);
+        // One name can stand for images for several processors. Without a wish, ours is best, if there is one.
+        let ours = manifest["manifests"].as_array().is_none_or(|l| l.iter().any(|m| m["platform"]["architecture"] == ARCH));
+        let arch = arch.unwrap_or(if ours || !runs("amd64") { ARCH } else { "amd64" });
+        let right = |i: &Image| manifest["manifests"].is_null() || i.config["architecture"] == arch;
+        let same = |i: &&Image| right(i) && i.digests.iter().any(|d| d.ends_with(&format!("@{digest}"))) && i.layers.iter().all(have);
         let known = self.images.lock().unwrap().iter().find(same).cloned();
         if let Some(i) = known {
             // The digest stands for everything below it, so there is nothing more to ask.
             return self.pulled(name, &digest, i, true, &tell);
         }
         if let Some(list) = manifest["manifests"].as_array() {
-            let best = choose(list, ARCH)?;
+                let best = choose(list, arch)?;
             manifest = reg.manifest(&best)?.0;
         }
         let id = manifest["config"]["digest"].as_str().ok_or("this image has no configuration")?.to_owned();
         let config = reg.config(&id)?;
-        if config["os"] != OS || config["architecture"] != ARCH {
+        if config["os"] != OS || !runs(config["architecture"].as_str().unwrap_or("")) {
             return Err(format!("{} is made for {} on {}, and this engine only runs images for {OS} on {ARCH}", name.full(), config["os"].as_str().unwrap_or("another system"), config["architecture"].as_str().unwrap_or("another processor")).into());
         }
         let layers = manifest["layers"].as_array().ok_or("this image has no layers")?.clone();
@@ -425,7 +460,7 @@ impl Native {
         let download = |i: usize| -> Res<std::fs::File> {
             let (l, label) = (&layers[i], short(&layers[i]));
             let total = l["size"].as_u64().unwrap_or(0);
-            let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(self.root.join("downloads").join(&chains[i]))?;
+            let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(self.temp.join(&chains[i]))?;
             let mut last = Instant::now();
             reg.clone().layer(l, &mut f, |done| {
                 if last.elapsed() < Duration::from_millis(100) && done != total {
@@ -449,7 +484,7 @@ impl Native {
                 last = Instant::now();
                 tell(json!({ "status": "Extracting", "progressDetail": { "current": done, "total": total }, "progress": bar(done, total), "id": label })) && !stop.load(SeqCst)
             });
-            let _ = std::fs::remove_file(self.root.join("downloads").join(&chains[i]));
+            let _ = std::fs::remove_file(self.temp.join(&chains[i]));
             if size.is_err() {
                 let _ = layer::remove_tree(&dir);
             }
@@ -540,6 +575,20 @@ impl Native {
         let mut used: HashSet<String> = self.images.lock().unwrap().iter().flat_map(|i| i.layers.clone()).collect();
         used.extend(self.cached_layers());
         used
+    }
+
+    /// Deletes layers that belong to nothing: from a download that was cut off, or a deletion that was.
+    fn forget_strays(&self) {
+        let mut used = self.layers_in_use();
+        used.extend(self.list().iter().flat_map(|c| c.meta().layers));
+        for f in std::fs::read_dir(self.root.join("layers")).into_iter().flatten().flatten() {
+            let (path, name) = (f.path(), f.file_name().to_string_lossy().into_owned());
+            let chain = name.strip_suffix(".json").unwrap_or(&name);
+            // Only what looks like one of ours: 64 hexadecimal digits.
+            if chain.len() == 64 && chain.bytes().all(|b| b.is_ascii_hexdigit()) && !used.contains(chain) {
+                let _ = if name == chain { layer::remove_tree(&path) } else { std::fs::remove_file(&path).map_err(Into::into) };
+            }
+        }
     }
 
     async fn remove_image(self: &Arc<Self>, key: &str, force: bool) -> Api<Vec<Value>> {
@@ -1027,6 +1076,8 @@ impl Native {
     }
 
     async fn stop(self: &Arc<Self>, c: &Arc<Container>, seconds: u64) -> Api<()> {
+        c.change(|m| m.stopped = true); // also ends the wait before a restart
+        c.settled().await;
         c.change(|m| m.stopped = true);
         if !c.running() {
             return Err(Fail(StatusCode::NOT_MODIFIED, String::new()));
@@ -1088,6 +1139,7 @@ impl Native {
     }
 
     async fn remove(self: &Arc<Self>, c: &Arc<Container>, force: bool) -> Api<()> {
+        c.settled().await;
         if c.running() {
             if !force {
                 return Err(conflict(format!("cannot remove container \"{}\": container is running: stop the container before removing or force remove", c.meta().name)));
@@ -1236,6 +1288,28 @@ fn chain_ids(diffs: &[String]) -> Vec<String> {
 
 const OS: &str = "linux";
 const ARCH: &str = if cfg!(target_arch = "aarch64") { "arm64" } else { "amd64" };
+
+/// Whether programs for this processor run here. On a Mac, Apple's Rosetta translates those for Intel.
+fn runs(arch: &str) -> bool {
+    arch == ARCH || arch == "amd64" && Path::new("/run/rosetta").exists()
+}
+
+/// Reads "linux/amd64" and friends, as in --platform. None: whatever fits.
+fn wanted_arch(platform: &str) -> Api<Option<&'static str>> {
+    let mut parts = platform.split('/');
+    let (os, arch) = match (parts.next().unwrap_or(""), parts.next()) {
+        ("", _) => return Ok(None),
+        (os, None) if os == OS => return Ok(None),
+        (arch, None) => (OS, arch),
+        (os, Some(arch)) => (os, arch),
+    };
+    let arch = match arch {
+        "amd64" | "x86_64" | "x86-64" => "amd64",
+        "arm64" | "aarch64" => "arm64",
+        _ => "",
+    };
+    if os == OS && runs(arch) { Ok(Some(arch)) } else { Err(bad(format!("this engine runs images for {OS}/{ARCH} only, not {platform}"))) }
+}
 
 #[cfg(test)]
 const ANY: &str = "amd64";

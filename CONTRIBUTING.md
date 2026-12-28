@@ -9,9 +9,9 @@ Each system is a complete project of its own. Open only the folder you need:
 
 | Folder | What it is | A change there checks and releases |
 |---|---|---|
-| `linux/` | the Linux engine and everything else that is only for Linux | Linux |
+| `linux/` | the Linux engine and everything else that is only for Linux | Linux and macOS |
 | `windows/` | the Windows engine and everything else that is only for Windows | Windows |
-| `macos/` | the macOS side, which uses an engine that already runs | macOS |
+| `macos/` | the macOS side: the small Linux machine (`macos/vm`) that the Linux engine runs in, and its settings | macOS |
 | `shared/` | the command line, the service, and what else is the same everywhere | all three |
 | `window/` | the Qt window | all three |
 
@@ -36,6 +36,13 @@ Build on the system you want to run it on. For Linux:
 
 For the others, write `windows` or `macos` in place of `linux`. On Windows, tell the first cmake line where Qt is:
 `-DCMAKE_PREFIX_PATH=C:\Qt\6.8.0\msvc2022_64`.
+
+On a Mac the Linux machine has to be built once more, with a docker for ARM. BetterDocker itself will do once it works:
+
+    DOCKER=macos/target/release/bd macos/vm/build.sh     # into macos/target/release/vm
+
+Without another docker, take the `machine` file from a run of the checks on GitHub, and put `kernel` and `initrd` into that folder.
+Do the same after a change to the Linux engine that you want to try on a Mac.
 
 On Linux and Windows, `bd install` sets up the background service, with the version you just built. Run it again after a change.
 

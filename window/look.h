@@ -87,6 +87,7 @@ inline void drawIcon(QPainter *p, const QString &name, const QRectF &box, const 
         {"right", "M9.5 7L14.5 12L9.5 17"},
         {"folder", "M3.5 6L10 6L12 8.5L20.5 8.5L20.5 18.5L3.5 18.5Z"},
         {"copy", "M9 9L19 9L19 20L9 20ZM6 15L5 15L5 4L15 4L15 6"},
+        {"settings", "M4 7L20 7M4 17L20 17E9 7 2.5 2.5E15 17 2.5 2.5"},
         {"check", "M6 12.5L10.5 17L18 8"},
         {"warning", "M12 4L21 20L3 20ZM12 10L12 14.5M12 17L12 17.2"},
     };
@@ -165,6 +166,8 @@ public:
     enum Kind { Plain, Primary, Danger, Ghost, Segment, Nav };
     Button(Kind kind, const QString &glyph, const QString &text, const QString &tip = {}) : QPushButton(text), kind(kind), glyph(glyph) {
         setAttribute(Qt::WA_Hover);
+        // We paint the whole button. macOS would lay it out as if it had an invisible edge, so that neighbours overlap.
+        setAttribute(Qt::WA_LayoutUsesWidgetRect);
         setCursor(Qt::PointingHandCursor);
         setToolTip(tip);
         if (text.isEmpty()) setAccessibleName(tip);

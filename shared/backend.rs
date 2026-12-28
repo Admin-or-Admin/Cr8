@@ -20,7 +20,7 @@ impl Engine {
     pub async fn native(&self) -> Res<Arc<Native>> {
         let mut slot = self.state.lock().await;
         if slot.is_none() {
-            *slot = Some(Native::open(self.cfg.data_root.clone())?);
+            *slot = Some(Native::open(self.cfg.data_root.clone(), self.cfg.temp_root.clone())?);
         }
         Ok(slot.clone().unwrap())
     }
@@ -47,7 +47,7 @@ impl Engine {
     }
 
     /// Whether the engine is not our own.
-    pub fn attached(&self) -> bool {
+    pub async fn attached(&self) -> bool {
         !self.cfg.attach.is_empty()
     }
 

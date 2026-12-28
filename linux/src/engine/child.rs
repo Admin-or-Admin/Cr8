@@ -279,8 +279,8 @@ fn become_program(p: &Spec, s: &Sandbox, setup: Option<&Setup>, control: RawFd) 
     // Nothing of the engine may stay open: a leftover folder would be a way out of the container.
     // SAFETY: no Rust object owns any of these descriptors any more.
     unsafe {
-        ok(libc::close_range(3, control as u32 - 1, 0)).or_else(|e| if control == 3 { Ok(0) } else { Err(e) })?;
-        ok(libc::close_range(control as u32 + 1, u32::MAX, 0))?;
+        ok(libc::syscall(libc::SYS_close_range, 3, control as u32 - 1, 0)).or_else(|e| if control == 3 { Ok(0) } else { Err(e) })?;
+        ok(libc::syscall(libc::SYS_close_range, control as u32 + 1, u32::MAX, 0))?;
         ok(libc::fcntl(control, libc::F_SETFD, libc::FD_CLOEXEC))?;
     }
     let read = |f: &str| std::fs::read_to_string(f).unwrap_or_default();
@@ -426,20 +426,22 @@ fn give_up_rights(s: &Sandbox, user: &User) -> Res<()> {
 
 /// Refuses system calls that a container has no business with and that the kernel would otherwise allow,
 /// and any call newer than this list. The rest is up to the rights a container has.
-#[cfg(target_arch = "x86_64")]
 fn filter(admin: bool) -> Vec<libc::sock_filter> {
     const NEWEST: u32 = 462;
-    // (64-bit number, 32-bit number)
-    let always = [(248, 286), (249, 287), (250, 288), (323, 374), (425, 425), (426, 426), (427, 427)]; // keyrings, userfaultfd, io_uring
-    let admin_only = [(321, 357), (298, 336), (165, 21), (166, 52), (166, 22), (155, 217), (272, 310), (308, 346), (428, 428), (429, 429), (430, 430), (431, 431), (432, 432), (433, 433), (442, 442), (300, 338), (212, 253)]; // bpf, perf, mounts, namespaces, fanotify
+    // The same calls for every processor: keyrings, userfaultfd, io_uring
+    let always = [libc::SYS_add_key, libc::SYS_request_key, libc::SYS_keyctl, libc::SYS_userfaultfd, libc::SYS_io_uring_setup, libc::SYS_io_uring_enter, libc::SYS_io_uring_register].map(|n| n as u32);
+    // bpf, perf, mounts, namespaces, fanotify
+    let admin_only = [libc::SYS_bpf, libc::SYS_perf_event_open, libc::SYS_mount, libc::SYS_umount2, libc::SYS_pivot_root, libc::SYS_unshare, libc::SYS_setns, libc::SYS_open_tree, libc::SYS_move_mount, libc::SYS_fsopen, libc::SYS_fsconfig, libc::SYS_fsmount, libc::SYS_fspick, libc::SYS_mount_setattr, libc::SYS_fanotify_init].map(|n| n as u32);
+    // Intel and AMD also have an older number for lookup_dcookie.
+    #[cfg(target_arch = "x86_64")]
+    let admin_only = admin_only.into_iter().chain([212]).collect::<Vec<_>>();
     let op = |code: u32, jt: usize, jf: usize, k: u32| libc::sock_filter { code: code as u16, jt: jt as u8, jf: jf as u8, k };
     let (load, equal, greater, any_bit, answer) = (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, libc::BPF_JMP | libc::BPF_JGT | libc::BPF_K, libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K, libc::BPF_RET | libc::BPF_K);
     let refuse = |e: i32| libc::SECCOMP_RET_ERRNO | e as u32;
-    let half = |wide: bool, clone: u32| {
-        let pick = |l: &[(u32, u32)]| l.iter().map(|(a, b)| if wide { *a } else { *b }).collect::<Vec<_>>();
+    let half = |always: &[u32], admin_only: &[u32], clone: u32| {
         let mut p = vec![op(load, 0, 0, 0), op(greater, 0, 1, NEWEST), op(answer, 0, 0, refuse(libc::ENOSYS))];
-        for n in pick(&always).into_iter().chain(if admin { vec![] } else { pick(&admin_only) }) {
-            p.extend([op(equal, 0, 1, n), op(answer, 0, 0, refuse(libc::EPERM))]);
+        for n in always.iter().chain(if admin { &[] } else { admin_only }) {
+            p.extend([op(equal, 0, 1, *n), op(answer, 0, 0, refuse(libc::EPERM))]);
         }
         if !admin {
             // clone3 hides its flags from us, so programs are sent back to clone, where new namespaces are refused.
@@ -448,18 +450,20 @@ fn filter(admin: bool) -> Vec<libc::sock_filter> {
         p.push(op(answer, 0, 0, libc::SECCOMP_RET_ALLOW));
         p
     };
-    let (wide, narrow) = (half(true, 56), half(false, 120));
-    let mut p = vec![op(load, 0, 0, 4), op(equal, 0, wide.len(), 0xC000_003E)]; // the processor mode the call came from
+    // The processor mode a call comes from, as the kernel names it.
+    let mode = if cfg!(target_arch = "x86_64") { 0xC000_003E } else { 0xC000_00B7 };
+    let wide = half(&always, &admin_only, libc::SYS_clone as u32);
+    let mut p = vec![op(load, 0, 0, 4), op(equal, 0, wide.len(), mode)];
     p.extend(wide);
-    p.extend([op(equal, 1, 0, 0x4000_0003), op(answer, 0, 0, libc::SECCOMP_RET_KILL_PROCESS)]);
-    p.extend(narrow);
+    // 32-bit programs number their calls differently. On ARM they are refused, because Apple's processors cannot run them anyway.
+    #[cfg(target_arch = "x86_64")]
+    {
+        p.extend([op(equal, 1, 0, 0x4000_0003), op(answer, 0, 0, libc::SECCOMP_RET_KILL_PROCESS)]);
+        p.extend(half(&[286, 287, 288, 374, 425, 426, 427], &[357, 336, 21, 52, 22, 217, 310, 346, 428, 429, 430, 431, 432, 433, 442, 338, 253], 120));
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    p.push(op(answer, 0, 0, libc::SECCOMP_RET_KILL_PROCESS));
     p
-}
-
-/// shortcut: only the numbers for Intel and AMD are listed, add the ARM ones when the installer supports ARM.
-#[cfg(not(target_arch = "x86_64"))]
-fn filter(_: bool) -> Vec<libc::sock_filter> {
-    vec![libc::sock_filter { code: (libc::BPF_RET | libc::BPF_K) as u16, jt: 0, jf: 0, k: libc::SECCOMP_RET_ALLOW }]
 }
 
 #[derive(Debug, PartialEq)]

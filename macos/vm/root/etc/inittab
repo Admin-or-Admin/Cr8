@@ -1,0 +1,3 @@
+::sysinit:/sbin/bd-start
+::respawn:/sbin/bd-engine
+::shutdown:/sbin/bd-stop

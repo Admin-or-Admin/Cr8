@@ -175,7 +175,7 @@ private:
         if (!said.isEmpty()) return said;
         if (r->attribute(QNetworkRequest::HttpStatusCodeAttribute).isValid()) return r->errorString();
 #ifdef Q_OS_MACOS
-        return "The BetterDocker service does not answer. Start Docker Desktop, OrbStack or Colima, then run: bd\n" + r->errorString();
+        return "The BetterDocker service does not answer. Start it with: bd ps\n" + r->errorString();
 #else
         return "The BetterDocker service does not answer. Install or repair it with: bd install\n" + r->errorString();
 #endif
@@ -346,6 +346,16 @@ private:
             l->addWidget(nav[i]);
         }
         l->addStretch();
+#ifdef Q_OS_MACOS
+        // Also there when the engine does not start, because a missing drive is put right here.
+        auto *prefs = new Button(Button::Nav, "settings", "Settings", keyName(QKeySequence::Preferences));
+        prefs->setCheckable(false);
+        connect(prefs, &QPushButton::clicked, this, [this] { settingsDialog(); });
+        auto *key = new QShortcut(QKeySequence::Preferences, this);
+        connect(key, &QShortcut::activated, this, [this] { settingsDialog(); });
+        l->addWidget(prefs);
+        l->addSpacing(6);
+#endif
         engine = label("Connecting", 0.92, QFont::Normal, true);
         engine->setContentsMargins(10, 0, 0, 0);
         l->addWidget(engine);
@@ -1270,6 +1280,118 @@ private:
     }
 
     // Runs an image, or changes a container that is there.
+#ifdef Q_OS_MACOS
+    // Where things are kept, and how much containers may use.
+    void settingsDialog() {
+        if (findChild<QDialog *>("preferences")) return;
+        get("/_bd/settings", [this](const QJsonDocument &now) {
+            if (findChild<QDialog *>("preferences")) return;
+            auto *d = new QDialog(this);
+            d->setObjectName("preferences");
+            d->setAttribute(Qt::WA_DeleteOnClose);
+            d->setWindowTitle("Settings");
+            auto *all = new QVBoxLayout(d);
+            all->setContentsMargins(24, 16, 24, 20);
+            all->setSpacing(6);
+            const auto title = [=](const QString &t, const QString &about) {
+                all->addSpacing(8);
+                all->addWidget(label(t, 1, QFont::DemiBold));
+                auto *a = words(about, true);
+                a->setMinimumWidth(500);
+                all->addWidget(a);
+            };
+            const auto folder = [=](const QString &name, const QString &value) {
+                auto *line = new QHBoxLayout;
+                auto *f = new QLineEdit(value);
+                f->setObjectName(name);
+                auto *pick = new Button(Button::Plain, "folder", "Choose…");
+                connect(pick, &QPushButton::clicked, d, [=] {
+                    if (const auto dir = QFileDialog::getExistingDirectory(d, "Choose a folder"); !dir.isEmpty()) f->setText(dir);
+                });
+                line->addWidget(f, 1);
+                line->addWidget(pick);
+                all->addLayout(line);
+                return f;
+            };
+            const double gb = 1 << 30;
+            const auto number = [=](const QString &name, int least, int most, int value, const QString &unit) {
+                auto *n = new QSpinBox;
+                n->setObjectName(name);
+                n->setRange(least, qMax(least, most));
+                n->setValue(value);
+                n->setSuffix(unit);
+                n->setFixedWidth(150);
+                all->addWidget(n);
+                return n;
+            };
+            title("Storage", QString("Images, containers and volumes. They use %1, and %2 is free on that disk. When you choose another folder, everything moves there.").arg(sizeText(now["used"].toDouble()), sizeText(now["free"].toDouble())));
+            auto *storage = folder("storage", now["storage"].toString());
+            title("Temporary files", "For downloads and builds. Empty keeps them with the storage.");
+            auto *temp = folder("temp", now["temp"].toString());
+            title("Folders", "The folders of this Mac that containers may use, with commas between them.");
+            QStringList shared;
+            for (const QJsonValue f : now["folders"].toArray()) shared << f.toString();
+            auto *folders = new QLineEdit(shared.join(", "));
+            folders->setObjectName("folders");
+            all->addWidget(folders);
+            title("Memory", QString("The most that all containers use together. This Mac has %1 GB.").arg(qRound(now["macMemory"].toDouble() / gb)));
+            auto *memory = number("memory", 1, int(now["macMemory"].toDouble() / gb), qRound(now["memory"].toDouble() / gb), " GB");
+            title("Processors", QString("This Mac has %1.").arg(now["macCpus"].toInt()));
+            auto *cpus = number("cpus", 1, now["macCpus"].toInt(), now["cpus"].toInt(), {});
+
+            auto *tidy = new Tick("Delete what builds leave behind when nothing used it for a week");
+            tidy->setToolTip("The build cache, and images that lost their name to a newer one. Never containers, volumes or images with a name.");
+            tidy->setChecked(now["tidy"].toInt(7) > 0);
+            all->addSpacing(8);
+            all->addWidget(tidy);
+            const bool tidied = tidy->isChecked();
+            auto *status = words({});
+            status->setMinimumWidth(500);
+            status->setMaximumWidth(700);
+            all->addSpacing(6);
+            all->addWidget(status);
+            auto *cancel = new Button(Button::Plain, {}, "Cancel");
+            auto *save = new Button(Button::Primary, "check", "Save");
+            for (auto *b : d->findChildren<QPushButton *>()) b->setAutoDefault(false);
+            cancel->setAutoDefault(false);
+            save->setDefault(true);
+            auto *foot = new QHBoxLayout;
+            foot->addStretch();
+            foot->addWidget(cancel);
+            foot->addWidget(save);
+            all->addLayout(foot);
+            connect(cancel, &QPushButton::clicked, d, &QDialog::reject);
+            const QStringList before{storage->text(), temp->text(), folders->text(), QString::number(memory->value()), QString::number(cpus->value())};
+            connect(save, &QPushButton::clicked, d, [=, this] {
+                const QString place = storage->text().trimmed();
+                QJsonObject change;
+                if (place != before[0]) change["storage"] = place;
+                if (temp->text() != before[1]) change["temp"] = temp->text().trimmed();
+                if (folders->text() != before[2]) change["folders"] = folders->text();
+                if (QString::number(memory->value()) != before[3]) change["memory"] = QString::number(memory->value()) + "g";
+                if (QString::number(cpus->value()) != before[4]) change["cpus"] = QString::number(cpus->value());
+                if (tidy->isChecked() != tidied) change["tidy"] = tidy->isChecked() ? "7" : "off";
+                if (change.isEmpty()) return d->accept();
+                if (!sure("Restart the engine?", QString("Running containers stop for this.%1").arg(change.contains("storage") ? " Everything moves to " + place + ". To another drive that can take a while." : ""), "Save and restart")) return;
+                save->setEnabled(false);
+                status->setText(change.contains("storage") ? "Moving everything. You can close this window; the move goes on." : "Restarting the engine");
+                status->setStyleSheet("color: " + Colors::now().text.name());
+                call("POST", "/_bd/settings", QJsonDocument(change).toJson(QJsonDocument::Compact), [=, this, d = QPointer(d)](auto &) {
+                    if (d) d->accept();
+                    good("The settings are saved");
+                    refresh();
+                }, [=, this, d = QPointer(d)](const QString &e, int) {
+                    if (!d) return warn(e);
+                    status->setText(e);
+                    status->setStyleSheet("color: " + Colors::now().red.name());
+                    save->setEnabled(true);
+                });
+            });
+            d->open();
+        });
+    }
+#endif
+
     void runDialog(const QString &preset = {}, const QJsonObject &container = {}, const QJsonArray &imageEnv = {}) {
         if (findChild<QDialog *>("run")) return;
         auto *d = new QDialog(this);

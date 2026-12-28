@@ -25,7 +25,7 @@ class FakeService : public QLocalServer {
 public:
     bool stopped = false;
     QByteArray sent; // the body of the last request
-    QJsonDocument edited;
+    QJsonDocument edited, changed;
     FakeService() {
         listen(QString("bd-window-test-%1").arg(QCoreApplication::applicationPid()));
         connect(this, &QLocalServer::newConnection, this, [this] {
@@ -68,6 +68,8 @@ private:
             stopped = true;
             return QTimer::singleShot(400, s, [=] { say(QJsonDocument(QJsonObject())); });
         }
+        if (path == "/_bd/settings" && method == "POST") return changed = QJsonDocument::fromJson(sent), object({});
+        if (path == "/_bd/settings") return object({{"storage", "/Volumes/SSD/BetterDocker"}, {"temp", QJsonValue()}, {"folders", QJsonArray{"/Users", "/Volumes"}}, {"memory", 4294967296.0}, {"macMemory", 17179869184.0}, {"cpus", 6}, {"macCpus", 8}, {"used", 21.4e9}, {"free", 310e9}});
         if (path.endsWith("/edit")) return edited = QJsonDocument::fromJson(sent), object({});
         if (method != "GET") return object({{"message", "the sample service cannot do that"}}, 500);
         if (path == "/containers/json") return list({container("shop-web", "shop/frontend:2.4", "running", "Up 2 hours (healthy)", 3000, "shop"), container("shop-api", "shop/api:2.4", "running", "Up 2 hours (unhealthy)", 8080, "shop"),
@@ -153,6 +155,10 @@ int main(int argc, char **argv) {
     };
     check(waitFor([&] { return find(w.containers, "web"); }), "lists containers");
     shot("list");
+    bool apart = true;
+    const auto buttons = w.findChild<QWidget *>("side")->findChildren<QPushButton *>();
+    for (auto *a : buttons) for (auto *b : buttons) apart &= a == b || !a->geometry().intersects(b->geometry());
+    check(apart, "keeps the rows of the sidebar apart");
     if (auto *web = find(w.containers, "web")) web->setSelected(true);
     check(waitFor([&] { return w.log->toPlainText().contains(real ? "hello from web" : "listening on 3000"); }), "shows the log");
     check(waitFor([&] { auto *i = find(w.containers, "web"); return i && i->text(5).endsWith("B"); }), "shows memory use");
@@ -181,6 +187,22 @@ int main(int argc, char **argv) {
         check(service.edited == want, "sends only what was changed");
         check(waitFor([&] { return !w.findChild<QDialog *>("run"); }), "closes after saving");
     }
+#ifdef Q_OS_MACOS
+    if (!real) {
+        for (auto *b : w.findChildren<QPushButton *>()) if (b->text() == "Settings" && !b->isCheckable()) b->click();
+        check(waitFor([&] { return w.findChild<QDialog *>("preferences"); }), "opens the settings");
+        if (auto *d = w.findChild<QDialog *>("preferences")) {
+            waitFor([t = QDeadlineTimer(200)] { return t.hasExpired(); });
+            d->grab().save(out.filePath("preferences.png"));
+            d->findChild<QLineEdit *>("storage")->setText("/Volumes/Other");
+            d->findChild<QSpinBox *>("memory")->setValue(6);
+            confirm("Save and restart");
+            for (auto *b : d->findChildren<QPushButton *>()) if (b->text() == "Save") b->click();
+            check(waitFor([&] { return !service.changed.isNull(); }) && service.changed == QJsonDocument::fromJson(R"({"storage":"/Volumes/Other","memory":"6g"})"), "sends only the settings that changed");
+            check(waitFor([&] { return !w.findChild<QDialog *>("preferences"); }), "closes the settings after saving");
+        }
+    }
+#endif
     w.look(Window::Log);
     QShortcut *run = nullptr;
     for (auto *s : w.findChildren<QShortcut *>()) if (s->key() == QKeySequence::New) run = s;

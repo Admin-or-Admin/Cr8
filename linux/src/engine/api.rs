@@ -164,8 +164,16 @@ impl Native {
                 Ok(reply(&json!(list)))
             }
             ("POST", ["containers", "create"]) => {
-                let name = q("name");
-                let c = self.create(&name, json_in(req).await?).await?;
+                let (name, arch) = (q("name"), wanted_arch(&q("platform"))?);
+                let body = json_in(req).await?;
+                // Then docker downloads the right one and asks again.
+                if let Some(arch) = arch
+                    && let image = body["Image"].as_str().unwrap_or("")
+                    && self.image(image)?.config["architecture"] != arch
+                {
+                    return Err(missing(format!("No such image: {image} for {OS}/{arch}")));
+                }
+                let c = self.create(&name, body).await?;
                 Ok(created(&json!({ "Id": c.id, "Warnings": [] })))
             }
             ("POST", ["containers", "prune"]) => {
@@ -231,17 +239,14 @@ impl Native {
                 if name.is_empty() {
                     return self.import_files(req).await;
                 }
-                let platform = q("platform");
-                if !platform.is_empty() && !platform.starts_with(&format!("{OS}/{ARCH}")) && platform != OS && platform != ARCH {
-                    return Err(bad(format!("this engine runs images for {OS}/{ARCH} only, not {platform}")));
-                }
+                let arch = wanted_arch(&q("platform"))?;
                 let full_name = if tag.is_empty() || name.contains('@') { name } else if tag.starts_with("sha256:") { format!("{name}@{tag}") } else { format!("{name}:{tag}") };
                 let login = login_in(&req)?;
                 let name = Ref::parse(&full_name).map_err(bad)?;
                 let (tx, body) = feed();
                 let n = self.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = n.pull(name, login, tx.clone()).await {
+                    if let Err(e) = n.pull(name, login, arch, tx.clone()).await {
                         let text = e.to_string();
                         let _ = tx.send(Bytes::from(format!("{}\r\n", json!({ "errorDetail": { "message": text }, "error": text })))).await;
                     }
@@ -271,7 +276,12 @@ impl Native {
                 Ok(reply(&json!({ "token": self.cache.accept(gift)? })))
             }
             ("POST", ["build"]) => self.build(req).await,
-            ("POST", ["build", "prune"]) => Ok(reply(&self.cache_prune().await?)),
+            ("POST", ["build", "prune"]) => {
+                let f = Filters::read(&req)?;
+                // The build command says "unused-for", the older ones say "until". Both mean the same here.
+                let f = Filters(f.0.into_iter().map(|(k, v)| (if k == "unused-for" { "until".into() } else { k }, v)).collect()).only(&["until"])?;
+                Ok(reply(&self.cache_prune(f.until()?).await?))
+            }
             ("POST", ["commit"]) => Ok(created(&self.commit(req).await?)),
             ("GET", ["images", name @ .., "json"]) => {
                 let i = self.image(&name.join("/"))?;

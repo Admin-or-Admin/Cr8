@@ -17,6 +17,9 @@ fn gifts(args: &[String]) -> Res<(Vec<String>, HashMap<String, Vec<u8>>, HashMap
         let value = value.or_else(|| it.next().cloned()).ok_or(format!("{name} needs a value"))?;
         if name == "--ssh" {
             let (id, path) = value.split_once('=').map_or((value.clone(), None), |(i, p)| (i.to_owned(), Some(p.to_owned())));
+            if cfg!(target_os = "macos") {
+                return Err("--ssh does not work on macOS yet. Use --secret for a key".into());
+            }
             let path = path.or_else(|| std::env::var("SSH_AUTH_SOCK").ok()).filter(|p| !p.is_empty()).ok_or("--ssh: no SSH agent is running (SSH_AUTH_SOCK is not set)")?;
             let path = std::path::absolute(path)?;
             if !std::os::unix::fs::FileTypeExt::is_socket(&std::fs::metadata(&path).map_err(|e| format!("--ssh {}: {e}", path.display()))?.file_type()) {
@@ -42,8 +45,24 @@ fn gifts(args: &[String]) -> Res<(Vec<String>, HashMap<String, Vec<u8>>, HashMap
     Ok((rest, secrets, agents))
 }
 
+/// The docker command for what the user typed, with the secrets of a build already with our engine.
+pub async fn docker_command(args: &[String]) -> Res<tokio::process::Command> {
+    let builds = args[0] == "build" || args.len() > 1 && ["image", "builder"].contains(&args[0].as_str()) && args[1] == "build";
+    // An engine that is not ours builds with BuildKit, which has its own way for secrets.
+    if builds
+        && crate::load_config(&[]).attach.is_empty()
+        && let (rest, Some(header)) = hand_over(args).await?
+    {
+        let mut command = crate::docker_command(&rest);
+        let more = std::env::var("DOCKER_CUSTOM_HEADERS").map(|h| format!("{h},{header}")).unwrap_or(header);
+        command.env("DOCKER_CUSTOM_HEADERS", more);
+        return Ok(command);
+    }
+    Ok(crate::docker_command(args))
+}
+
 /// Hands secrets to the engine before a build. Returns the arguments that are left, and the header that names them.
-pub async fn hand_over(args: &[String]) -> Res<(Vec<String>, Option<String>)> {
+async fn hand_over(args: &[String]) -> Res<(Vec<String>, Option<String>)> {
     let (rest, secrets, agents) = gifts(args)?;
     if secrets.is_empty() && agents.is_empty() {
         return Ok((rest, None));

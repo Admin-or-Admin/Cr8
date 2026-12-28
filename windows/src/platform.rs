@@ -1,4 +1,5 @@
-use crate::{Config, Res, install::Download};
+use crate::{Config, Res, download::Download, http::Body, service::Engine};
+use hyper::{Request, Response, body::Incoming};
 use std::{
     ffi::OsStr,
     io,
@@ -7,6 +8,7 @@ use std::{
     pin::Pin,
     process::Command,
     ptr::{null, null_mut},
+    sync::Arc,
     task::{Context, Poll, ready},
     time::Duration,
 };
@@ -25,7 +27,9 @@ use windows_sys::Win32::{Foundation::*, Security::Authorization::*, Security::*,
 use winreg::{RegKey, enums::*};
 
 /// What `bd engine status` says when there is no engine.
-pub const STOPPED: &str = "stopped (starts on the next command)";
+pub fn stopped() -> &'static str {
+    "stopped (starts on the next command)"
+}
 /// The window's program, inside the folder `window`.
 pub const WINDOW: &str = "BetterDocker.exe";
 pub const TAR: &str = r"C:\Windows\System32\tar.exe";
@@ -386,6 +390,17 @@ pub fn finish_command(mut cmd: tokio::process::Command, _: &[String]) -> tokio::
 }
 
 pub fn on_request() {}
+
+pub fn serving(_: &Arc<Engine>) -> Res<()> {
+    Ok(())
+}
+pub async fn before(_: &Arc<Engine>, req: Request<Incoming>) -> Result<Response<Body>, Box<Request<Incoming>>> {
+    Err(req.into())
+}
+pub async fn visit(talk: impl Future<Output = ()>) {
+    talk.await;
+}
+pub fn closing() {}
 
 #[cfg(test)]
 mod tests {

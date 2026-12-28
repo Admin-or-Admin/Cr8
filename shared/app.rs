@@ -10,14 +10,43 @@ pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Res<T> = Result<T, Error>;
 
 /// Written by `bd install` next to the program, where only admins can change it.
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Config {
     /// Where images, containers and volumes live.
     pub data_root: PathBuf,
+    /// Where downloads and uploads are kept while they are worked on. Nothing: with everything else.
+    #[serde(default)]
+    pub temp_root: Option<PathBuf>,
     /// Windows SID or Linux uid allowed to use BetterDocker without admin rights.
     pub owner: String,
-    /// Linux and macOS: use this already running engine instead of our own.
+    /// Linux and macOS: use this already running engine instead of our own. On macOS "auto" looks for one.
     pub attach: String,
+    /// What the Linux machine on a Mac may use, in bytes. 0: we choose.
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    pub memory: u64,
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    pub cpus: u32,
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    pub disk: u64,
+    /// The Mac's folders that containers may use.
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    pub folders: Vec<String>,
+    /// The machine stops after this many minutes without anything to do. 0: never.
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    pub sleep: Option<u32>,
+    /// Leftovers of builds go by themselves when nothing used them for this many days. 0: never.
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    pub tidy: Option<u32>,
+    /// The disk that was made or chosen, so that a lost one is noticed.
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    pub made_at: Option<PathBuf>,
 }
 
 const USAGE: &str = "BetterDocker
@@ -32,10 +61,11 @@ const USAGE: &str = "BetterDocker
   bd volume import A FILE.tar.gz
   bd doctor [PORT]        find problems, or what is blocking a port
   bd engine status|start|stop
+  bd settings             macOS: where things are kept, and how much may be used
   bd mcp                  MCP server for AI tools, e.g. claude mcp add betterdocker -- bd mcp
   bd install [--data DIR] [--attach SOCKET]
                           --attach uses a Docker engine that already runs instead of our own (Linux)
-  bd uninstall
+  bd uninstall            on macOS, --data also deletes all images, containers and volumes
 ";
 
 pub fn main() -> ExitCode {
@@ -65,14 +95,14 @@ async fn run(args: &[String]) -> Res<u8> {
         ["ui"] => open_window().await?,
         ["mcp"] => mcp::serve().await?,
         ["install", ..] => install::install(&args[1..]).await?,
-        ["uninstall"] => install::uninstall()?,
+        ["uninstall", ..] => install::uninstall(&args[1..]).await?,
         ["doctor"] => doctor().await?,
         ["doctor", port] => println!("{}", port_report(port).await?),
         ["clean", ref flags @ ..] => insight::clean_cli(flags).await?,
         ["why", id] => print!("{}", insight::why(id).await?.text()),
         ["engine", "start" | "stop"] => post(&format!("/_bd/engine/{}", words[1]), Value::Null).await?,
         ["engine"] | ["engine", "status"] => {
-            println!("{}", if get("/_bd/status").await?["EngineRunning"] == true { "running" } else { platform::STOPPED });
+            println!("{}", if get("/_bd/status").await?["EngineRunning"] == true { "running" } else { platform::stopped() });
         }
         ["volume", "rename", from, to] => post(&format!("/_bd/volumes/rename?from={}&to={}", enc(from), enc(to)), Value::Null).await?,
         ["volume", "export", name, file] => volume_export(name, file).await?,
@@ -84,9 +114,12 @@ async fn run(args: &[String]) -> Res<u8> {
 
 pub fn load_config(flags: &[String]) -> Config {
     let saved = std::fs::read(install_dir().join("config.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
-    let mut cfg = saved.unwrap_or_else(|| Config { data_root: platform::default_data(), owner: platform::current_owner(), attach: String::new() });
+    let mut cfg = saved.unwrap_or_else(|| Config { data_root: platform::default_data(), owner: platform::current_owner(), ..Default::default() });
     if let Some(v) = flag(flags, "--data") {
         cfg.data_root = v.into();
+    }
+    if let Some(v) = flag(flags, "--temp") {
+        cfg.temp_root = Some(v.into());
     }
     if let Some(v) = flag(flags, "--attach") {
         cfg.attach = v.into();
