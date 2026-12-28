@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.21)
+cmake_minimum_required(VERSION 3.22)
 project(BetterDockerWindow LANGUAGES CXX)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release)
@@ -20,3 +20,6 @@ qt_add_executable(window-test test.cpp)
 target_link_libraries(window-test PRIVATE Qt6::Widgets Qt6::Network)
 add_test(NAME window COMMAND window-test)
 set_tests_properties(window PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+if(WIN32) # other programs often leave another version of Qt in the PATH
+  set_tests_properties(window PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+endif()
