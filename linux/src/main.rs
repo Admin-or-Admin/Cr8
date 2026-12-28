@@ -1,4 +1,4 @@
-//! BetterDocker for Linux: runs Linux containers directly on the Linux kernel, no virtual machine.
+//! Cr8 for Linux: runs Linux containers directly on the Linux kernel, no virtual machine.
 //! This folder has everything that is only for Linux. The files from `shared` are the same on every system.
 #![recursion_limit = "256"] // for one large json!
 #[path = "../../shared/app.rs"]

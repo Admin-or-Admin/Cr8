@@ -299,7 +299,7 @@ fn unpack(mut blob: File, dest: &Path, work: &Path, parents: &[PathBuf], diff_id
         if name.contains(':') {
             return Err(format!("the image contains an unsafe file name: {name:?}").into());
         }
-        // The part only virtual machines need; BetterDocker never uses one, so it saves the space.
+        // The part only virtual machines need; Cr8 never uses one, so it saves the space.
         if below(&name, "UtilityVM") {
             continue;
         }
@@ -519,7 +519,7 @@ pub fn mount(dir: &Path, parents: &[PathBuf]) -> Res<String> {
 }
 
 /// Marks our lines in a hosts file, so that everything else in it stays.
-const OURS: &str = "\t# BetterDocker";
+const OURS: &str = "\t# Cr8";
 
 fn with_names(old: &str, names: &str) -> String {
     let others = old.lines().filter(|l| !l.ends_with(OURS)).map(|l| format!("{l}\r\n"));
@@ -589,14 +589,14 @@ mod tests {
     #[test]
     fn names_replace_only_ours() {
         let one = with_names("# mine\r\n1.2.3.4 a\r\n", "172.24.0.2\tweb\n");
-        assert_eq!(one, "# mine\r\n1.2.3.4 a\r\n172.24.0.2\tweb\t# BetterDocker\r\n");
+        assert_eq!(one, "# mine\r\n1.2.3.4 a\r\n172.24.0.2\tweb\t# Cr8\r\n");
         assert_eq!(with_names(&one, ""), "# mine\r\n1.2.3.4 a\r\n");
     }
 
     /// A link inside an image must not let a later file land outside the layer.
     #[test]
     fn links_are_not_followed() {
-        let base = std::env::temp_dir().join(format!("bd-layer-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("cr8-layer-{}", std::process::id()));
         let (layer, outside) = (base.join("layer"), base.join("outside"));
         std::fs::create_dir_all(&layer).unwrap();
         std::fs::create_dir_all(&outside).unwrap();

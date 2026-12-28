@@ -1,6 +1,6 @@
 // Checks the window against a stand-in service with sample data, so it runs on every system without Docker.
-//   window-test [FOLDER]         also saves pictures of the pages; BD_DARK=1 makes them dark
-//   window-test --real FOLDER    uses the service at BD_SOCKET instead, which must have a running container called web
+//   window-test [FOLDER]         also saves pictures of the pages; CR8_DARK=1 makes them dark
+//   window-test --real FOLDER    uses the service at CR8_SOCKET instead, which must have a running container called web
 #include "window.h"
 #include <cstdio>
 
@@ -20,14 +20,14 @@ static bool waitFor(const std::function<bool()> &ready) {
     return false;
 }
 
-// Answers like the BetterDocker service, over a socket or a Windows pipe as the real one does.
+// Answers like the Cr8 service, over a socket or a Windows pipe as the real one does.
 class FakeService : public QLocalServer {
 public:
     bool stopped = false;
     QByteArray sent; // the body of the last request
     QJsonDocument edited, changed;
     FakeService() {
-        listen(QString("bd-window-test-%1").arg(QCoreApplication::applicationPid()));
+        listen(QString("cr8-window-test-%1").arg(QCoreApplication::applicationPid()));
         connect(this, &QLocalServer::newConnection, this, [this] {
             auto *s = nextPendingConnection();
             connect(s, &QLocalSocket::disconnected, s, &QObject::deleteLater);
@@ -68,8 +68,8 @@ private:
             stopped = true;
             return QTimer::singleShot(400, s, [=] { say(QJsonDocument(QJsonObject())); });
         }
-        if (path == "/_bd/settings" && method == "POST") return changed = QJsonDocument::fromJson(sent), object({});
-        if (path == "/_bd/settings") return object({{"storage", "/Volumes/SSD/BetterDocker"}, {"temp", QJsonValue()}, {"folders", QJsonArray{"/Users", "/Volumes"}}, {"memory", 4294967296.0}, {"macMemory", 17179869184.0}, {"cpus", 6}, {"macCpus", 8}, {"used", 21.4e9}, {"free", 310e9}});
+        if (path == "/_cr8/settings" && method == "POST") return changed = QJsonDocument::fromJson(sent), object({});
+        if (path == "/_cr8/settings") return object({{"storage", "/Volumes/SSD/Cr8"}, {"temp", QJsonValue()}, {"folders", QJsonArray{"/Users", "/Volumes"}}, {"memory", 4294967296.0}, {"macMemory", 17179869184.0}, {"cpus", 6}, {"macCpus", 8}, {"used", 21.4e9}, {"free", 310e9}});
         if (path.endsWith("/edit")) return edited = QJsonDocument::fromJson(sent), object({});
         if (method != "GET") return object({{"message", "the sample service cannot do that"}}, 500);
         if (path == "/containers/json") return list({container("shop-web", "shop/frontend:2.4", "running", "Up 2 hours (healthy)", 3000, "shop"), container("shop-api", "shop/api:2.4", "running", "Up 2 hours (unhealthy)", 8080, "shop"),
@@ -78,10 +78,10 @@ private:
         if (path == "/images/json") return list({image("shop/frontend:2.4", 412e6, 0), image("shop/api:2.4", 268e6, 0), image("postgres:17-alpine", 278e6, 20), image("grafana/grafana:12.1.0", 733e6, 45), image("redis:8", 71e6, 200), image("", 1.31e9, 3)});
         if (path == "/volumes") return object({{"Volumes", QJsonArray{QJsonObject{{"Name", "shop_pgdata"}}, QJsonObject{{"Name", "grafana"}}, QJsonObject{{"Name", "old_backup"}}}}});
         if (path == "/version") return object({{"Version", "29.10.2"}, {"Os", "linux"}});
-        if (path == "/_bd/ready") return object({{QString(QByteArray("shop-web").toHex()).leftJustified(64, '0'), 4200}});
-        if (path == "/_bd/junk") return list({junk("image", "untagged image", 1.31e9, 45), junk("build cache", "everything not in use", 2.87e9, 2), junk("volume", "old_backup", 640e6), junk("container", "shop-worker", 88e6, 12)});
-        if (path == "/_bd/why") return object({{"phases", QJsonArray{QJsonArray{310, "from created to started"}, QJsonArray{12400, "from started to healthy"}}}, {"gaps", QJsonArray{QJsonArray{8200, "npm install", "added 212 packages"}}}, {"findings", QJsonArray{"It installs packages every time it starts."}}});
-        if (path == "/_bd/status") return object({{"Attached", false}});
+        if (path == "/_cr8/ready") return object({{QString(QByteArray("shop-web").toHex()).leftJustified(64, '0'), 4200}});
+        if (path == "/_cr8/junk") return list({junk("image", "untagged image", 1.31e9, 45), junk("build cache", "everything not in use", 2.87e9, 2), junk("volume", "old_backup", 640e6), junk("container", "shop-worker", 88e6, 12)});
+        if (path == "/_cr8/why") return object({{"phases", QJsonArray{QJsonArray{310, "from created to started"}, QJsonArray{12400, "from started to healthy"}}}, {"gaps", QJsonArray{QJsonArray{8200, "npm install", "added 212 packages"}}}, {"findings", QJsonArray{"It installs packages every time it starts."}}});
+        if (path == "/_cr8/status") return object({{"Attached", false}});
         if (path.endsWith("/stats")) return object({{"cpu_stats", QJsonObject{{"cpu_usage", QJsonObject{{"total_usage", 5e7}}}, {"system_cpu_usage", 1e9}, {"online_cpus", 4}}}, {"memory_stats", QJsonObject{{"usage", 182e6}}}});
         if (path.startsWith("/containers/") && path.endsWith("/json")) return object({{"Id", path.section('/', 2, 2)}, {"Name", "/shop-web"}, {"Image", "sha256:1"}, {"Path", "node"}, {"Args", QJsonArray{"server.js"}},
             {"State", QJsonObject{{"Running", true}}}, {"Mounts", QJsonArray{QJsonObject{{"Type", "bind"}, {"Source", "/home/me/site"}, {"Destination", "/site"}, {"RW", false}}, QJsonObject{{"Type", "volume"}, {"Name", "cache"}, {"Destination", "/var/cache"}, {"RW", true}}}},
@@ -112,9 +112,9 @@ int main(int argc, char **argv) {
     QTemporaryDir scratch;
     const QDir out(argc > 1 ? app.arguments().last() : scratch.path());
     out.mkpath(".");
-    QApplication::setOrganizationName("BetterDocker-test");
+    QApplication::setOrganizationName("Cr8-test");
     QSettings::setPath(QSettings::NativeFormat, QSettings::UserScope, out.path());
-    if (qEnvironmentVariableIsSet("BD_DARK")) {
+    if (qEnvironmentVariableIsSet("CR8_DARK")) {
         QPalette dark(QColor(0x2b2d30));
         dark.setColor(QPalette::Base, QColor(0x1e1f22));
         dark.setColor(QPalette::Accent, QColor(0x308cc6));
@@ -125,13 +125,13 @@ int main(int argc, char **argv) {
         return false;
     };
     FakeService service;
-    if (!real) qputenv("BD_SOCKET", "nothing-here");
+    if (!real) qputenv("CR8_SOCKET", "nothing-here");
     {
         Window lost;
         lost.show();
         if (!real) check(waitFor([&] { return says(&lost, "not answering") && says(&lost, "service does not answer"); }), "says so when there is no service");
     }
-    if (!real) qputenv("BD_SOCKET", service.fullServerName().toUtf8());
+    if (!real) qputenv("CR8_SOCKET", service.fullServerName().toUtf8());
     Window w;
     w.show();
     const auto shot = [&](const char *name) { waitFor([t = QDeadlineTimer(400)] { return t.hasExpired(); }); w.grab().save(out.filePath(QString(name) + ".png")); };

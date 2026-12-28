@@ -1,4 +1,4 @@
-//! What BetterDocker needs from Linux itself: sockets, the systemd service, installing, and facts about this computer.
+//! What Cr8 needs from Linux itself: sockets, the systemd service, installing, and facts about this computer.
 use crate::{Config, Res, download::Download, guest, http::Body, service::Engine, sock};
 use hyper::{Request, Response, body::Incoming};
 use std::{
@@ -10,19 +10,19 @@ use std::{
 
 pub use crate::socket::{Listener, dial};
 
-/// What `bd engine status` says when there is no engine.
+/// What `cr8 engine status` says when there is no engine.
 pub fn stopped() -> &'static str {
     "stopped (starts on the next command)"
 }
 /// The window's program, inside the folder `window`.
-pub const WINDOW: &str = "BetterDocker";
+pub const WINDOW: &str = "Cr8";
 pub const TAR: &str = "tar";
 pub const CURL: &str = "curl";
-const UNIT: &str = "/etc/systemd/system/betterdocker.service";
-const LINK: &str = "/usr/local/bin/bd";
+const UNIT: &str = "/etc/systemd/system/cr8.service";
+const LINK: &str = "/usr/local/bin/cr8";
 /// Earlier versions put a link here.
 const OLD_BUILDX: &str = "/usr/local/lib/docker/cli-plugins/docker-buildx";
-const DESKTOP: &str = "/usr/local/share/applications/betterdocker.desktop";
+const DESKTOP: &str = "/usr/local/share/applications/cr8.desktop";
 
 /// Only the command line tools; the engine is our own.
 pub const DOWNLOADS: &[Download] = &[
@@ -31,13 +31,13 @@ pub const DOWNLOADS: &[Download] = &[
 ];
 
 pub fn default_sock() -> String {
-    "/run/betterdocker.sock".into()
+    "/run/cr8.sock".into()
 }
 pub fn default_install_dir() -> PathBuf {
-    "/opt/betterdocker".into()
+    "/opt/cr8".into()
 }
 pub fn default_data() -> PathBuf {
-    "/var/lib/betterdocker".into()
+    "/var/lib/cr8".into()
 }
 pub fn docker_host(sock: &str) -> String {
     format!("unix://{sock}")
@@ -89,7 +89,7 @@ fn systemctl(args: &[&str]) -> Res<()> {
 }
 
 pub fn stop_service() -> Res<()> {
-    if Path::new(UNIT).exists() { systemctl(&["stop", "betterdocker"]) } else { Ok(()) }
+    if Path::new(UNIT).exists() { systemctl(&["stop", "cr8"]) } else { Ok(()) }
 }
 
 /// Returns whether `at` now leads to `target`; whatever another program put there stays.
@@ -107,42 +107,42 @@ fn unlink(target: &Path, at: &str) -> Res<()> {
 }
 
 pub fn install(dir: &Path) -> Res<()> {
-    let bd = dir.join("bd");
+    let cr8 = dir.join("cr8");
     std::fs::write(
         UNIT,
         format!(
-            "[Unit]\nDescription=BetterDocker\nAfter=network-online.target docker.service\nWants=network-online.target\n\n\
+            "[Unit]\nDescription=Cr8\nAfter=network-online.target docker.service\nWants=network-online.target\n\n\
              [Service]\nExecStart={} daemon\nRestart=on-failure\nKillMode=mixed\nDelegate=yes\nTasksMax=infinity\nLimitNOFILE=1048576\n\n\
              [Install]\nWantedBy=multi-user.target\n",
-            bd.display()
+            cr8.display()
         ),
     )?;
-    if !link(&bd, LINK)? {
-        println!("{LINK} belongs to another program, so it was left alone. Use {}", bd.display());
+    if !link(&cr8, LINK)? {
+        println!("{LINK} belongs to another program, so it was left alone. Use {}", cr8.display());
     }
     unlink(&dir.join("engine/docker-buildx"), OLD_BUILDX)?;
     std::fs::create_dir_all(Path::new(DESKTOP).parent().unwrap())?;
-    std::fs::write(DESKTOP, format!("[Desktop Entry]\nType=Application\nName=BetterDocker\nExec={}\nCategories=Development;\n", crate::window(dir).display()))?;
+    std::fs::write(DESKTOP, format!("[Desktop Entry]\nType=Application\nName=Cr8\nExec={}\nIcon={}\nCategories=Development;\n", crate::window(dir).display(), dir.join("window/cr8.png").display()))?;
     systemctl(&["daemon-reload"])?;
-    systemctl(&["enable", "betterdocker"])?;
-    systemctl(&["restart", "betterdocker"])?;
-    // systemd does not wait for the socket, but whoever types `bd` next expects an answer.
+    systemctl(&["enable", "cr8"])?;
+    systemctl(&["restart", "cr8"])?;
+    // systemd does not wait for the socket, but whoever types `cr8` next expects an answer.
     for _ in 0..50 {
         if std::os::unix::net::UnixStream::connect(sock()).is_ok() {
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    Err("the service did not start. See: journalctl -u betterdocker".into())
+    Err("the service did not start. See: journalctl -u cr8".into())
 }
 
 pub fn uninstall(dir: &Path) -> Res<()> {
     if Path::new(UNIT).exists() {
-        systemctl(&["disable", "--now", "betterdocker"])?;
+        systemctl(&["disable", "--now", "cr8"])?;
         std::fs::remove_file(UNIT)?;
         systemctl(&["daemon-reload"])?;
     }
-    unlink(&dir.join("bd"), LINK)?;
+    unlink(&dir.join("cr8"), LINK)?;
     unlink(&dir.join("engine/docker-buildx"), OLD_BUILDX)?;
     let _ = std::fs::remove_file(DESKTOP);
     Ok(std::fs::remove_dir_all(dir)?)
@@ -164,7 +164,7 @@ pub fn port_blocked(port: u16) -> Option<String> {
 
 pub fn checks() -> Vec<String> {
     match std::fs::metadata(sock()) {
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => vec!["You may not use this BetterDocker. Run bd install as yourself, without sudo.".into()],
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => vec!["You may not use this Cr8. Run cr8 install as yourself, without sudo.".into()],
         _ => vec![],
     }
 }

@@ -11,7 +11,7 @@ pub struct Listener(UnixListener);
 impl Listener {
     pub fn bind(path: &str, owner: &str) -> Res<Self> {
         if std::os::unix::net::UnixStream::connect(path).is_ok() {
-            return Err("BetterDocker is already running".into());
+            return Err("Cr8 is already running".into());
         }
         let _ = std::fs::remove_file(path);
         // SAFETY: umask only changes this process's default file mode; no other thread creates files yet.

@@ -9,7 +9,7 @@ pub type Download = (&'static str, &'static str, &'static str);
 pub fn fetch((url, sha256, name): &Download, dir: &Path) -> Res<()> {
     println!("Downloading {}", url.rsplit('/').next().unwrap());
     let tmp = dir.join("download.tmp");
-    // curl ships with Windows and nearly every Linux, so BetterDocker needs no TLS library of its own.
+    // curl ships with Windows and nearly every Linux, so Cr8 needs no TLS library of its own.
     let ok = Command::new(platform::CURL).args(["-fL", "--proto-redir", "=https", "--progress-bar", "-o"]).arg(&tmp).arg(url).status()?.success();
     if !ok {
         return Err("download failed".into());

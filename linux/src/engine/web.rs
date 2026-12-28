@@ -29,7 +29,7 @@ impl Drop for Helper {
 
 impl Helper {
     fn new() -> io::Result<Helper> {
-        let me = if cfg!(test) { concat!(env!("CARGO_MANIFEST_DIR"), "/target/debug/bd") } else { "/proc/self/exe" };
+        let me = if cfg!(test) { concat!(env!("CARGO_MANIFEST_DIR"), "/target/debug/cr8") } else { "/proc/self/exe" };
         let mut process = Command::new(me).arg("__fetch").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
         Ok(Helper { input: process.stdin.take().unwrap(), output: BufReader::with_capacity(1 << 17, process.stdout.take().unwrap()), process })
     }
@@ -159,7 +159,7 @@ pub fn send(line: &Line, method: &str, secure: bool, host: &str, port: u16, path
 
 type Curl = *mut c_void;
 
-/// The few functions we need, found while running, so `bd` itself starts without this library.
+/// The few functions we need, found while running, so `cr8` itself starts without this library.
 struct Library {
     init: unsafe extern "C" fn() -> Curl,
     set: unsafe extern "C" fn(Curl, c_int, ...) -> c_int,
@@ -205,7 +205,7 @@ unsafe extern "C" fn pass_on(data: *const u8, size: usize, count: usize, kind: *
     if data.is_empty() || frame(kind as usize as u8, data).is_ok() { data.len() } else { 0 }
 }
 
-/// `bd __fetch`: answers one request after the other until its input closes.
+/// `cr8 __fetch`: answers one request after the other until its input closes.
 pub fn fetch_main() -> u8 {
     let lib = Library::open();
     // SAFETY: plain call.
@@ -225,7 +225,7 @@ pub fn fetch_main() -> u8 {
 fn fetch(l: &Library, c: Curl, wish: &str) -> Res<()> {
     let (method, url, headers, file): (String, String, Vec<String>, Option<String>) = serde_json::from_str(wish)?;
     let text = |s: &str| CString::new(s);
-    let (url, method_c, agent) = (text(&url)?, text(&method)?, concat!("BetterDocker/", env!("CARGO_PKG_VERSION"), "\0"));
+    let (url, method_c, agent) = (text(&url)?, text(&method)?, concat!("Cr8/", env!("CARGO_PKG_VERSION"), "\0"));
     let bundle = ["CURL_CA_BUNDLE", "SSL_CERT_FILE"].iter().find_map(|k| std::env::var(k).ok()).filter(|b| !b.is_empty()).map(|b| text(&b)).transpose()?;
     let headers = headers.iter().map(|h| text(h)).collect::<Result<Vec<_>, _>>()?;
     let mut why = [0 as c_char; 256]; // the size libcurl asks for

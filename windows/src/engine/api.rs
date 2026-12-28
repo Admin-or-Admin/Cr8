@@ -8,7 +8,7 @@ use hyper_util::rt::TokioIo;
 const VERSION: &str = "1.47";
 pub const ROOM: usize = 32;
 /// How messages about missing features start.
-const ENGINE: &str = "BetterDocker's Windows engine";
+const ENGINE: &str = "Cr8's Windows engine";
 const DRIVER: &str = "windowsfilter";
 
 /// A response body fed from elsewhere. The sender notices when the reader is gone.
@@ -181,7 +181,7 @@ impl Native {
                 }
                 Ok(reply(&json!({ "ContainersDeleted": gone, "SpaceReclaimed": freed })))
             }
-            ("POST", ["_bd", "containers", id, "edit"]) => {
+            ("POST", ["_cr8", "containers", id, "edit"]) => {
                 let c = self.find(id)?;
                 self.edit(&c, &json_in(req).await?).await?;
                 Ok(reply(&json!("ok")))
@@ -334,8 +334,8 @@ impl Native {
             ("GET", ["networks", name]) if ["nat", "none", NETWORK_ID].contains(name) => Ok(reply(&self.network(if *name == "none" { name } else { "nat" }))),
             ("GET", ["networks", name]) => Err(missing(format!("network {name} not found"))),
             ("POST", ["networks", "prune"]) => Ok(reply(&json!({ "NetworksDeleted": null }))),
-            ("POST", ["networks", "create"]) => Err(Fail(StatusCode::NOT_IMPLEMENTED, "BetterDocker's Windows engine cannot make extra networks yet. In compose files, use the existing one: networks: { default: { name: nat, external: true } }".into())),
-            ("POST", ["build", ..] | ["commit"] | ["session"]) => Err(Fail(StatusCode::NOT_IMPLEMENTED, "BetterDocker's Windows engine cannot build images yet; it runs images that are already built".into())),
+            ("POST", ["networks", "create"]) => Err(Fail(StatusCode::NOT_IMPLEMENTED, "Cr8's Windows engine cannot make extra networks yet. In compose files, use the existing one: networks: { default: { name: nat, external: true } }".into())),
+            ("POST", ["build", ..] | ["commit"] | ["session"]) => Err(Fail(StatusCode::NOT_IMPLEMENTED, "Cr8's Windows engine cannot build images yet; it runs images that are already built".into())),
             _ => Err(missing(format!("{ENGINE} does not support this yet: {} /{}", req.method(), parts.join("/")))),
         }
     }
@@ -692,14 +692,14 @@ impl Native {
         let count = |s: &str| list.iter().filter(|c| status(&c.meta()).0 == s).count();
         let (running, paused) = (count("running"), count("paused"));
         json!({ "ID": NETWORK_ID, "Containers": list.len(), "ContainersRunning": running, "ContainersPaused": paused, "ContainersStopped": list.len() - running - paused, "Images": self.images.lock().unwrap().len(),
-            "Driver": DRIVER, "DriverStatus": [["BetterDocker", env!("CARGO_PKG_VERSION")]], "Plugins": { "Volume": ["local"], "Network": ["nat"], "Authorization": null, "Log": ["json-file"] }, "NCPU": std::thread::available_parallelism().map_or(1, |n| n.get()), "MemTotal": platform::memory_total(),
-            "DockerRootDir": self.root, "Name": platform::computer_name(), "ServerVersion": env!("CARGO_PKG_VERSION"), "SystemTime": stamp(now()), "OSType": OS, "Architecture": std::env::consts::ARCH, "OperatingSystem": "BetterDocker on Windows", "KernelVersion": platform::kernel_version(), "OSVersion": platform::kernel_version(),
-            "Isolation": "process", "CgroupDriver": "", "CgroupVersion": "", "MemoryLimit": true, "SwapLimit": true, "CpuCfsPeriod": true, "CpuCfsQuota": true, "CPUShares": true, "CPUSet": true, "PidsLimit": true, "IPv4Forwarding": true, "InitBinary": "bd", "LoggingDriver": "json-file", "IndexServerAddress": "https://index.docker.io/v1/", "Swarm": { "LocalNodeState": "inactive" }, "LiveRestoreEnabled": false, "Warnings": null, "Labels": [], "SecurityOptions": [], "RegistryConfig": { "IndexConfigs": {}, "InsecureRegistryCIDRs": ["127.0.0.0/8"], "Mirrors": [] } })
+            "Driver": DRIVER, "DriverStatus": [["Cr8", env!("CARGO_PKG_VERSION")]], "Plugins": { "Volume": ["local"], "Network": ["nat"], "Authorization": null, "Log": ["json-file"] }, "NCPU": std::thread::available_parallelism().map_or(1, |n| n.get()), "MemTotal": platform::memory_total(),
+            "DockerRootDir": self.root, "Name": platform::computer_name(), "ServerVersion": env!("CARGO_PKG_VERSION"), "SystemTime": stamp(now()), "OSType": OS, "Architecture": std::env::consts::ARCH, "OperatingSystem": "Cr8 on Windows", "KernelVersion": platform::kernel_version(), "OSVersion": platform::kernel_version(),
+            "Isolation": "process", "CgroupDriver": "", "CgroupVersion": "", "MemoryLimit": true, "SwapLimit": true, "CpuCfsPeriod": true, "CpuCfsQuota": true, "CPUShares": true, "CPUSet": true, "PidsLimit": true, "IPv4Forwarding": true, "InitBinary": "cr8", "LoggingDriver": "json-file", "IndexServerAddress": "https://index.docker.io/v1/", "Swarm": { "LocalNodeState": "inactive" }, "LiveRestoreEnabled": false, "Warnings": null, "Labels": [], "SecurityOptions": [], "RegistryConfig": { "IndexConfigs": {}, "InsecureRegistryCIDRs": ["127.0.0.0/8"], "Mirrors": [] } })
     }
 }
 
 fn version() -> Value {
-    json!({ "Version": env!("CARGO_PKG_VERSION"), "ApiVersion": VERSION, "MinAPIVersion": "1.24", "Os": OS, "Arch": ARCH, "KernelVersion": platform::kernel_version(), "GitCommit": "", "GoVersion": "none (Rust)", "BuildTime": "", "Platform": { "Name": "BetterDocker" },
+    json!({ "Version": env!("CARGO_PKG_VERSION"), "ApiVersion": VERSION, "MinAPIVersion": "1.24", "Os": OS, "Arch": ARCH, "KernelVersion": platform::kernel_version(), "GitCommit": "", "GoVersion": "none (Rust)", "BuildTime": "", "Platform": { "Name": "Cr8" },
         "Components": [{ "Name": "Engine", "Version": env!("CARGO_PKG_VERSION"), "Details": { "ApiVersion": VERSION, "MinAPIVersion": "1.24", "Os": OS, "Arch": ARCH, "GitCommit": "", "GoVersion": "none (Rust)" } }] })
 }
 
@@ -714,7 +714,7 @@ fn login_in(req: &Request<Incoming>) -> Api<String> {
 pub fn login(v: &Value) -> Api<String> {
     let (user, password) = (v["username"].as_str().unwrap_or(""), v["password"].as_str().unwrap_or(""));
     if v["identitytoken"].as_str().is_some_and(|t| !t.is_empty()) {
-        return Err(bad("sign in with a user name and an access token: bd login -u NAME"));
+        return Err(bad("sign in with a user name and an access token: cr8 login -u NAME"));
     }
     Ok(if user.is_empty() { String::new() } else { registry::base64_encode(format!("{user}:{password}").as_bytes()) })
 }

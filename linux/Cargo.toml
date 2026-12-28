@@ -1,13 +1,13 @@
 [package]
-name = "betterdocker-linux"
+name = "cr8-linux"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-repository = "https://github.com/Admin-or-Admin/BetterDocker"
+repository = "https://github.com/Admin-or-Admin/Cr8"
 publish = false
 
 [[bin]]
-name = "bd"
+name = "cr8"
 path = "src/main.rs"
 
 [dependencies]

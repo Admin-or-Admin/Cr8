@@ -12,28 +12,28 @@ mount -t mqueue mqueue /dev/mqueue
 mount -t tmpfs -o mode=755 run /run
 mount -t tmpfs -o mode=1777 tmp /tmp
 mount -t cgroup2 cgroup2 /sys/fs/cgroup
-modprobe -a $(cat /etc/modules-at-start) || echo "bd: some kernel modules are missing"
+modprobe -a $(cat /etc/modules-at-start) || echo "cr8: some kernel modules are missing"
 mount --make-rshared /
-hostname betterdocker
+hostname cr8
 sysctl -qw fs.inotify.max_user_watches=1048576 fs.inotify.max_user_instances=8192 vm.max_map_count=1048576 net.ipv4.ip_unprivileged_port_start=0 vm.overcommit_memory=1
 
 # macOS offers IPv6 on this line, but connections over it open and then hang now and then. Containers have IPv4 only anyway.
 sysctl -qw net.ipv6.conf.eth0.disable_ipv6=1
 ip link set lo up
 ip link set eth0 up
-udhcpc -i eth0 -q -n -t 20 -T 1 -s /sbin/bd-address || echo "bd: no network"
+udhcpc -i eth0 -q -n -t 20 -T 1 -s /sbin/cr8-address || echo "cr8: no network"
 
 # Disks are told apart by the name the Mac gives them, never by their order.
 disk() { for d in /sys/block/vd*; do [ "$(cat $d/serial 2>/dev/null)" = "$1" ] && echo /dev/${d##*/} && return; done; }
 data=$(disk data)
-[ -n "$data" ] || { echo "bd: FAILED the disk is missing"; exit 1; }
+[ -n "$data" ] || { echo "cr8: FAILED the disk is missing"; exit 1; }
 # Only a disk that was never written to gets a new file system. Anything else is left alone, also when it is damaged.
 if cmp -s -n 4194304 "$data" /dev/zero; then
   mkfs.ext4 -q -m 0 -E lazy_itable_init=1,lazy_journal_init=1 "$data"
 fi
-e2fsck -p "$data"; [ $? -lt 4 ] || { echo "bd: FAILED the disk is damaged and needs a repair"; exit 1; }
+e2fsck -p "$data"; [ $? -lt 4 ] || { echo "cr8: FAILED the disk is damaged and needs a repair"; exit 1; }
 resize2fs "$data" 2>/dev/null
-mount -o noatime "$data" /data || { echo "bd: FAILED the disk cannot be used"; exit 1; }
+mount -o noatime "$data" /data || { echo "cr8: FAILED the disk cannot be used"; exit 1; }
 
 # Images are only written once, so they are kept compressed, in a file system of their own inside a file. Containers and
 # volumes are not: databases change small parts in place, which was less than half as fast that way.
@@ -44,7 +44,7 @@ if [ ! -e $images ] && ! ls $layers | grep -q json; then # a disk from before th
 fi
 if [ -e $images ]; then
   truncate -s $size $images
-  loop=$(losetup -f --show --direct-io=on $images) && mount -t btrfs -o noatime,compress=zstd:1 $loop $layers || { echo "bd: FAILED the images cannot be read"; exit 1; }
+  loop=$(losetup -f --show --direct-io=on $images) && mount -t btrfs -o noatime,compress=zstd:1 $loop $layers || { echo "cr8: FAILED the images cannot be read"; exit 1; }
   btrfs -q filesystem resize max $layers
 fi
 temp=$(disk temp)
@@ -61,5 +61,5 @@ if mount -t virtiofs rosetta /rosetta 2>/dev/null; then
   mount -t binfmt_misc none /proc/sys/fs/binfmt_misc 2>/dev/null
   echo ':rosetta:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00:\xff\xff\xff\xff\xff\xfe\xfe\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/rosetta/rosetta:OCF' > /proc/sys/fs/binfmt_misc/register && touch /run/rosetta
 fi
-mkdir -p /var/run 2>/dev/null; ln -sf /run/betterdocker.sock /var/run/docker.sock
-echo "bd: ready after $(cut -d' ' -f1 /proc/uptime) s"
+mkdir -p /var/run 2>/dev/null; ln -sf /run/cr8.sock /var/run/docker.sock
+echo "cr8: ready after $(cut -d' ' -f1 /proc/uptime) s"

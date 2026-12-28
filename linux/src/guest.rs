@@ -1,4 +1,4 @@
-//! The service inside the small Linux machine that BetterDocker runs on a Mac.
+//! The service inside the small Linux machine that Cr8 runs on a Mac.
 //! The Mac reaches it over vsock, a direct line between the two that no network, firewall or VPN can get in the way of.
 use crate::{Res, http::*, service::{Engine, serve_connection}};
 use http_body_util::BodyExt;
@@ -18,7 +18,7 @@ pub const API: u32 = 1;
 pub const PORTS: u32 = 2;
 
 pub fn is_guest() -> bool {
-    std::env::var_os("BD_GUEST").is_some()
+    std::env::var_os("CR8_GUEST").is_some()
 }
 
 pub fn listen(engine: &Arc<Engine>) -> Res<()> {

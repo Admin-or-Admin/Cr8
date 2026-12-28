@@ -3,11 +3,11 @@
 #import <CoreServices/CoreServices.h>
 #import <Virtualization/Virtualization.h>
 
-@interface BDMachine : NSObject
+@interface Cr8Machine : NSObject
 @property dispatch_queue_t queue;
 @property VZVirtualMachine *vm;
 @end
-@implementation BDMachine
+@implementation Cr8Machine
 @end
 
 typedef void (*Done)(void *context, int fd, const char *error);
@@ -28,7 +28,7 @@ static VZStorageDeviceConfiguration *disk(const char *path, NSString *name, NSEr
 }
 
 // Returns the machine, or NULL and calls `done` with the reason. Otherwise `done` is called once it runs or failed to.
-void *bd_vm_start(const char *kernel, const char *initrd, const char *data, const char *temp, const char *log, unsigned cpus, uint64_t memory,
+void *cr8_vm_start(const char *kernel, const char *initrd, const char *data, const char *temp, const char *log, unsigned cpus, uint64_t memory,
                   const char *const *folders, const char *const *names, size_t count, Done done, void *context) {
     @autoreleasepool {
         NSError *e = nil;
@@ -84,8 +84,8 @@ void *bd_vm_start(const char *kernel, const char *initrd, const char *data, cons
         c.directorySharingDevices = shares;
 
         if (![c validateWithError:&e]) return say(done, context, -1, e), NULL;
-        BDMachine *m = [BDMachine new];
-        m.queue = dispatch_queue_create("betterdocker.machine", DISPATCH_QUEUE_SERIAL);
+        Cr8Machine *m = [Cr8Machine new];
+        m.queue = dispatch_queue_create("cr8.machine", DISPATCH_QUEUE_SERIAL);
         m.vm = [[VZVirtualMachine alloc] initWithConfiguration:c queue:m.queue];
         dispatch_async(m.queue, ^{
             [m.vm startWithCompletionHandler:^(NSError *error) { say(done, context, -1, error); }];
@@ -95,8 +95,8 @@ void *bd_vm_start(const char *kernel, const char *initrd, const char *data, cons
 }
 
 // `done` gets a connected socket that is the caller's to close.
-void bd_vm_connect(void *machine, uint32_t port, Done done, void *context) {
-    BDMachine *m = (__bridge BDMachine *)machine;
+void cr8_vm_connect(void *machine, uint32_t port, Done done, void *context) {
+    Cr8Machine *m = (__bridge Cr8Machine *)machine;
     dispatch_async(m.queue, ^{
         VZVirtioSocketDevice *d = (VZVirtioSocketDevice *)m.vm.socketDevices.firstObject;
         if (m.vm.state != VZVirtualMachineStateRunning || !d) return done(context, -1, "the machine is not running");
@@ -109,15 +109,15 @@ void bd_vm_connect(void *machine, uint32_t port, Done done, void *context) {
     });
 }
 
-int bd_vm_running(void *machine) {
-    BDMachine *m = (__bridge BDMachine *)machine;
+int cr8_vm_running(void *machine) {
+    Cr8Machine *m = (__bridge Cr8Machine *)machine;
     __block int on;
     dispatch_sync(m.queue, ^{ on = m.vm.state != VZVirtualMachineStateStopped && m.vm.state != VZVirtualMachineStateError; });
     return on;
 }
 
-void bd_vm_memory(void *machine, uint64_t bytes) {
-    BDMachine *m = (__bridge BDMachine *)machine;
+void cr8_vm_memory(void *machine, uint64_t bytes) {
+    Cr8Machine *m = (__bridge Cr8Machine *)machine;
     dispatch_async(m.queue, ^{
         VZVirtioTraditionalMemoryBalloonDevice *b = (VZVirtioTraditionalMemoryBalloonDevice *)m.vm.memoryBalloonDevices.firstObject;
         b.targetVirtualMachineMemorySize = bytes;
@@ -125,8 +125,8 @@ void bd_vm_memory(void *machine, uint64_t bytes) {
 }
 
 // Pulls the plug, if it still runs, and lets go of the machine.
-void bd_vm_free(void *machine) {
-    BDMachine *m = CFBridgingRelease(machine);
+void cr8_vm_free(void *machine) {
+    Cr8Machine *m = CFBridgingRelease(machine);
     dispatch_semaphore_t end = dispatch_semaphore_create(0);
     dispatch_async(m.queue, ^{
         if (!m.vm.canStop) {
@@ -149,8 +149,8 @@ static void changed(ConstFSEventStreamRef stream, void *info, size_t count, void
     for (size_t i = 0; i < count; i++) ((Changed)c[0])(c[1], ((char **)paths)[i]);
 }
 
-// Calls `each` for every file that changes in these folders, until bd_watch_free.
-void *bd_watch(const char *const *folders, size_t count, Changed each, void *context) {
+// Calls `each` for every file that changes in these folders, until cr8_watch_free.
+void *cr8_watch(const char *const *folders, size_t count, Changed each, void *context) {
     @autoreleasepool {
         NSMutableArray *list = [NSMutableArray new];
         for (size_t i = 0; i < count; i++) [list addObject:@(folders[i])];
@@ -160,7 +160,7 @@ void *bd_watch(const char *const *folders, size_t count, Changed each, void *con
         FSEventStreamContext c = { .info = info };
         FSEventStreamRef s = FSEventStreamCreate(NULL, changed, &c, (__bridge CFArrayRef)list, kFSEventStreamEventIdSinceNow, 0.05, kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer);
         if (!s) return free(info), NULL;
-        dispatch_queue_t q = dispatch_queue_create("betterdocker.files", DISPATCH_QUEUE_SERIAL);
+        dispatch_queue_t q = dispatch_queue_create("cr8.files", DISPATCH_QUEUE_SERIAL);
         FSEventStreamSetDispatchQueue(s, q);
         if (!FSEventStreamStart(s)) {
             FSEventStreamInvalidate(s);
@@ -175,7 +175,7 @@ void *bd_watch(const char *const *folders, size_t count, Changed each, void *con
     }
 }
 
-void bd_watch_free(void *watch) {
+void cr8_watch_free(void *watch) {
     void **both = watch;
     FSEventStreamStop(both[0]);
     FSEventStreamInvalidate(both[0]);

@@ -26,16 +26,16 @@ use windows_service::{
 use windows_sys::Win32::{Foundation::*, Security::Authorization::*, Security::*, Storage::FileSystem::*, System::SystemInformation::*, System::Threading::*, UI::Shell::*, UI::WindowsAndMessaging::*};
 use winreg::{RegKey, enums::*};
 
-/// What `bd engine status` says when there is no engine.
+/// What `cr8 engine status` says when there is no engine.
 pub fn stopped() -> &'static str {
     "stopped (starts on the next command)"
 }
 /// The window's program, inside the folder `window`.
-pub const WINDOW: &str = "BetterDocker.exe";
+pub const WINDOW: &str = "Cr8.exe";
 pub const TAR: &str = r"C:\Windows\System32\tar.exe";
 pub const CURL: &str = r"C:\Windows\System32\curl.exe";
-const SERVICE: &str = "BetterDocker";
-const SHORTCUT: &str = r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\BetterDocker.lnk";
+const SERVICE: &str = "Cr8";
+const SHORTCUT: &str = r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Cr8.lnk";
 
 pub const DOWNLOADS: &[Download] = &[
     ("https://download.docker.com/win/static/stable/x86_64/docker-29.10.2.zip", "3438bfa948dbdc580c02d2f8679589a3ff18876192ee5ec999275b27a67b54bf", ""),
@@ -43,13 +43,13 @@ pub const DOWNLOADS: &[Download] = &[
 ];
 
 pub fn default_sock() -> String {
-    r"\\.\pipe\betterdocker".into()
+    r"\\.\pipe\cr8".into()
 }
 pub fn default_install_dir() -> PathBuf {
-    r"C:\Program Files\BetterDocker".into()
+    r"C:\Program Files\Cr8".into()
 }
 pub fn default_data() -> PathBuf {
-    r"C:\ProgramData\BetterDocker".into()
+    r"C:\ProgramData\Cr8".into()
 }
 pub fn docker_host(sock: &str) -> String {
     format!("npipe://{}", sock.replace('\\', "/"))
@@ -61,7 +61,7 @@ fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain([0]).collect()
 }
 
-/// A named pipe whose sending side can be closed on its own, as `echo hi | bd run -i ...` needs.
+/// A named pipe whose sending side can be closed on its own, as `echo hi | cr8 run -i ...` needs.
 /// Docker's convention for that on Windows is an empty message. Both ends must read in message mode:
 /// a byte-mode read can merge the last data with the empty message, and the end is lost.
 pub struct Pipe<T>(T);
@@ -108,14 +108,14 @@ impl Listener {
         if !owner.starts_with("S-1-") || !owner.bytes().all(|b| b.is_ascii_digit() || b == b'S' || b == b'-') {
             return Err(format!("{owner:?} is not a Windows user id").into());
         }
-        // Only the system, admins and the user who installed BetterDocker may connect.
+        // Only the system, admins and the user who installed Cr8 may connect.
         let sddl = wide(format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{owner})"));
         let mut descriptor = null_mut();
         // SAFETY: both pointers are valid for the call; the descriptor is kept for the life of the service.
         if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut descriptor, null_mut()) } == 0 {
             return Err(io::Error::last_os_error().into());
         }
-        let next = Self::instance(path, descriptor, true).map_err(|e| format!("BetterDocker is already running, or its pipe is taken: {e}"))?;
+        let next = Self::instance(path, descriptor, true).map_err(|e| format!("Cr8 is already running, or its pipe is taken: {e}"))?;
         Ok(Listener { path: path.into(), descriptor, next })
     }
 
@@ -216,11 +216,11 @@ pub fn stop_service() -> Res<()> {
         }
         std::thread::sleep(Duration::from_millis(500));
     }
-    Err("the BetterDocker service did not stop".into())
+    Err("the Cr8 service did not stop".into())
 }
 
 pub fn install(dir: &Path) -> Res<()> {
-    // The archive with the docker command also holds Docker's engine, which BetterDocker replaces.
+    // The archive with the docker command also holds Docker's engine, which Cr8 replaces.
     for extra in ["dockerd.exe", "docker-proxy.exe"] {
         let _ = std::fs::remove_file(dir.join("engine").join(extra));
     }
@@ -239,7 +239,7 @@ pub fn install(dir: &Path) -> Res<()> {
             service_type: ServiceType::OWN_PROCESS,
             start_type: ServiceStartType::AutoStart,
             error_control: ServiceErrorControl::Normal,
-            executable_path: dir.join("bd.exe"),
+            executable_path: dir.join("cr8.exe"),
             launch_arguments: vec!["daemon".into()],
             dependencies: vec![],
             account_name: None,
@@ -250,10 +250,10 @@ pub fn install(dir: &Path) -> Res<()> {
     let retry = ServiceAction { action_type: ServiceActionType::Restart, delay: Duration::from_secs(2) };
     service.update_failure_actions(ServiceFailureActions { reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(3600)), reboot_msg: None, command: None, actions: Some(vec![retry]) })?;
     edit_path(dir, true)?;
-    let script = "$l=(New-Object -ComObject WScript.Shell).CreateShortcut($env:BD_LNK); $l.TargetPath=$env:BD_EXE; $l.Save()";
-    powershell(script).env("BD_LNK", SHORTCUT).env("BD_EXE", crate::window(dir)).status()?;
+    let script = "$l=(New-Object -ComObject WScript.Shell).CreateShortcut($env:CR8_LNK); $l.TargetPath=$env:CR8_EXE; $l.Save()";
+    powershell(script).env("CR8_LNK", SHORTCUT).env("CR8_EXE", crate::window(dir)).status()?;
     if restart {
-        println!("\nInstalled. Restart Windows once to finish turning on Containers. BetterDocker starts by itself after that.");
+        println!("\nInstalled. Restart Windows once to finish turning on Containers. Cr8 starts by itself after that.");
         return Ok(());
     }
     service.start::<&str>(&[])?;
@@ -275,7 +275,7 @@ pub fn uninstall(dir: &Path) -> Res<()> {
     let _ = std::fs::remove_dir_all(dir.join("engine"));
     let _ = std::fs::remove_dir_all(dir.join("window"));
     // A program cannot delete itself while it runs, so Windows removes what is left at the next restart.
-    for p in [dir.join("config.json"), dir.join("BetterDocker.exe"), dir.join("bd.exe"), dir.to_path_buf()] {
+    for p in [dir.join("config.json"), dir.join("Cr8.exe"), dir.join("cr8.exe"), dir.to_path_buf()] {
         if std::fs::remove_file(&p).is_err() {
             // SAFETY: the path is NUL-terminated; a null target means delete at restart.
             unsafe { MoveFileExW(wide(&p).as_ptr(), null(), MOVEFILE_DELAY_UNTIL_REBOOT) };
@@ -376,7 +376,7 @@ pub fn checks() -> Vec<String> {
     let out = powershell("(Get-CimInstance Win32_OptionalFeature -Filter \"Name='Containers'\").InstallState").output();
     match out {
         Ok(o) if String::from_utf8_lossy(&o.stdout).trim() == "1" => if restart_needed() { vec!["Restart Windows once to finish turning on its Containers feature.".into()] } else { vec![] },
-        _ => vec!["Windows' Containers feature is off. Run bd install, then restart Windows.".into()],
+        _ => vec!["Windows' Containers feature is off. Run cr8 install, then restart Windows.".into()],
     }
 }
 
@@ -424,7 +424,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         crate::runtime().block_on(async {
             for size in [2usize, 300_000] {
-                let path = format!(r"\\.\pipe\bd-half-{}-{size}", std::process::id());
+                let path = format!(r"\\.\pipe\cr8-half-{}-{size}", std::process::id());
                 let mut l = Listener::bind(&path, &current_owner()).unwrap();
                 let (server, client) = tokio::join!(l.accept(), dial(&path));
                 let (mut server, mut client) = (server.unwrap(), client.unwrap());

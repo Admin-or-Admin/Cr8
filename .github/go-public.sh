@@ -2,7 +2,7 @@
 # Makes this repository public and turns on its protection, which GitHub's free plan only offers to public repositories.
 # Run it once, as an admin, signed in with gh: .github/go-public.sh
 set -euo pipefail
-repo=Admin-or-Admin/BetterDocker
+repo=Admin-or-Admin/Cr8
 read -rp "Everyone will be able to read $repo and its whole history. Type 'public' to go on: " answer
 [ "$answer" = public ] || exit 1
 

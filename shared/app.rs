@@ -1,4 +1,4 @@
-//! The `bd` command: reads the command line and does what it says. Each system's own `main.rs` starts it.
+//! The `cr8` command: reads the command line and does what it says. Each system's own `main.rs` starts it.
 use crate::{http::{self, call, enc, get, post}, insight, install, mcp, platform};
 use http_body_util::BodyExt;
 use hyper::Method;
@@ -9,7 +9,7 @@ use std::{io::Write, path::PathBuf, process::ExitCode, time::Instant};
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Res<T> = Result<T, Error>;
 
-/// Written by `bd install` next to the program, where only admins can change it.
+/// Written by `cr8 install` next to the program, where only admins can change it.
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Config {
     /// Where images, containers and volumes live.
@@ -17,7 +17,7 @@ pub struct Config {
     /// Where downloads and uploads are kept while they are worked on. Nothing: with everything else.
     #[serde(default)]
     pub temp_root: Option<PathBuf>,
-    /// Windows SID or Linux uid allowed to use BetterDocker without admin rights.
+    /// Windows SID or Linux uid allowed to use Cr8 without admin rights.
     pub owner: String,
     /// Linux and macOS: use this already running engine instead of our own. On macOS "auto" looks for one.
     pub attach: String,
@@ -49,23 +49,23 @@ pub struct Config {
     pub made_at: Option<PathBuf>,
 }
 
-const USAGE: &str = "BetterDocker
+const USAGE: &str = "Cr8
 
-  bd                      open the window
-  bd ps, bd run, ...      every docker command works, including bd compose up
-  bd why CONTAINER        show where its startup time goes
-  bd clean                preview what can be deleted, then ask (--volumes, --all-images, --yes);
+  cr8                     open the window
+  cr8 ps, cr8 run, ...    every docker command works, including cr8 compose up
+  cr8 why CONTAINER       show where its startup time goes
+  cr8 clean               preview what can be deleted, then ask (--volumes, --all-images, --yes);
                           --unused-for 30d takes only what nothing used for that long
-  bd volume rename A B    rename a volume
-  bd volume export A FILE.tar.gz
-  bd volume import A FILE.tar.gz
-  bd doctor [PORT]        find problems, or what is blocking a port
-  bd engine status|start|stop
-  bd settings             macOS: where things are kept, and how much may be used
-  bd mcp                  MCP server for AI tools, e.g. claude mcp add betterdocker -- bd mcp
-  bd install [--data DIR] [--attach SOCKET]
+  cr8 volume rename A B   rename a volume
+  cr8 volume export A FILE.tar.gz
+  cr8 volume import A FILE.tar.gz
+  cr8 doctor [PORT]       find problems, or what is blocking a port
+  cr8 engine status|start|stop
+  cr8 settings            macOS: where things are kept, and how much may be used
+  cr8 mcp                 MCP server for AI tools, e.g. claude mcp add cr8 -- cr8 mcp
+  cr8 install [--data DIR] [--attach SOCKET]
                           --attach uses a Docker engine that already runs instead of our own (Linux)
-  bd uninstall            on macOS, --data also deletes all images, containers and volumes
+  cr8 uninstall           on macOS, --data also deletes all images, containers and volumes
 ";
 
 pub fn main() -> ExitCode {
@@ -75,7 +75,7 @@ pub fn main() -> ExitCode {
     }
     let result = if args[0] == "daemon" { platform::run_daemon(load_config(&args[1..])) } else { runtime().block_on(run(&args)) };
     let code = result.unwrap_or_else(|e| {
-        eprintln!("bd: {e}");
+        eprintln!("cr8: {e}");
         1
     });
     ExitCode::from(code)
@@ -100,11 +100,11 @@ async fn run(args: &[String]) -> Res<u8> {
         ["doctor", port] => println!("{}", port_report(port).await?),
         ["clean", ref flags @ ..] => insight::clean_cli(flags).await?,
         ["why", id] => print!("{}", insight::why(id).await?.text()),
-        ["engine", "start" | "stop"] => post(&format!("/_bd/engine/{}", words[1]), Value::Null).await?,
+        ["engine", "start" | "stop"] => post(&format!("/_cr8/engine/{}", words[1]), Value::Null).await?,
         ["engine"] | ["engine", "status"] => {
-            println!("{}", if get("/_bd/status").await?["EngineRunning"] == true { "running" } else { platform::stopped() });
+            println!("{}", if get("/_cr8/status").await?["EngineRunning"] == true { "running" } else { platform::stopped() });
         }
-        ["volume", "rename", from, to] => post(&format!("/_bd/volumes/rename?from={}&to={}", enc(from), enc(to)), Value::Null).await?,
+        ["volume", "rename", from, to] => post(&format!("/_cr8/volumes/rename?from={}&to={}", enc(from), enc(to)), Value::Null).await?,
         ["volume", "export", name, file] => volume_export(name, file).await?,
         ["volume", "import", name, file] => volume_import(name, file).await?,
         _ => return crate::command(args).await,
@@ -137,7 +137,7 @@ pub fn first<'a>(a: &'a str, b: &'a str) -> &'a str {
 }
 
 pub fn install_dir() -> PathBuf {
-    std::env::var_os("BD_HOME").map_or_else(platform::default_install_dir, PathBuf::from)
+    std::env::var_os("CR8_HOME").map_or_else(platform::default_install_dir, PathBuf::from)
 }
 
 /// The window is a Qt program in a folder of its own, because on Windows Qt's libraries sit next to it.
@@ -145,22 +145,28 @@ pub fn window(dir: &std::path::Path) -> PathBuf {
     dir.join("window").join(platform::WINDOW)
 }
 
+/// Where this program really is, also when it was started through a link. What belongs to it is next to it.
+pub fn me() -> Res<PathBuf> {
+    let me = std::env::current_exe()?;
+    Ok(if cfg!(windows) { me } else { me.canonicalize()? })
+}
+
 async fn open_window() -> Res<()> {
-    let program = window(std::env::current_exe()?.parent().ok_or("bad program path")?);
+    let program = window(me()?.parent().ok_or("bad program path")?);
     let status = tokio::process::Command::new(&program).status().await.map_err(|e| format!("the window could not open: {}: {e}", program.display()))?;
     // 127: Linux could not find a library the program needs.
     if status.code() == Some(127) { Err("the window needs Qt 6.8 or newer (qt6-base)".into()) } else { Ok(()) }
 }
 
 pub fn sock() -> String {
-    std::env::var("BD_SOCKET").unwrap_or_else(|_| platform::default_sock())
+    std::env::var("CR8_SOCKET").unwrap_or_else(|_| platform::default_sock())
 }
 
 pub fn tool_name(name: &str) -> String {
     format!("{name}{}", std::env::consts::EXE_SUFFIX)
 }
 
-/// Builds the standard docker command for everything we do not handle ourselves, pointed at BetterDocker.
+/// Builds the standard docker command for everything we do not handle ourselves, pointed at Cr8.
 pub fn docker_command(args: &[String]) -> tokio::process::Command {
     let ours = |name: &str| Some(install_dir().join("engine").join(tool_name(name))).filter(|p| p.exists());
     let mut cmd = match args.first().map_or("", String::as_str) {
@@ -182,7 +188,7 @@ pub fn docker_command(args: &[String]) -> tokio::process::Command {
 
 /// Runs a docker command for the user and waits for it.
 pub async fn docker(mut command: tokio::process::Command) -> Res<u8> {
-    let mut child = command.spawn().map_err(|e| format!("the docker command line tool could not start: {e}. Run: bd install"))?;
+    let mut child = command.spawn().map_err(|e| format!("the docker command line tool could not start: {e}. Run: cr8 install"))?;
     loop {
         tokio::select! {
             status = child.wait() => return Ok(status?.code().unwrap_or(1) as u8),
@@ -192,7 +198,7 @@ pub async fn docker(mut command: tokio::process::Command) -> Res<u8> {
 }
 
 async fn volume_export(name: &str, file: &str) -> Res<()> {
-    let mut body = call(Method::GET, &format!("/_bd/volumes/export?name={}", enc(name)), http::empty()).await?.into_body();
+    let mut body = call(Method::GET, &format!("/_cr8/volumes/export?name={}", enc(name)), http::empty()).await?.into_body();
     let mut out = std::fs::File::create_new(file).map_err(|e| format!("{file}: {e}"))?;
     let copy = async {
         while let Some(frame) = body.frame().await {
@@ -223,13 +229,13 @@ async fn volume_import(name: &str, file: &str) -> Res<()> {
             }
         }
     });
-    call(Method::POST, &format!("/_bd/volumes/import?name={}", enc(name)), body.boxed_unsync()).await.map(drop)
+    call(Method::POST, &format!("/_cr8/volumes/import?name={}", enc(name)), body.boxed_unsync()).await.map(drop)
 }
 
 async fn doctor() -> Res<()> {
     let mut problems = platform::checks();
-    match get("/_bd/status").await {
-        Err(_) => problems.push("The BetterDocker service does not answer. Install or repair it with: bd install".into()),
+    match get("/_cr8/status").await {
+        Err(_) => problems.push("The Cr8 service does not answer. Install or repair it with: cr8 install".into()),
         Ok(_) => {
             let t0 = Instant::now();
             match get("/version").await {

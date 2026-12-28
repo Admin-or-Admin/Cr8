@@ -144,19 +144,58 @@ private:
 };
 inline QIcon lineIcon(const QString &name) { return QIcon(new LineIcon(name)); }
 
+// The logo, 560 wide and 931 high. The files in the folder logo are made from the same shapes, by logo/make.py.
+inline void drawLogo(QPainter *p, const QRectF &box) {
+    static const std::pair<bool, const char *> shapes[]{ // blue or white, and its corners
+        {true, "280 0 560 159 560 430 525 479 560 499 560 772 280 931 0 772 0 499 54 467 0 436 0 159"},
+        {false, "259 46 280 35 515 168 494 180"},
+        {false, "216.2 70.6 237.4 59.1 472.6 192.1 451.2 204.2"},
+        {false, "173.4 95.2 194.8 83.2 430.2 216.2 408.4 228.4"},
+        {false, "130.6 119.8 152.2 107.3 387.8 240.3 365.6 252.6"},
+        {false, "87.8 144.4 109.6 131.4 345.4 264.4 322.8 276.8"},
+        {false, "45 169 67 155.5 303 288.5 280 301"},
+        {false, "30 196 265 328 265 355 30 223"},
+        {false, "30 245 265 377 265 404 30 272"},
+        {false, "30 294 265 426 265 453 30 321"},
+        {false, "30 343 265 475 265 502 30 370"},
+        {false, "30 392 265 524 265 551 30 419"},
+        {false, "30 534 265 666 265 693 30 561"},
+        {false, "30 583 265 715 265 742 30 610"},
+        {false, "30 632 265 764 265 791 30 659"},
+        {false, "30 681 265 813 265 840 30 708"},
+        {false, "30 730 265 862 265 889 30 757"},
+        {false, "295 329 530 196 530 421 463 511 530 519 530 755 295 888 295 658 362 568 295 560"},
+        {true, "352 362 473 293 473 417 409 504 352 497"},
+        {true, "417 575 473 582 473 721 352 790 352 663"},
+    };
+    const double scale = qMin(box.width() / 560, box.height() / 931);
+    p->save();
+    p->setRenderHint(QPainter::Antialiasing);
+    p->translate(box.center());
+    p->scale(scale, scale);
+    p->translate(-280, -465.5);
+    p->setPen(Qt::NoPen);
+    for (const auto &[blue, corners] : shapes) {
+        QPolygonF shape;
+        const auto n = QString(corners).split(' ');
+        for (int i = 0; i + 1 < n.size(); i += 2) shape << QPointF(n[i].toDouble(), n[i + 1].toDouble());
+        p->setBrush(blue ? QColor(0x0062f8) : QColor(Qt::white));
+        p->drawPolygon(shape);
+    }
+    p->restore();
+}
+
 inline QIcon appIcon() {
-    QPixmap out(128, 128);
-    out.fill(Qt::transparent);
-    QPainter p(&out);
-    p.setRenderHint(QPainter::Antialiasing);
-    QLinearGradient g(0, 0, 0, 128);
-    g.setColorAt(0, QColor(0x2a86c0));
-    g.setColorAt(1, QColor(0x0f5480));
-    p.setPen(Qt::NoPen);
-    p.setBrush(g);
-    p.drawRoundedRect(6, 6, 116, 116, 28, 28);
-    drawIcon(&p, "container", QRectF(24, 24, 80, 80), Qt::white);
-    return out;
+    QIcon icon;
+    for (const int size : {16, 32, 48, 64, 128, 256}) {
+        QPixmap out(size, size);
+        out.fill(Qt::transparent);
+        QPainter p(&out);
+        drawLogo(&p, QRectF(0, 0, size, size));
+        p.end();
+        icon.addPixmap(out);
+    }
+    return icon;
 }
 
 // ---- buttons ----

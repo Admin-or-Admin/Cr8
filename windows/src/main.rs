@@ -1,4 +1,4 @@
-//! BetterDocker for Windows: runs Windows containers directly on the Windows kernel, no virtual machine.
+//! Cr8 for Windows: runs Windows containers directly on the Windows kernel, no virtual machine.
 //! This folder has everything that is only for Windows. The files from `shared` are the same on every system.
 #![recursion_limit = "256"] // for one large json!
 #[path = "../../shared/app.rs"]

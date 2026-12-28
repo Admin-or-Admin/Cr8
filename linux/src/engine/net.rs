@@ -22,7 +22,7 @@ use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
 };
 
-const CHAIN: &str = "BETTERDOCKER";
+const CHAIN: &str = "CR8";
 /// One bit that nobody else is known to use, and a routing table of our own.
 const MARK: &str = "0x2000000/0x2000000";
 const TABLE: &str = "2375";
@@ -46,7 +46,7 @@ pub struct Net {
 impl Net {
     /// The name of its bridge on this computer. Linux allows 15 characters.
     fn bridge(&self) -> String {
-        format!("bd-{}", &self.id[..12])
+        format!("cr8-{}", &self.id[..11])
     }
     fn subnet(&self) -> String {
         format!("{}/{}", self.first, self.prefix)
@@ -112,7 +112,7 @@ impl Nets {
         self.up.lock().unwrap().clear();
         let bridges = std::process::Command::new("ip").args(["-br", "link", "show", "type", "bridge"]).output();
         for link in bridges.iter().flat_map(|o| std::str::from_utf8(&o.stdout).unwrap_or("").lines()).filter_map(|l| l.split_whitespace().next()) {
-            if link.len() == 15 && link.starts_with("bd-") {
+            if link.len() == 15 && link.starts_with("cr8-") {
                 let _ = tool("ip", &["link", "del", link], "", None);
             }
         }
@@ -224,11 +224,11 @@ impl Nets {
         for b in nets.iter().map(Net::bridge) {
             t += &format!("-A {CHAIN} -i {b} -o {b} -j ACCEPT\n");
         }
-        t += &format!("-A {CHAIN} -i bd-+ -o bd-+ -j DROP\n");
+        t += &format!("-A {CHAIN} -i cr8-+ -o cr8-+ -j DROP\n");
         for b in nets.iter().filter(|n| n.internal).map(Net::bridge) {
             t += &format!("-A {CHAIN} -i {b} -j DROP\n-A {CHAIN} -o {b} -j DROP\n");
         }
-        t += &format!("-A {CHAIN} -i bd-+ -j ACCEPT\n-A {CHAIN} -o bd-+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n-A {CHAIN} -o bd-+ -j DROP\nCOMMIT\n");
+        t += &format!("-A {CHAIN} -i cr8-+ -j ACCEPT\n-A {CHAIN} -o cr8-+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n-A {CHAIN} -o cr8-+ -j DROP\nCOMMIT\n");
         t += &format!("*nat\n:{CHAIN} - [0:0]\n");
         for n in nets.iter().filter(|n| !n.internal) {
             t += &format!("-A {CHAIN} -s {} ! -o {} -j MASQUERADE\n", n.subnet(), n.bridge());
@@ -259,7 +259,7 @@ impl Nets {
     /// A published port is served by us, but the container should see who is really calling. So we call it with the
     /// visitor's address, and these rules keep its answers here instead of sending them out to the visitor.
     fn real_visitors(&self) -> Res<()> {
-        let line = |p: &str| format!("-A {CHAIN} -i bd-+ -p {p} -m socket --transparent -j MARK --set-xmark {MARK}\n");
+        let line = |p: &str| format!("-A {CHAIN} -i cr8-+ -p {p} -m socket --transparent -j MARK --set-xmark {MARK}\n");
         tool("iptables-restore", &["-w", "--noflush"], &format!("*mangle\n:{CHAIN} - [0:0]\n{}{}COMMIT\n", line("tcp"), line("udp")), None)?;
         tool("ip", &["route", "replace", "local", "0.0.0.0/0", "dev", "lo", "table", TABLE], "", None)?;
         tool("ip", &["rule", "add", "fwmark", MARK, "lookup", TABLE], "", None)
@@ -289,7 +289,7 @@ impl Nets {
 
     /// Our end of a container's cable to a network.
     fn cable(net: &Net, container: &str) -> String {
-        format!("bdv{}{}", &container[..6], &net.id[..6])
+        format!("c8v{}{}", &container[..6], &net.id[..6])
     }
 
     /// Plugs a container into a network and returns its endpoint in Docker's form.

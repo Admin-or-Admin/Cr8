@@ -22,7 +22,7 @@ impl Registry {
                 _ => return Ok(answer),
             }
         }
-        Err(format!("{} does not let you push to {}. Sign in with 'bd login' first", self.image.host, self.image.repo).into())
+        Err(format!("{} does not let you push to {}. Sign in with 'cr8 login' first", self.image.host, self.image.repo).into())
     }
 
     /// Sends a file unless the registry has it. Returns its digest, its size, and whether it was new.

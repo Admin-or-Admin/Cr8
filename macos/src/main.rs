@@ -1,4 +1,4 @@
-//! BetterDocker for macOS: runs Linux containers in a small Linux machine of its own, with the engine from the folder `linux`.
+//! Cr8 for macOS: runs Linux containers in a small Linux machine of its own, with the engine from the folder `linux`.
 //! This folder has everything that is only for macOS. The files from `shared` are the same on every system.
 #![recursion_limit = "256"] // for one large json!
 #[path = "../../shared/app.rs"]

@@ -1,4 +1,4 @@
-"""The smallest registry that `bd push` and `bd pull` can talk to. Usage: registry.py PORT"""
+"""The smallest registry that `cr8 push` and `cr8 pull` can talk to. Usage: registry.py PORT"""
 import hashlib, http.server, sys, uuid
 
 blobs, manifests = {}, {}

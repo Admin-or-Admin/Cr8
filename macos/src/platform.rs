@@ -1,16 +1,16 @@
-//! What BetterDocker needs from macOS itself. No service is installed: `bd` starts its own service when it is needed.
+//! What Cr8 needs from macOS itself. No service is installed: `cr8` starts its own service when it is needed.
 use crate::{Config, Res, download::Download, http::Body, service::Engine, sock, tools};
 use hyper::{Request, Response, body::Incoming};
 use std::{path::{Path, PathBuf}, process::Command, sync::Arc};
 
 pub use crate::{backend::visit, socket::{Listener, dial}};
 
-/// What `bd engine status` says when there is no engine.
+/// What `cr8 engine status` says when there is no engine.
 pub fn stopped() -> &'static str {
     if crate::load_config(&[]).attach.is_empty() { "stopped (starts on the next command)" } else { "stopped: start Docker Desktop, OrbStack or Colima" }
 }
 /// The window's program, inside the folder `window`.
-pub const WINDOW: &str = "BetterDocker.app/Contents/MacOS/BetterDocker";
+pub const WINDOW: &str = "Cr8.app/Contents/MacOS/Cr8";
 
 pub const TAR: &str = "tar";
 pub const CURL: &str = "curl";
@@ -25,13 +25,13 @@ pub fn home() -> String {
     std::env::var("HOME").unwrap_or_default()
 }
 pub fn default_sock() -> String {
-    format!("{}/.betterdocker.sock", home())
+    format!("{}/.cr8.sock", home())
 }
 pub fn default_install_dir() -> PathBuf {
-    Path::new(&home()).join("Library/Application Support/BetterDocker")
+    Path::new(&home()).join("Library/Application Support/Cr8")
 }
 pub fn default_data() -> PathBuf {
-    crate::install_dir() // also when BD_HOME chooses another folder
+    crate::install_dir() // also when CR8_HOME chooses another folder
 }
 pub fn docker_host(sock: &str) -> String {
     format!("unix://{sock}")
@@ -49,19 +49,19 @@ pub async fn wake() -> Res<()> {
     std::fs::create_dir_all(crate::install_dir())?;
     let log = std::fs::File::create(crate::install_dir().join("service.log"))?;
     // A process group of its own, so closing the terminal does not end it.
-    std::os::unix::process::CommandExt::process_group(&mut Command::new(std::env::current_exe()?), 0).arg("daemon").stdin(quiet()).stdout(quiet()).stderr(log).spawn()?;
+    std::os::unix::process::CommandExt::process_group(&mut Command::new(crate::me()?), 0).arg("daemon").stdin(quiet()).stdout(quiet()).stderr(log).spawn()?;
     for _ in 0..50 {
         if dial(&sock()).await.is_ok() {
             return Ok(());
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    Err("the BetterDocker service did not start".into())
+    Err("the Cr8 service did not start".into())
 }
 
 pub fn finish_command(mut cmd: tokio::process::Command, args: &[String]) -> tokio::process::Command {
     let own = crate::load_config(&[]).attach.is_empty();
-    // BuildKit is not part of our own engine, so there only Compose is of use, for those without `bd install`.
+    // BuildKit is not part of our own engine, so there only Compose is of use, for those without `cr8 install`.
     if let Some((program, rest)) = tools::plugin_command(args)
         && (!own || args[0] == "compose" && !crate::install_dir().join("engine/docker-compose").exists())
     {
@@ -111,12 +111,12 @@ pub fn allow_machine() -> Res<()> {
     if !crate::load_config(&[]).attach.is_empty() {
         return Ok(());
     }
-    let me = std::env::current_exe()?;
+    let me = crate::me()?;
     let has = std::process::Command::new("/usr/bin/codesign").args(["-d", "--entitlements", "-", "--xml"]).arg(&me).output()?;
     if String::from_utf8_lossy(&has.stdout).contains("com.apple.security.virtualization") {
         return Ok(());
     }
-    let list = std::env::temp_dir().join(format!("bd-rights-{}.plist", std::process::id()));
+    let list = std::env::temp_dir().join(format!("cr8-rights-{}.plist", std::process::id()));
     std::fs::write(&list, include_str!("entitlements.plist"))?;
     let signed = std::process::Command::new("/usr/bin/codesign").args(["--force", "--sign", "-", "--entitlements"]).arg(&list).arg(&me).output();
     let _ = std::fs::remove_file(list);
