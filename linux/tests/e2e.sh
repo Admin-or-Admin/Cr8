@@ -117,8 +117,9 @@ $(cut -c1-12 out.txt) +test:1 +\"sh -c 'trap exit.*…\" +.* ago +Up .* +0.0.0.0
 import pty, os, sys, time, select, fcntl, termios, struct
 def talk(args, steps):
     pid, fd = pty.fork()
-    if pid == 0: os.execvp(args[0], args)
-    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 33, 77, 0, 0)); out = b""
+    size = lambda fd: fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 33, 77, 0, 0))
+    if pid == 0: size(0); os.execvp(args[0], args)
+    out = b""
     for wait, keys in steps:
         end = time.time() + 8
         while wait not in out and time.time() < end:

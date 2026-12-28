@@ -608,7 +608,11 @@ pub async fn feed(id: &str, command: &[&str], user: &str, input: &[u8]) -> Res<(
     read?;
     match get(&format!("/exec/{id}/json")).await?["ExitCode"].as_i64() {
         Some(0) => Ok(()),
-        code => Err(format!("{}: {} (code {})", command[0], String::from_utf8_lossy(&said).trim(), code.unwrap_or(-1)).into()),
+        code => {
+            let mut text = vec![];
+            Streams::default().add(&said, |_, d| text.extend_from_slice(d));
+            Err(format!("{}: {} (code {})", command[0], String::from_utf8_lossy(&text).trim(), code.unwrap_or(-1)).into())
+        }
     }
 }
 

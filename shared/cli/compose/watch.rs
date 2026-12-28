@@ -594,6 +594,10 @@ async fn bring(p: &Project, plan: &Plan, n: &str, act: Act, changed: &[Vec<PathB
             let tar = tar.into_inner()?;
             if p.only_nat {
                 // The Windows engine cannot copy into containers yet, but Windows brings this program.
+                let folders: std::collections::BTreeSet<String> = files.iter().filter_map(|(_, to)| Some(to.replace('/', "\\").rsplit_once('\\')?.0.to_owned())).collect();
+                for f in &folders {
+                    let _ = containers::feed(&id, &["cmd", "/c", "mkdir", f], "ContainerAdministrator", &[]).await; // most are there already
+                }
                 containers::feed(&id, &["tar", "-xf", "-", "-C", "C:\\"], "ContainerAdministrator", &tar).await?;
             } else {
                 call_with(Method::PUT, &format!("/containers/{id}/archive?path=/"), full(tar), &[("Content-Type", "application/x-tar".into())]).await?;
