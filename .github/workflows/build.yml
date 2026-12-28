@@ -73,10 +73,17 @@ jobs:
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           sudo apt-get install -y -q uidmap iproute2 iptables
+          # The tests need a systemd session that may limit memory, disk and processor use. A runner has none.
+          sudo mkdir -p /etc/systemd/system/user@.service.d
+          printf '[Service]\nDelegate=yes\n' | sudo tee /etc/systemd/system/user@.service.d/delegate.conf
+          sudo systemctl daemon-reload
           sudo loginctl enable-linger "$USER"
+          sudo systemctl restart "user@$(id -u)"
           echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >>"$GITHUB_ENV"
       - run: cd linux && cargo build
-      - run: BD_BIN=$PWD/linux/target/debug/bd bash linux/tests/e2e.sh "$RUNNER_TEMP/engine"
+      - run: >
+          systemd-run --user --wait --pipe --same-dir -q -E PATH -E XDG_RUNTIME_DIR -E "BD_BIN=$PWD/linux/target/debug/bd"
+          bash linux/tests/e2e.sh "$RUNNER_TEMP/engine"
 
   passed: # the one check that a merge waits for
     needs: [changes, system, linux-engine]
