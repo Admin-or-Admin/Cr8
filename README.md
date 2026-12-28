@@ -287,6 +287,7 @@ Known there: `cr8 stats` always shows 0 for the network. On macOS, the automatic
 
 Each system has its own folder, so you can work on one without the others: `linux/`, `windows/` and `macos/`, plus `shared/`
 and `window/` for what all of them use. [CONTRIBUTING.md](CONTRIBUTING.md) says how to build, test and send changes.
+Pull requests go to the branch `dev`; `main` is always the newest release.
 Report security problems [in private](SECURITY.md).
 
 ## License

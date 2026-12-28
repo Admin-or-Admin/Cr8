@@ -61,10 +61,14 @@ keep the style of the code around your change, so that the diff shows only what 
 
 ## Pull requests
 
-1. Fork the repository and make a branch from `main`.
-2. Keep to one topic per pull request.
+1. Fork the repository and make a branch from `dev`.
+2. Open the pull request to `dev`, which GitHub suggests by itself. One to `main` does not pass the checks. Keep to one topic.
 3. The checks run on their own, only for the systems you changed. On your first pull request a maintainer has to start them.
-4. A maintainer reviews it. After the merge, a new version of every system you changed is built and published.
+4. A maintainer reviews it and merges it into `dev`. Only the maintainers, @creatorkostas and @JimNikou, can merge.
+5. When everything in `dev` works together, a maintainer opens a pull request from `dev` to `main` and merges it with a merge commit.
+   Then a new version of every system that changed is built and published.
+
+So `main` is always the newest release, and `dev` is what comes next. Nobody pushes to either of them directly.
 
 Versions count up by themselves: `linux-v0.1.0`, `linux-v0.1.1` and so on, separately for each system.
 For a bigger step, change `version` in that system's `Cargo.toml`, for example to `0.2.0`.
