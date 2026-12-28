@@ -8,24 +8,31 @@ read -rp "Everyone will be able to read $repo and its whole history. Type 'publi
 
 gh repo edit "$repo" --visibility public --accept-visibility-change-consequences
 
-# main only changes through a pull request with an approval and passed checks. Admins may go around that.
-# Role 5 is "admin".
-rules='{
-  "name": "main", "target": "branch", "enforcement": "active",
-  "conditions": { "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] } },
-  "bypass_actors": [{ "actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always" }],
-  "rules": [
-    { "type": "deletion" },
-    { "type": "non_fast_forward" },
-    { "type": "pull_request", "parameters": {
-      "required_approving_review_count": 1, "require_code_owner_review": true, "dismiss_stale_reviews_on_push": true,
-      "require_last_push_approval": false, "required_review_thread_resolution": true } },
-    { "type": "required_status_checks", "parameters": {
-      "strict_required_status_checks_policy": false, "required_status_checks": [{ "context": "passed" }] } }
-  ]
-}'
-id=$(gh api "repos/$repo/rulesets" -q '.[] | select(.name == "main") | .id') # there already if this is a second run
-gh api -X "$([ -n "$id" ] && echo PUT || echo POST)" "repos/$repo/rulesets${id:+/$id}" --input - <<<"$rules" >/dev/null
+# Nobody pushes to main or dev; both change through pull requests with passed checks. Only admins (role 5) can merge, and
+# they may do so without an approval. main takes merges from dev only, which the check "passed" looks after.
+protect() { # branch, ways to merge
+  local rules id
+  rules='{
+    "name": "'$1'", "target": "branch", "enforcement": "active",
+    "conditions": { "ref_name": { "include": ["refs/heads/'$1'"], "exclude": [] } },
+    "bypass_actors": [{ "actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "pull_request" }],
+    "rules": [
+      { "type": "deletion" },
+      { "type": "non_fast_forward" },
+      { "type": "update" },
+      { "type": "pull_request", "parameters": {
+        "required_approving_review_count": 1, "require_code_owner_review": true, "dismiss_stale_reviews_on_push": true,
+        "require_last_push_approval": false, "required_review_thread_resolution": true, "allowed_merge_methods": '$2' } },
+      { "type": "required_status_checks", "parameters": {
+        "strict_required_status_checks_policy": false, "required_status_checks": [{ "context": "passed" }] } }
+    ]
+  }'
+  id=$(gh api "repos/$repo/rulesets" -q ".[] | select(.name == \"$1\") | .id") # there already if this is a second run
+  gh api -X "$([ -n "$id" ] && echo PUT || echo POST)" "repos/$repo/rulesets${id:+/$id}" --input - <<<"$rules" >/dev/null
+  echo "$1 is protected"
+}
+protect main '["merge"]' # so that main and dev keep the same history
+protect dev '["squash", "rebase", "merge"]'
 
 # Strangers cannot run workflows until a maintainer has looked at their first pull request.
 gh api -X PUT "repos/$repo/actions/permissions/fork-pr-contributor-approval" -f approval_policy=first_time_contributors
