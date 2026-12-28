@@ -608,7 +608,15 @@ impl Native {
         let text = blocking(move || {
             std::fs::create_dir(&ctx.0)?;
             layer::unpack_archive(File::open(&upload.0)?, Root::Folder(&ctx.0), Path::new("/"), &How { owner: Some((0, 0)), ..Default::default() })?;
-            inside(Root::Folder(&ctx.0), || std::fs::read_to_string(Path::new("/").join(&file)).map_err(|e| format!("cannot read the Dockerfile {file}: {e}").into()))
+            inside(Root::Folder(&ctx.0), || {
+                let path = Path::new("/").join(&file);
+                let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read the Dockerfile {file}: {e}"))?;
+                // One that cr8 only sent along is not part of the folder that is built.
+                if file.starts_with(".cr8-dockerfile") {
+                    std::fs::remove_file(&path)?;
+                }
+                Ok(text)
+            })
         })
         .await?;
         let steps = parse(&text).map_err(|e| format!("Dockerfile: {e}"))?;

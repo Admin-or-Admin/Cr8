@@ -1,5 +1,5 @@
 //! `cr8 install` and `cr8 uninstall`.
-use crate::{Config, Res, download::fetch, flag, install_dir, load_config, me, platform, tool_name};
+use crate::{Config, Res, flag, install_dir, load_config, me, platform, tool_name};
 use std::path::{Path, PathBuf};
 
 pub async fn install(args: &[String]) -> Res<()> {
@@ -27,8 +27,9 @@ pub async fn install(args: &[String]) -> Res<()> {
     let cfg = Config { data_root: data, temp_root: temp, owner, attach };
     platform::stop_service()?;
     let dir = install_dir();
-    let tools = dir.join("engine");
-    std::fs::create_dir_all(&tools)?;
+    std::fs::create_dir_all(&dir)?;
+    // Programs of Docker's, which earlier versions downloaded.
+    let _ = std::fs::remove_dir_all(dir.join("engine"));
     let me = me()?;
     let to = dir.join(tool_name("cr8"));
     if me != to {
@@ -41,15 +42,6 @@ pub async fn install(args: &[String]) -> Res<()> {
         } else {
             println!("The window was not built, so only the command line is installed. The README says how to build it.");
         }
-    }
-    if cfg!(target_os = "linux") {
-        // Docker's engine, from before Cr8 had its own.
-        for old in ["dockerd", "docker-proxy", "docker-init", "docker-buildx", "containerd", "containerd-shim-runc-v2", "ctr", "runc"] {
-            let _ = std::fs::remove_file(tools.join(old));
-        }
-    }
-    for d in platform::DOWNLOADS {
-        fetch(d, &tools).map_err(|e| format!("{}: {e}", d.0))?;
     }
     if !cfg.attach.is_empty() {
         println!("Using the engine at {}, with all its containers and images.", cfg.attach);

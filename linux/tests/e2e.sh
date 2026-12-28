@@ -5,25 +5,20 @@ set -u
 work=$(realpath -m "${1:?work dir}"); shift; src=$(realpath "$(dirname "$0")/..")
 if [ -z "${CR8_INSIDE:-}" ]; then
   set -e
-  mkdir -p "$work/home/engine"; cd "$work"
-  get() { # url sha256 file, taken from src/platform.rs so the versions tested are the versions shipped
-    [ -f "$3" ] && echo "$2  $3" | sha256sum -c --quiet 2>/dev/null || { curl -sfL -o "$3" "$1"; echo "$2  $3" | sha256sum -c --quiet; }; }
-  pick() { grep -oE "\"https://[^\"]*$1[^\"]*\", \"[0-9a-f]{64}\"" "$src/src/platform.rs" | tr -d '",'; }
-  get $(pick docker-29) client.tgz & a=$!
-  get $(pick compose) home/engine/docker-compose & b=$!
-  get https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/x86_64/alpine-minirootfs-3.25.1-x86_64.tar.gz b1382140c8e6c1b83d2aa7a1e2f1ea96d049110e9e75f79ea64af63ec0fa5a53 alpine.tgz & c=$!
-  [ -n "${CR8_BIN:-}" ] || (cd "$src" && cargo build --release -q) & d=$!
-  wait $a; wait $b; wait $c; wait $d
-  [ -f home/engine/docker ] || tar -xzf client.tgz -C home/engine --strip-components=1 docker/docker
-  chmod +x home/engine/docker-compose; cp --remove-destination "${CR8_BIN:-$src/target/release/cr8}" home/cr8
+  mkdir -p "$work/home"; cd "$work"
+  alpine=b1382140c8e6c1b83d2aa7a1e2f1ea96d049110e9e75f79ea64af63ec0fa5a53
+  echo "$alpine  alpine.tgz" | sha256sum -c --quiet 2>/dev/null || curl -sfL -o alpine.tgz https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/x86_64/alpine-minirootfs-3.25.1-x86_64.tar.gz
+  echo "$alpine  alpine.tgz" | sha256sum -c --quiet
+  [ -n "${CR8_BIN:-}" ] || (cd "$src" && cargo build --release -q)
+  cp --remove-destination "${CR8_BIN:-$src/target/release/cr8}" home/cr8
   set +e; pids=()
-  for part in ${@:-core run net files build}; do
+  for part in ${@:-core run net files build compose}; do
     mkdir -p "$work/$part"
     CR8_INSIDE=$part systemd-run --user --scope -q -p Delegate=yes \
       unshare --user --map-root-user --map-auto --mount --cgroup timeout -k 5 "${LIMIT:-150}" bash "$(realpath "$src/tests/e2e.sh")" "$work" >"$work/$part.log" 2>&1 & pids+=($!)
   done
   failed=0; for p in "${pids[@]}"; do wait $p || failed=1; done
-  for part in ${@:-core run net files build}; do sed "s/^/[$part] /" "$work/$part.log"; done
+  for part in ${@:-core run net files build compose}; do sed "s/^/[$part] /" "$work/$part.log"; done
   exit $failed
 fi
 
@@ -84,7 +79,7 @@ Y
   mcp() { printf '%s\n' "$1" | $cr8 mcp; }
   has "mcp overview" "$(mcp '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"overview","arguments":{}}}')" 'app-db-1.*healthy.*ready in'
   has "mcp start_and_wait" "$(mcp '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"start_and_wait","arguments":{"container":"app-db-1","restart":true}}}')" 'Healthy after'
-  has "mcp docker reports failure" "$(mcp '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"docker","arguments":{"args":["run","--rm","test:1","sh","-c","echo no; exit 3"]}}}')" '"isError":true'
+  has "mcp cr8 reports failure" "$(mcp '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cr8","arguments":{"args":["run","--rm","test:1","sh","-c","echo no; exit 3"]}}}')" '"isError":true'
   echo "RAM service, engine included: $(awk '/VmRSS/{print $2/1024" MB"}' /proc/$daemon/status)"
   $cr8 run --rm -v old:/d test:1 sh -c 'echo keep > /d/f'; check "volume rename" $cr8 volume rename old new
   same "data survives the rename" "$($cr8 run --rm -v new:/d test:1 cat /d/f)" keep
@@ -107,21 +102,18 @@ Y
 }
 
 run() {
-  # Everything with cr8's own client, and once with Docker's, which is what options cr8 does not know lead to.
-  for how in own docker; do
-    [ $how = docker ] && export DOCKER_CUSTOM_HEADERS=x=y || unset DOCKER_CUSTOM_HEADERS
-    $cr8 run -d --name t1 -p 7100:80 -l a=b test:1 >out.txt; same "$how: detached" "$(wc -c <out.txt)" 65
-    has "$how: ps" "$($cr8 ps)" "^CONTAINER ID +IMAGE +COMMAND +CREATED +STATUS +PORTS +NAMES
+  $cr8 run -d --name t1 -p 7100:80 -l a=b test:1 >out.txt; same "detached" "$(wc -c <out.txt)" 65
+  has "ps" "$($cr8 ps)" "^CONTAINER ID +IMAGE +COMMAND +CREATED +STATUS +PORTS +NAMES
 $(cut -c1-12 out.txt) +test:1 +\"sh -c 'trap exit.*…\" +.* ago +Up .* +0.0.0.0:7100->80/tcp.* +t1"
-    same "$how: ps -q" "$($cr8 ps -q)" "$(cut -c1-12 out.txt)"
-    $cr8 exec t1 no-such-program 2>/dev/null; same "$how: exec of nothing" "$?" $([ $how = own ] && echo 127 || echo 1)
-    $cr8 run --rm --name t1 test:1 true 2>/dev/null; same "$how: name in use" $? 125
-    $cr8 run --rm -v nope test:1 true 2>/dev/null; same "$how: mistake" $? 125
-    $cr8 run --rm test:1 /etc/hosts 2>/dev/null; same "$how: not a program" $? 126
-    same "$how: both outputs" "$($cr8 run --rm test:1 sh -c 'echo a; echo b >&2; echo c' 2>&1 >/dev/null)" b
-    (sleep 1.5; pkill -INT -f 'run --rm --name sig') & $cr8 run --rm --name sig test:1 sh -c 'trap "echo caught; exit 4" INT; while :; do sleep .1; done' >out.txt; same "$how: signals" "$? $(cat out.txt)" "4 caught"
-    same "$how: reader goes away" "$($cr8 run --rm test:1 sh -c 'i=0; while [ $i -lt 200 ]; do echo $i; i=$((i+1)); done' | head -1)" 0
-    cat >keys.py <<'P'
+  same "ps -q" "$($cr8 ps -q)" "$(cut -c1-12 out.txt)"
+  $cr8 exec t1 no-such-program 2>/dev/null; same "exec of nothing" "$?" 127
+  $cr8 run --rm --name t1 test:1 true 2>/dev/null; same "name in use" $? 125
+  $cr8 run --rm -v nope test:1 true 2>/dev/null; same "mistake" $? 125
+  $cr8 run --rm test:1 /etc/hosts 2>/dev/null; same "not a program" $? 126
+  same "both outputs" "$($cr8 run --rm test:1 sh -c 'echo a; echo b >&2; echo c' 2>&1 >/dev/null)" b
+  (sleep 1.5; pkill -INT -f 'run --rm --name sig') & $cr8 run --rm --name sig test:1 sh -c 'trap "echo caught; exit 4" INT; while :; do sleep .1; done' >out.txt; same "signals" "$? $(cat out.txt)" "4 caught"
+  same "reader goes away" "$($cr8 run --rm test:1 sh -c 'i=0; while [ $i -lt 200 ]; do echo $i; i=$((i+1)); done' | head -1)" 0
+  cat >keys.py <<'P'
 import pty, os, sys, time, select, fcntl, termios, struct
 def talk(args, steps):
     pid, fd = pty.fork()
@@ -141,10 +133,8 @@ print(talk([cr8, "run", "--rm", "-it", "test:1", "sh"], [(b"# ", b"stty size\n")
 print(talk([cr8, "exec", "-it", "t1", "sh"], [(b"# ", b"exit 7\n"), (b"exit 7", b"")]), end=", ")
 print(talk([cr8, "run", "-it", "--name", "left", "test:1", "sh"], [(b"# ", b"\x10\x11")]))
 P
-    same "$how: terminal" "$(python3 keys.py $cr8) $($cr8 ps -q -f name=left | wc -l)" "exit 6, exit 7, exit 0 1"
-    $cr8 rm -f t1 left >/dev/null
-  done
-  unset DOCKER_CUSTOM_HEADERS
+  same "terminal" "$(python3 keys.py $cr8) $($cr8 ps -q -f name=left | wc -l)" "exit 6, exit 7, exit 0 1"
+  $cr8 rm -f t1 left >/dev/null
   $cr8 run -d --name aa --init -e X=1 -h box --label l=1 test:1 sh -c 'echo out; echo err >&2; trap "echo bye; exit 5" TERM; while :; do sleep .1; done' >/dev/null
   same "exec" "$($cr8 exec -e Y=2 -w /etc -u 1000:7 aa sh -c 'echo $X$Y $PWD $(id -u):$(id -g) $(hostname)')" "12 /etc 1000:7 box"
   $cr8 exec aa sh -c 'exit 9'; same "exec exit code" $? 9
@@ -349,6 +339,88 @@ D
   check "builder prune" $cr8 builder prune -af; cd ..
   $cr8 rmi -f $($cr8 images -q | sort -u) >/dev/null; $cr8 builder prune -af >/dev/null
   same "nothing left on disk" "$(find data/layers data/layers/work -mindepth 1 -maxdepth 1 ! -name "*.json" ! -name base ! -name work | wc -l) $(ls data/downloads | wc -l)" "0 0"
+}
+
+compose() {
+  mkdir -p shop/html shop/sub shop/img; cd shop; c="$cr8 compose"; echo page >html/f; echo hidden >key; printf 'WHO=world\nCOUNT=1\n' >.env; echo 'FROM_FILE=yes' >a.env
+  printf 'FROM test:1\nARG V=none\nRUN echo "built $V" >/built\nCMD ["sleep","1000"]\n' >img/Dockerfile
+  cat >compose.yaml <<'Y'
+name: shop
+x-base: &base {image: "test:1", init: true}
+services:
+  db:
+    <<: *base
+    command: sh -c "echo db starts; sleep 1; touch /ok; exec sleep 1000"
+    healthcheck: {test: "test -f /ok", interval: 200ms, start_period: 5s}
+    volumes: [data:/data, /nameless]
+    networks: {back: {aliases: [store]}}
+  setup: {<<: *base, command: ["sh","-c","echo set up > /data/f"], volumes: ["data:/data"], networks: [back], depends_on: {db: {condition: service_healthy}}}
+  web:
+    <<: *base
+    command: ["sh","-c","echo hello $WHO $$HOME; exec sleep 1000"]
+    env_file: a.env
+    environment: {WHO: "${WHO:-nobody}", MODE: "${MODE:-plain}"}
+    ports: ["7200:80", "7201-7202:81-82"]
+    volumes: ["./html:/html:ro", "data:/data"]
+    networks: [back, front]
+    secrets: [key]
+    configs: [{source: text, target: /etc/text}]
+    ulimits: {nofile: 321}
+    deploy: {resources: {limits: {memory: 48M}}}
+    depends_on: {setup: {condition: service_completed_successfully}}
+  own: {build: {context: img, args: {V: "${COUNT}"}}, init: true, networks: [front], scale: 2}
+  tool: {<<: *base, profiles: [dev], command: ["echo","tool"], network_mode: none}
+networks: {back: {internal: true}, front: }
+volumes: {data: }
+secrets: {key: {file: ./key}}
+configs: {text: {content: "for ${WHO}"}}
+Y
+  t=$(now); check "up" $c up -d; echo "TIME compose up, 5 containers, with a build and a 1 s start: $(since $t)"
+  same "what runs" "$($c ps --format '{{.Name}} {{.State}}' | sort | tr '\n' ',')" "shop-db-1 running,shop-own-1 running,shop-own-2 running,shop-web-1 running,"
+  same "ps -a" "$($c ps -a --format '{{.Service}} {{.ExitCode}}' | grep setup)" "setup 0"
+  same "variables, files, secrets, configs" "$($c exec -T web sh -c 'echo $WHO $MODE $FROM_FILE; cat /html/f /data/f /run/secrets/key /etc/text; echo; ulimit -n; cat /sys/fs/cgroup/memory.max' | tr '\n' ' ')" "world plain yes page set up hidden for world 321 50331648 "
+  has "a name from the network's aliases" "$($c exec -T web ping -c 1 -W 2 store)" '1 packets received'
+  refuse "networks are apart" $c exec -T own ping -c 1 -W 1 db
+  same "ports" "$($c port web 80) $($c port web 82)" "0.0.0.0:7200 0.0.0.0:7202"
+  has "logs" "$($c logs --no-color web)" '^web-1  \| hello world /root'
+  same "ls" "$($cr8 compose ls -q)" shop
+  $c exec -T db sh -c 'echo stays >/nameless/f'; ids() { $c ps -q "$@" | sort | tr '\n' ' '; }
+  before=$(ids); check "up again" $c up -d; same "nothing changes without a reason" "$(ids)" "$before"
+  web=$(ids web); db=$(ids db); MODE=new check "up with a change" $c up -d; same "only what changed is new" "$([ "$(ids web)" != "$web" ] && [ "$(ids db)" = "$db" ] && $c exec -T web sh -c 'echo $MODE')" new
+  check "force" $c up -d --force-recreate db; same "volumes without a name move along" "$([ "$(ids db)" != "$db" ] && $c exec -T db cat /nameless/f)" stays
+  check "scale" $c up -d --scale own=3 --no-deps own; same "three of them" "$($c ps -q own | grep -c .)" 3; check "scale down" $c scale own=1; same "one of them" "$($c ps -q own | grep -c .)" 1
+  COUNT=2 check "build again" $c up -d --build own; same "with the new image" "$($c exec -T own cat /built)" "built 2"
+  same "run" "$($c run --rm -T -e WHO=me web sh -c 'echo $WHO; cat /data/f' 2>/dev/null | tr '\n' ' ')" "me set up "; $c run --rm -T web sh -c 'exit 6' 2>/dev/null; same "run's exit code" $? 6
+  same "run with input" "$(echo in | $c run --rm -T --no-deps web cat 2>/dev/null)" in
+  same "profiles" "$($c run --rm -T tool 2>/dev/null) $($c --profile dev config --services | grep -c tool)" "tool 1"
+  $c exec -T web sh -c 'exit 9'; same "exec's exit code" $? 9
+  $c cp html/f db:/copied 2>/dev/null; same "cp" "$($c exec -T db cat /copied)" page
+  check "restart" $c restart -t 1 db; check "stop" $c stop -t 1; same "all stopped" "$($c ps -q | grep -c .)" 0; check "start" $c start; same "all back" "$($c ps -q | grep -c .)" 4
+  check "pause" $c pause web; check "unpause" $c unpause web; check "kill" $c kill web; check "rm" $c rm -f web; same "web is gone" "$($c ps -aq web | grep -c .)" 0
+  sed 's/^  own:.*//' compose.yaml >less.yaml; $c -f less.yaml up -d >out.txt 2>&1; has "tells of orphans" "$(cat out.txt)" 'no longer in the file: shop-own-1'
+  $c -f less.yaml up -d --remove-orphans >/dev/null 2>&1; same "deletes orphans" "$($cr8 ps -aq --filter label=com.docker.compose.service=own | grep -c .)" 0
+  check "down" $c down -t 1; same "down leaves only volumes" "$($cr8 ps -aq | grep -c .) $($cr8 network ls -q | grep -c .) $($cr8 volume ls -q | grep -c shop_data)" "0 3 1"
+  $cr8 volume prune -f >/dev/null; $c up -d db >/dev/null 2>&1; $c up -d --force-recreate db >/dev/null 2>&1
+  check "down -v" $c down -v; same "and -v takes that too" "$($cr8 volume ls -q | grep -c .)" 0
+  same "config can be read again" "$($c config >again.yaml && $c -f again.yaml config | cmp - again.yaml && echo yes)" yes
+
+  mkdir -p ../two; cd ../two
+  cat >compose.yaml <<'Y'
+services:
+  job: {image: "test:1", command: ["sh","-c","echo working; sleep 1; exit 4"], depends_on: [side]}
+  side: {image: "test:1", init: true, command: ["sh","-c","trap 'echo bye; exit 0' TERM; echo aside; while :; do sleep .1; done"]}
+Y
+  $c up --exit-code-from job >out.txt 2>&1; same "up in front, until one ends" $? 4; has "shows both" "$(sort out.txt)" 'job-1 +\| working'; has "to the end" "$(cat out.txt)" 'side-1 +\| bye'
+  (sleep 2; pkill -INT -f 'compose up side') & timeout 20 $c up side >out.txt 2>&1; same "Ctrl+C stops" "$? $($c ps -q | grep -c .)" "130 0"; has "in peace" "$(cat out.txt)" 'side-1 +\| bye'
+  $c down >/dev/null 2>&1
+  printf 'services:\n  bad: {image: "test:1", command: ["false"]}\n  after: {image: "test:1", depends_on: {bad: {condition: service_completed_successfully}}}\n' >compose.yaml
+  refuse "what it needs has failed" $c up -d; has "says why" "$(cat out.txt)" 'service after did not start: two-bad-1 ended with code 1'; same "and did not start it" "$($cr8 ps -aq --filter label=com.docker.compose.service=after | grep -c .)" 0; $c down >/dev/null 2>&1
+  printf 'services:\n  shaky: {image: "test:1", init: true, restart: on-failure, command: ["sh","-c","test -e /once || { touch /once; exit 1; }; exec sleep 1000"], healthcheck: {test: "true", interval: 200ms}}\n  after: {image: "test:1", init: true, depends_on: {shaky: {condition: service_healthy}}}\n' >compose.yaml
+  check "waits for one that comes back" $c up -d; $c down -t 1 >/dev/null 2>&1
+  printf 'services:\n  a: {image: "test:1", init: true, volumes: ["/dev/null:/etc"]}\n' >bad.yaml; printf 'services:\n  a: {image: "test:1", init: true}\n' >compose.yaml
+  $c up -d >/dev/null 2>&1; id=$($c ps -q); $c -f bad.yaml up -d >out.txt 2>&1; same "a failed change is an error" $? 1
+  $c up -d >/dev/null 2>&1; same "and the way back" "$($c ps --format '{{.Name}} {{.State}}')" "two-a-1 running"; $c down >/dev/null 2>&1; cd ..
+  same "nothing is left" "$($cr8 ps -aq | grep -c .) $($cr8 network ls -q | grep -c .)" "0 3"
 }
 
 $part; finish

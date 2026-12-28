@@ -10,7 +10,7 @@ except on a Mac, which cannot run Linux programs without one.
 - **macOS:** runs Linux images with the engine from Linux. It works inside a small Linux machine that is part of Cr8,
   starts in about half a second and needs nothing else: no Docker Desktop, OrbStack or Colima.
 
-None of them uses Docker's engine, containerd or runc. Linux images do not run on Windows: they need a Linux kernel.
+Nothing in Cr8 comes from Docker: not the engine, not containerd or runc, and also not the command line or Compose. Linux images do not run on Windows: they need a Linux kernel.
 
 In our tests on Linux, a container starts in 38 ms instead of Docker's 333 ms, and the idle engine uses 3 MB instead of 57 MB.
 On a Mac, a project with 11 services uses 2.9 GB instead of 4.4 GB. See [Tests and benchmarks](#tests-and-benchmarks).
@@ -31,8 +31,8 @@ On Linux and Windows, `cr8 install` asks for admin rights: through the Windows p
 Run it as yourself, because the user who runs it is the one who may use Cr8. Add `--data D:\Containers` to choose
 where images and volumes go, and `--temp FOLDER` for downloads.
 
-`cr8 install` also downloads two command line programs, `docker` and Compose, and checks their checksums. They only send requests to
-the engine. On a Mac it also makes the command `cr8` work in every terminal; there is no service to set up and no password to give.
+On a Mac, `cr8 install` makes the command `cr8` work in every terminal; there is no service to set up and no password to give.
+It downloads nothing. It also deletes the command line programs of Docker's that earlier versions of Cr8 used.
 
 If Docker is also installed on your Linux computer, both run next to each other. Each has its own containers, images and
 volumes. To see and control Docker's instead: `cr8 install --attach /var/run/docker.sock`. To go back: `cr8 install`.
@@ -41,7 +41,9 @@ To build it yourself, see [CONTRIBUTING.md](CONTRIBUTING.md#build-and-run).
 
 ## Use
 
-`cr8` opens the window, a Qt program that looks like the rest of your desktop. Every docker command works as `cr8 ...`, for example `cr8 ps` or `cr8 compose up -d`.
+`cr8` opens the window, a Qt program that looks like the rest of your desktop. The commands are the ones you know from `docker`, with
+the same options: `cr8 ps`, `cr8 run -it alpine sh`, `cr8 compose up -d`. They are written from scratch, and part of the same small program.
+Each has `--help`; [what they do not do](#command-line-limits) is listed below.
 `cr8 help` lists the extra commands. The window and the command line always show the same engine.
 
 | Command | What it does |
@@ -67,11 +69,12 @@ On Linux also:
 - `host.docker.internal` leads to your computer without any setup. It reaches programs that listen on every address,
   not those that only listen on 127.0.0.1.
 - A container sees the real address of whoever connects to its published ports.
+- Logins from `cr8 login` are kept in the Mac's keychain, elsewhere in `~/.cr8/logins.json`, which only you can read.
 - `cr8 build --secret id=token,src=FILE --ssh default` works with `RUN --mount=type=secret` and `type=ssh`.
 
 Both labels are ticks in the window as well, and work in compose files under `labels:`.
 
-Editors and other tools that use plain `docker` can connect through a context:
+Cr8 does not need a `docker` command. Editors and other tools that bring their own can connect to Cr8, because it understands the same requests:
 
     docker context create cr8 --docker host=npipe:////./pipe/cr8     # Windows
     docker context create cr8 --docker host=unix:///run/cr8.sock     # Linux
@@ -137,24 +140,26 @@ To use another engine: `cr8 settings engine auto` follows Docker Desktop, OrbSta
 
     claude mcp add cr8 -- cr8 mcp
 
-Tools: `overview`, `logs`, `why_slow`, `start_and_wait`, `docker`, `disk`, `port`. The `docker` tool can run any
-docker command, including deleting things, so keep your AI tool's confirmation prompts on.
+Tools: `overview`, `logs`, `why_slow`, `start_and_wait`, `cr8`, `disk`, `port`. The `cr8` tool can run any
+of the commands, including those that delete things, so keep your AI tool's confirmation prompts on.
+
+## Command line limits
+
+- Not there: `buildx`, `swarm` and everything that belongs to it, `context`, `plugin`, `manifest`, `search`, `trust` and `scout`.
+- Images are built from a folder or from a Dockerfile on standard input, not from a web address.
+- Compose does not have `watch`, `events`, `publish`, `provider`, `models` and `post_start`/`pre_stop` yet. Everything else that
+  compose files usually have works: profiles, `extends`, `include`, several files, `.env`, health conditions, secrets and configs.
 
 ## Windows limits
 
-The Windows engine speaks Docker's API, so `docker`, Compose, the window and the AI tools use it unchanged. It cannot do this yet:
+The Windows engine cannot do this yet:
 
 - build or commit images, or import them from a file
-- `docker cp`
+- `cr8 cp`
 - UDP ports limited to one address
 - pause containers: Windows can only do that with virtual machines
 - share the load between several copies of a compose service: its name leads to the first one
-- make extra networks. In compose files, use the existing one:
-
-      networks:
-        default:
-          name: nat
-          external: true
+- make extra networks. All containers share one, `nat`, and compose puts every service there
 
 An image must be made for your Windows version or a compatible older one.
 
@@ -162,8 +167,7 @@ An image must be made for your Windows version or a compatible older one.
 
 - Images you load, save or push may get a new id, because layers are packed again.
 - Images are built by the engine itself, not by BuildKit. Dockerfiles with several stages, heredocs and
-  `RUN --mount=type=cache|bind|tmpfs|secret|ssh` work. `buildx`, images for other processors and build secrets in compose files do not.
-  Docker's command line prints a note about a "legacy builder" on every build; you can ignore it.
+  `RUN --mount=type=cache|bind|tmpfs|secret|ssh` work, also build secrets in compose files. Images for other processors do not.
 - Networks are bridges with IPv4 inside. No overlay, macvlan or IPv6 networks. Published ports do listen on IPv6.
 - Connections through localhost to a published port come from the network's gateway, as with Docker.
 - No GPUs, plugins, Swarm, or `exec --privileged`. AppArmor and SELinux profiles are not applied; containers are held
@@ -215,7 +219,7 @@ A laptop with CachyOS, kernel 7.3.9 and Docker 29.10.2. Both ran the same images
 | First download of `hello-world` | 1.3 s | 2.3 s |
 | Pulling it again | 0.6 s | 1.3 s |
 
-`cr8` answers the most common commands itself, which is faster than going through Docker's client: `cr8 ps` takes 1.6 ms instead
+The table compares only the engines. Cr8's own command line is faster than Docker's too: `cr8 ps` takes 1.6 ms instead
 of 9.8 ms, and `cr8 run` 29 ms instead of 42 ms. A download through a published port reached about 8 GB/s.
 
 ### Windows against Docker's Windows engine
@@ -273,14 +277,15 @@ earlier downloads with Cr8 took 88 to 99 s, which is still slower than Docker.
 
 | | Tests | Run |
 |---|---|---|
-| Linux engine with real containers: networks, volumes, builds, compose, restarts | 203 checks | on every change to it |
-| Rust code | 29 tests on Linux, 22 on Windows, 17 on macOS | on every change |
+| Linux engine with real containers: networks, volumes, builds, compose, restarts | 252 checks | on every change to it |
+| Rust code | 47 tests on Linux, 44 on Windows, 34 on macOS | on every change |
+| Windows engine with real containers: the command line, volumes, compose | 28 checks | on every change to it |
 | The window, against sample data | 26 checks on each system, 29 on macOS | on every change to it |
 | Real images on Linux: nginx, Postgres, Redis, Python, Debian, hello-world | 16 checks | by hand |
 | The window against the real Windows engine | 20 checks | by hand |
 | The engine on a Mac: ports, shared folders, volumes, builds, compose, sleep | 29 checks | by hand |
 
-Not tested on Windows yet: installing and removing the service, recovery after a crash, interactive terminals and UDP traffic.
+Not tested on Windows yet: recovery after a crash, interactive terminals and UDP traffic.
 Known there: `cr8 stats` always shows 0 for the network. On macOS, the automatic checks build the Linux machine but cannot start it.
 
 ## Contributing

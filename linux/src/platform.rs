@@ -1,8 +1,7 @@
 //! What Cr8 needs from Linux itself: sockets, the systemd service, installing, and facts about this computer.
-use crate::{Config, Res, download::Download, guest, http::Body, service::Engine, sock};
+use crate::{Config, Res, guest, http::Body, service::Engine, sock};
 use hyper::{Request, Response, body::Incoming};
 use std::{
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
@@ -24,11 +23,6 @@ const LINK: &str = "/usr/local/bin/cr8";
 const OLD_BUILDX: &str = "/usr/local/lib/docker/cli-plugins/docker-buildx";
 const DESKTOP: &str = "/usr/local/share/applications/cr8.desktop";
 
-/// Only the command line tools; the engine is our own.
-pub const DOWNLOADS: &[Download] = &[
-    ("https://download.docker.com/linux/static/stable/x86_64/docker-29.10.2.tgz", "6813af07af22b513006ef8c5a06ce9de8e19342274fdd300999ebd11ef5501d9", "docker/docker"),
-    ("https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-linux-x86_64", "cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359", "docker-compose"),
-];
 
 pub fn default_sock() -> String {
     "/run/cr8.sock".into()
@@ -38,9 +32,6 @@ pub fn default_install_dir() -> PathBuf {
 }
 pub fn default_data() -> PathBuf {
     "/var/lib/cr8".into()
-}
-pub fn docker_host(sock: &str) -> String {
-    format!("unix://{sock}")
 }
 pub fn hide_window(_: &mut tokio::process::Command) {}
 
@@ -148,9 +139,6 @@ pub fn uninstall(dir: &Path) -> Res<()> {
     Ok(std::fs::remove_dir_all(dir)?)
 }
 
-pub fn make_executable(path: &Path) -> Res<()> {
-    Ok(std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?)
-}
 
 pub fn port_blocked(port: u16) -> Option<String> {
     let out = Command::new("ss").args(["-Hltnp", &format!("sport = :{port}")]).output().ok()?;
@@ -196,12 +184,6 @@ pub async fn wake() -> Res<()> {
     Ok(()) // systemd starts the service
 }
 
-pub fn finish_command(mut cmd: tokio::process::Command, _: &[String]) -> tokio::process::Command {
-    if crate::load_config(&[]).attach.is_empty() {
-        cmd.env("DOCKER_BUILDKIT", "0"); // our own engine builds images itself
-    }
-    cmd
-}
 
 pub fn on_request() {
     #[cfg(target_env = "gnu")]
