@@ -72,6 +72,7 @@ inline void drawIcon(QPainter *p, const QString &name, const QRectF &box, const 
         {"image", "M12 4L21 9L12 14L3 9ZM3 14L12 19L21 14"},
         {"volume", "E12 6 7.5 3M4.5 6L4.5 18M19.5 6L19.5 18A12 18 7.5 3 180 180A12 12 7.5 3 180 180"},
         {"clean", "M10 5L12 11L18 13L12 15L10 21L8 15L2 13L8 11ZM19 3L19 8M16.5 5.5L21.5 5.5"},
+        {"bolt", "M13 3.5L6 13.5L11.5 13.5L10.5 20.5L18 10L12.5 10Z"},
         {"play", "FM8 5L19 12L8 19Z"},
         {"stop", "FM7 7L17 7L17 17L7 17Z"},
         {"restart", "A12 12 7.5 7.5 30 300M19 3.5L19 8.5L14 8.5"},
@@ -213,6 +214,13 @@ public:
         if (kind == Segment || kind == Nav) setCheckable(true), setAutoExclusive(true);
         setFont(scaled(font(), 1, kind == Primary || kind == Danger ? QFont::DemiBold : QFont::Medium));
         setSizePolicy(kind == Nav ? QSizePolicy::Expanding : QSizePolicy::Fixed, QSizePolicy::Fixed);
+    }
+    void become(Kind k, const QString &g, const QString &t) {
+        kind = k;
+        glyph = g;
+        setText(t);
+        updateGeometry();
+        update();
     }
     void setNote(const QString &n) {
         if (note == n) return;

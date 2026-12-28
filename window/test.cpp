@@ -133,6 +133,15 @@ int main(int argc, char **argv) {
     }
     if (!real) qputenv("CR8_SOCKET", service.fullServerName().toUtf8());
     Window w;
+    QStringList ran; // commands instead of the real program
+    QJsonObject reload;
+    if (!real) w.runner = [&](const QStringList &args, Window::Ran done) {
+        const QString all = args.join(' ');
+        if (!all.contains("--status")) ran << all;
+        if (all.contains(" -d ")) reload = {{"Project", "shop"}, {"On", true}, {"Every", args[args.indexOf("--every") + 1].chopped(1).toDouble()}, {"Last", "web is new in 380 ms"}, {"At", 1798452000}, {"Error", ""}, {"Page", QJsonArray{"3000"}}, {"Pages", QJsonArray{"http://localhost:13000"}}, {"Services", QJsonArray{"web"}}};
+        if (all.contains("--stop")) reload["On"] = false;
+        QTimer::singleShot(50, &w, [=, &reload] { done(true, QJsonDocument(reload.isEmpty() ? QJsonArray() : QJsonArray{reload}).toJson()); });
+    };
     w.show();
     const auto shot = [&](const char *name) { waitFor([t = QDeadlineTimer(400)] { return t.hasExpired(); }); w.grab().save(out.filePath(QString(name) + ".png")); };
     const auto find = [](QTreeWidget *t, const char *name) { return t->findItems(name, Qt::MatchExactly | Qt::MatchRecursive).value(0); };
@@ -209,20 +218,37 @@ int main(int argc, char **argv) {
     emit run->activated();
     const char *mine = real ? "fromwindow" : "grafana";
     if (!real) {
-        for (int i = 0; i < w.containers->topLevelItemCount(); i++) {
-            if (auto *p = w.containers->topLevelItem(i); p->childCount() && p->data(6, List::Buttons).toStringList().size() > 1 && p->data(6, List::Buttons).toStringList().contains("restart|Hot reload")) {
-                clickInRow(w.containers, p, 1);
-                break;
-            }
+        waitFor([&] { return w.findChild<QDialog *>("run"); });
+        if (auto *d = w.findChild<QDialog *>("run")) d->hide(); // this comes first
+        if (auto *shop = find(w.containers, "shop")) clickInRow(w.containers, shop, 1);
+        auto *card = w.findChild<QFrame *>("card");
+        const auto button = [&](const char *text) { for (auto *b : card->findChildren<QPushButton *>()) if (b->text() == text && b->isVisible()) return b; return static_cast<QPushButton *>(nullptr); };
+        check(card && card->isVisible() && button("Turn on"), "opens hot reload from a project's row");
+        if (card) {
+            auto *every = card->findChild<QDoubleSpinBox *>();
+            check(card->findChild<QComboBox *>()->currentText() == "Port 3000", "suggests the page and not the database");
+            every->setValue(2.5);
+            for (auto *a : card->findChild<QMenu *>()->actions()) if (a->data() != "web") a->trigger();
+            button("Turn on")->click();
+            check(waitFor([&] { return button("Turn off"); }) && ran.contains("compose -p shop watch -d --every 2.5s --no-up --page 3000 web"), "turns it on with the timer, page and services");
+            check(says(card, "web is new in 380 ms") && find(w.containers, "shop")->data(0, List::Sub).toString().endsWith("hot reload on"), "shows what it did last");
+            shot("reload");
+            every->setValue(5);
+            check(waitFor([&] { return ran.contains("compose -p shop watch -d --every 5.0s --no-up --page 3000 web"); }), "uses another timer at once");
+            waitFor([&] { return button("Build now") && button("Build now")->isEnabled(); });
+            button("Build now")->click();
+            check(ran.contains("compose -p shop watch --now"), "builds when asked");
+            reload["Error"] = "service web: RUN: The command 'npm run build' returned a non-zero code: 1";
+            w.go(Window::Containers);
+            w.go(Window::Reload);
+            check(waitFor([&] { return says(card, "npm run build") && says(card, "Problem"); }), "shows why a build failed");
+            shot("reload-problem");
+            waitFor([&] { return button("Turn off") && button("Turn off")->isEnabled(); });
+            button("Turn off")->click();
+            check(waitFor([&] { return button("Turn on"); }) && !button("Build now"), "turns it off");
         }
-        auto *d = w.findChild<QDialog *>("reload");
-        check(d && d->findChild<QDoubleSpinBox *>() && d->findChild<QDoubleSpinBox *>()->value() == 1, "opens hot reload with its timer from a project's row");
-        if (d) {
-            waitFor([t = QDeadlineTimer(300)] { return t.hasExpired(); });
-            d->grab().save(out.filePath("reload.png"));
-            d->reject();
-        }
-        waitFor([&] { return !w.findChild<QDialog *>("run"); });
+        w.go(Window::Containers);
+        if (auto *d = w.findChild<QDialog *>("run")) d->show();
     }
     if (auto *d = w.findChild<QDialog *>("run"); d && !real) {
         auto *image = d->findChildren<QLineEdit *>()[0];

@@ -110,8 +110,11 @@ Cr8 does not need a `docker` command. Editors and other tools that bring their o
     cr8 compose watch -d --every 5s      # your own timer, from 100ms up; it is remembered for the project
     cr8 compose watch -d --page 3000     # also reloads the page in your browser
     cr8 compose watch --status           # what happened last, and --stop ends it
+    cr8 compose watch --now              # builds at once, without waiting for the timer
 
-Or press the Hot reload button on a project in the window, and set the timer there. `cr8 compose up --watch` does the same with the logs in front.
+In the window, **Hot reload** in the sidebar has all of this for every project: on and off, the timer, the page, which services, building now, and the
+log with the output of a failed build. A change to the timer counts at once. "Open a project" starts one from its compose file. The lightning button on a project leads there too.
+It goes on when you close the window. `cr8 compose up --watch` does the same in a terminal, with the logs in front.
 
 It needs no setup. Every service with a `build:` is built again when a file in its folder changes, and what `.dockerignore`
 lists does not count. While that happens:
@@ -327,10 +330,10 @@ earlier downloads with Cr8 took 88 to 99 s, which is still slower than Docker.
 
 | | Tests | Run |
 |---|---|---|
-| Linux engine with real containers: networks, volumes, builds, compose, hot reload, restarts | 279 checks | on every change to it |
+| Linux engine with real containers: networks, volumes, builds, compose, hot reload, restarts | 282 checks | on every change to it |
 | Rust code | 47 tests on Linux, 44 on Windows, 34 on macOS | on every change |
 | Windows engine with real containers: the command line, volumes, compose, hot reload | 34 checks | on every change to it |
-| The window, against sample data | 27 checks on each system, 30 on macOS | on every change to it |
+| The window, against sample data | 34 checks on each system, 37 on macOS | on every change to it |
 | Real images on Linux: nginx, Postgres, Redis, Python, Debian, hello-world | 16 checks | by hand |
 | The window against the real Windows engine | 20 checks | by hand |
 | The engine on a Mac: ports, shared folders, volumes, builds, compose, sleep | 29 checks | by hand |
