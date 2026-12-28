@@ -11,7 +11,7 @@ inline QString enc(const QString &s) { return QString::fromLatin1(QUrl::toPercen
 
 class Window : public QMainWindow {
 public:
-    enum Page { Containers, Images, Volumes, Clean, Offline };
+    enum Page { Containers, Reload, Images, Volumes, Clean, Offline };
     enum View { Log, Startup, Settings };
 
     Window() {
@@ -27,6 +27,7 @@ public:
         auto *side = sidebar(); // first, because the pages write their counts into it
         pages = new QStackedWidget;
         pages->addWidget(containersPage());
+        pages->addWidget(reloadPage());
         pages->addWidget(imagesPage());
         pages->addWidget(volumesPage());
         pages->addWidget(cleanPage());
@@ -71,6 +72,7 @@ public:
         nav[p]->setChecked(true);
         if (pages->currentIndex() != Offline) pages->setCurrentIndex(p);
         if (p == Clean) refresh();
+        if (p == Reload) askReload();
     }
     void look(View v) {
         view = v;
@@ -83,6 +85,8 @@ public:
     List *containers, *images, *volumes, *junk;
     QPlainTextEdit *log;
     QWidget *startup, *settings;
+    using Ran = std::function<void(bool, const QByteArray &)>;
+    std::function<void(const QStringList &, Ran)> runner = [this](const QStringList &args, Ran done) { run(args, done); }; // the test has its own
 
 protected:
     // Nothing is asked while the window is minimized, so the engine can go to sleep.
@@ -122,25 +126,47 @@ private:
         QString busy; // the container this is about
     };
 
+    // Files are looked at every so often, and what changed is built and swapped in the background.
+    // `cr8 compose watch` does the work, also after this window is closed. A card shows and changes it for one project.
+    struct Card {
+        QFrame *frame;
+        QLabel *state, *said;
+        Button *power, *open, *now, *logButton, *services;
+        QDoubleSpinBox *every;
+        QComboBox *page;
+        QMenu *menu;
+        QPlainTextEdit *log;
+        QTimer *apply;
+        bool touched = false, working = false; // chosen here but not in use yet, and being turned on or off
+        QString failed;
+    };
+
     QNetworkAccessManager net;
     QTimer soon, again, usageTimer;
     Toast *toast;
-    QStackedWidget *pages, *views, *shelves[4]; // each page shows its list, or a word about why it is empty
+    QStackedWidget *pages, *views, *shelves[5]; // each page shows its list, or a word about why it is empty
     Empty *offline, *noMatch;
-    Button *nav[4], *segments[3], *cleanButton, *newest, *detailStart, *detailStop;
-    QLabel *subtitle[4], *engine, *detailName, *detailState, *found;
-    QLineEdit *filters[3], *finder;
+    Button *nav[5], *segments[3], *cleanButton, *newest, *detailStart, *detailStop;
+    QLabel *subtitle[5], *engine, *detailName, *detailState, *found;
+    QLineEdit *filters[5] = {}, *finder;
     QWidget *details, *bulk, *logTools;
     QSplitter *split;
     LogColors *logColors;
     ShareBar *shares;
-    QAction *startAction, *stopAction, *restartAction, *deleteAction, *shellAction, *browseAction, *editAction;
+    QAction *startAction, *stopAction, *restartAction, *deleteAction, *shellAction, *browseAction, *editAction, *reloadAction;
     QPointer<QNetworkReply> events, logStream;
     QHash<QString, QJsonObject> known; // containers by id
     QHash<QString, QString> busy;      // what is being done to a container
     QHash<QString, QVariantList> history; // recent processor use, for the little graphs
     QHash<QString, Row *> rows;
     QMap<QString, Row *> projects;
+    QMap<QString, Card> cards;            // hot reload, by project
+    QMap<QString, QJsonObject> reloads;
+    QFileSystemWatcher reloadFiles;       // it writes there when something happens
+    QTimer reloadSoon;
+    QScrollArea *cardArea;
+    QWidget *cardList;
+    bool reloadAsked = false;
     QJsonArray imageList, volumeList;
     QString shown, os = "linux";
     bool ownEngine = false; // not Docker's, so it can do more
@@ -269,6 +295,7 @@ private:
         get("/containers/json?all=1", [=, this](const QJsonDocument &d) {
             engineState({});
             showContainers(d);
+            askReload();
             get("/_cr8/ready", [this](const QJsonDocument &r) { showReady(r); }, quiet);
             get("/images/json", [this](const QJsonDocument &i) { imageList = i.array(); showImages(); }, quiet);
             get("/volumes", [this](const QJsonDocument &v) { volumeList = v["Volumes"].toArray(); showVolumes(); }, quiet);
@@ -322,6 +349,7 @@ private:
             QHeaderView { background: %1; border: 0; }
             #pages, #pages QAbstractScrollArea, #pages QScrollArea > QWidget > QWidget { background: %1; }
             QSplitter::handle { background: %1; border-top: 1px solid %2; }
+            #card { background: %1; border: 1px solid %2; border-radius: 10px; }
             #side { background: %4; border-right: 1px solid %2; }
         )").arg(c.surface.name(), c.line.name(), c.accent.name(), c.side.name()));
     }
@@ -347,8 +375,8 @@ private:
         top->addWidget(label("Cr8", 1.3, QFont::DemiBold), 1);
         l->addLayout(top);
         l->addSpacing(16);
-        const std::pair<const char *, const char *> items[]{{"container", "Containers"}, {"image", "Images"}, {"volume", "Volumes"}, {"clean", "Free up space"}};
-        for (int i = 0; i < 4; i++) {
+        const std::pair<const char *, const char *> items[]{{"container", "Containers"}, {"bolt", "Hot reload"}, {"image", "Images"}, {"volume", "Volumes"}, {"clean", "Free up space"}};
+        for (int i = 0; i < Offline; i++) {
             nav[i] = new Button(Button::Nav, items[i].first, items[i].second, keyName(QKeySequence(Qt::CTRL | Qt::Key(Qt::Key_1 + i))));
             connect(nav[i], &QPushButton::clicked, this, [=, this] { go(Page(i)); });
             l->addWidget(nav[i]);
@@ -440,7 +468,7 @@ private:
 
     void shortcuts() {
         const auto key = [this](const QKeySequence &k, auto run) { connect(new QShortcut(k, this), &QShortcut::activated, this, run); };
-        for (int i = 0; i < 4; i++) key(QKeySequence(Qt::CTRL | Qt::Key(Qt::Key_1 + i)), [=, this] { go(Page(i)); });
+        for (int i = 0; i < Offline; i++) key(QKeySequence(Qt::CTRL | Qt::Key(Qt::Key_1 + i)), [=, this] { go(Page(i)); });
         key(QKeySequence::New, [this] { runDialog(); });
         key(QKeySequence::Refresh, [this] { refresh(); });
         key(QKeySequence::Find, [this] {
@@ -501,6 +529,7 @@ private:
         shellAction = action(containers, "terminal", "Open shell", [this] { openShell(chosen(true).first()["Id"].toString()); });
         editAction = action(containers, "rename", "Change…", [this] { edit((chosen(true) + chosen(false)).first()["Id"].toString()); });
         browseAction = action(containers, "globe", "Open in browser", [this] { browse(); });
+        reloadAction = action(containers, "bolt", "Hot reload…", [this] { showReload(chosenProject()); });
         deleteAction = action(containers, "trash", "Delete", [this] { remove(chosen(false)); });
         deleteAction->setShortcuts({Qt::Key_Delete, Qt::Key_Backspace}); // Mac keyboards only have the second
         deleteAction->setShortcutContext(Qt::WidgetShortcut);
@@ -516,7 +545,7 @@ private:
             if (what == "play") command(down, "start");
             else if (what == "stop") command(up, "stop");
             else if (what == "trash") remove(down);
-            else if (what == "restart") hotReload(row->text(0));
+            else if (what == "bolt") showReload(row->text(0));
             else if (what == "terminal" && !up.isEmpty()) openShell(up.first()["Id"].toString());
         };
         connect(containers, &QTreeWidget::itemSelectionChanged, this, [this] { enableActions(); showDetails(); });
@@ -526,6 +555,7 @@ private:
         many->setContentsMargins(0, 0, 0, 0);
         many->addWidget(bound(startAction, Button::Plain, "play", "Start"));
         many->addWidget(bound(stopAction, Button::Plain, "stop", "Stop"));
+        many->addWidget(bound(reloadAction, Button::Plain, "bolt", "Hot reload"));
         many->addWidget(bound(deleteAction, Button::Plain, "trash", "Delete"));
         bulk->hide();
 
@@ -652,108 +682,363 @@ private:
 #endif
     }
 
-    // Runs `cr8 compose` for a project, as this user: the service may not read everyone's files.
-    void compose(QObject *owner, const QString &project, const QStringList &args, std::function<void(bool, const QByteArray &)> done) {
+    // Runs `cr8` as this user: the service may not read everyone's files.
+    void run(const QStringList &args, Ran done) {
+        auto *p = new QProcess(this);
+        p->setProcessChannelMode(QProcess::MergedChannels);
+        connect(p, &QProcess::errorOccurred, this, [=](QProcess::ProcessError e) {
+            if (e != QProcess::FailedToStart) return;
+            p->deleteLater();
+            done(false, p->errorString().toUtf8());
+        });
+        connect(p, &QProcess::finished, this, [=](int code) { p->deleteLater(); done(code == 0, p->readAll()); });
+#ifdef Q_OS_WIN
+        p->setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *a) { a->flags |= CREATE_NO_WINDOW; });
+#endif
+        p->start(program(), args);
+    }
+
+    void compose(const QString &project, const QStringList &args, Ran done) {
         QJsonObject labels;
-        for (const auto &c : std::as_const(known)) if (c["Labels"]["com.docker.compose.project"] == project) labels = c["Labels"].toObject();
+        for (const auto &c : std::as_const(known)) if (projectOf(c) == project) labels = c["Labels"].toObject();
         QStringList all{"compose", "-p", project};
         const QString dir = labels["com.docker.compose.project.working_dir"].toString();
         for (const QString &f : labels["com.docker.compose.project.config_files"].toString().split(',', Qt::SkipEmptyParts)) all << "-f" << f;
         if (!dir.isEmpty()) all << "--project-directory" << dir;
-        auto *p = new QProcess(owner);
-        p->setProcessChannelMode(QProcess::MergedChannels);
-        connect(p, &QProcess::errorOccurred, owner, [=](QProcess::ProcessError e) { if (e == QProcess::FailedToStart) done(false, p->errorString().toUtf8()); });
-        connect(p, &QProcess::finished, owner, [=](int code) { p->deleteLater(); done(code == 0, p->readAll()); });
-#ifdef Q_OS_WIN
-        p->setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *a) { a->flags |= CREATE_NO_WINDOW; });
-#endif
-        p->start(program(), all + args);
+        runner(all + args, done);
     }
 
-    // Hot reload: files are looked at every so often, and what changed is built and swapped in the background.
-    void hotReload(const QString &project) {
-        if (findChild<QDialog *>("reload")) return;
-        auto *d = new QDialog(this);
-        d->setObjectName("reload");
-        d->setAttribute(Qt::WA_DeleteOnClose);
-        d->setWindowTitle("Hot reload: " + project);
-        auto *all = new QVBoxLayout(d);
-        all->setContentsMargins(24, 16, 24, 20);
-        all->setSpacing(8);
-        auto *about = words("When you save a file, Cr8 builds the service again in the background and swaps it when it is ready. If the build fails, the old version keeps running.", true);
-        about->setMinimumWidth(440);
-        all->addWidget(about);
-        auto *line = new QHBoxLayout;
-        auto *every = new QDoubleSpinBox;
-        every->setRange(0.1, 3600);
-        every->setDecimals(1);
-        every->setSingleStep(0.5);
-        every->setValue(1);
-        every->setSuffix(" s");
-        line->addWidget(label("Look for changes every", 1, QFont::DemiBold));
-        line->addWidget(every);
-        line->addStretch();
-        all->addLayout(line);
-        QList<QJsonObject> up;
-        for (const auto &c : std::as_const(known)) if (c["Labels"]["com.docker.compose.project"] == project && isUp(c)) up << c;
-        const auto ports = webPorts(up);
-        auto *page = new QComboBox;
-        page->addItem("No page", 0);
-        for (int p : ports) page->addItem(QString("The page on port %1").arg(p), p);
-        page->setCurrentIndex(ports.isEmpty() ? 0 : 1);
-        auto *second = new QHBoxLayout;
-        second->addWidget(label("Reload in the browser", 1, QFont::DemiBold));
-        second->addWidget(page);
-        second->addStretch();
-        all->addLayout(second);
-        auto *status = words("Asking how it goes");
-        all->addWidget(status);
-        auto *off = new Button(Button::Plain, "stop", "Turn off");
-        auto *cancel = new Button(Button::Plain, {}, "Close");
-        auto *on = new Button(Button::Primary, "restart", "Turn on");
-        off->setVisible(false);
-        off->setAutoDefault(false);
-        cancel->setAutoDefault(false);
-        on->setDefault(true);
-        auto *foot = new QHBoxLayout;
-        foot->addWidget(off);
-        foot->addStretch();
-        foot->addWidget(cancel);
-        foot->addWidget(on);
-        all->addLayout(foot);
-        connect(cancel, &QPushButton::clicked, d, &QDialog::reject);
-        const auto say = [=](const QString &text, bool bad) {
-            status->setText(text.toHtmlEscaped());
-            status->setStyleSheet("color: " + (bad ? Colors::now().red : Colors::now().text).name());
+    static QString projectOf(const QJsonObject &c) { return c["Labels"]["com.docker.compose.project"].toString(); }
+
+    // The project that everything selected belongs to, if it is only one.
+    QString chosenProject() const {
+        const auto all = chosen(true) + chosen(false);
+        for (const auto &c : all) if (projectOf(c) != projectOf(all.first())) return {};
+        return all.isEmpty() ? QString() : projectOf(all.first());
+    }
+
+    // ---- hot reload ----
+
+    QWidget *reloadPage() {
+        const auto opener = [this] {
+            auto *b = new Button(Button::Primary, "folder", "Open a project");
+            connect(b, &QPushButton::clicked, this, [this] { openProject(); });
+            return b;
         };
-        const auto ask = [=, this](bool open) {
-            compose(d, project, {"watch", "--status", "--format", "json"}, [=](bool ok, const QByteArray &out) {
-                if (!ok) return say(QString::fromUtf8(out).trimmed(), true);
-                const auto now = QJsonDocument::fromJson(out);
-                const bool runs = now["On"].toBool();
-                const QString problem = now["Error"].toString(), last = now["Last"].toString();
-                every->setValue(now["Every"].toDouble(1));
-                off->setVisible(runs);
-                on->setText(runs ? "Save" : "Turn on");
-                say(!runs ? "It is off." : !problem.isEmpty() ? problem : last.isEmpty() ? "It is on. Nothing changed yet." : "It is on. Last: " + last, runs && !problem.isEmpty());
-                if (open) if (const QString at = now["Pages"][0].toString(); !at.isEmpty()) QDesktopServices::openUrl(QUrl(at));
-            });
-        };
-        connect(on, &QPushButton::clicked, d, [=, this] {
-            on->setEnabled(false);
-            say("Starting", false);
-            QStringList args{"watch", "-d", "--no-up", "--every", QString::number(every->value(), 'f', 1) + "s"};
-            if (const int p = page->currentData().toInt()) args << "--page" << QString::number(p);
-            const bool open = !off->isVisible();
-            compose(d, project, args, [=](bool ok, const QByteArray &out) {
-                on->setEnabled(true);
-                if (ok) ask(open);
-                else say(QString::fromUtf8(out).trimmed(), true);
-            });
+        cardList = new QWidget;
+        auto *l = new QVBoxLayout(cardList);
+        l->setContentsMargins(20, 0, 20, 20);
+        l->setSpacing(12);
+        l->addWidget(words("Save a file, and Cr8 builds the service again in the background. The old version runs until the new one is ready, and stays if the build fails. This goes on when you close the window.", true));
+        l->addStretch();
+        cardArea = new QScrollArea;
+        cardArea->setFrameShape(QFrame::NoFrame);
+        cardArea->setWidgetResizable(true);
+        cardArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        cardArea->setWidget(cardList);
+        auto *empty = new Empty("bolt", "No projects yet", "Hot reload works with compose projects. Open the compose file of one: Cr8 builds it, starts it, and keeps it up to date while you work.", opener());
+        auto *page = stack({header(Reload, "Hot reload", {opener()}), shelve(Reload, cardArea, empty)});
+        shelves[Reload]->setCurrentIndex(1);
+        connect(&reloadFiles, &QFileSystemWatcher::directoryChanged, this, [this] { reloadSoon.start(80); });
+        reloadSoon.setSingleShot(true);
+        connect(&reloadSoon, &QTimer::timeout, this, [this] { askReload(); });
+        return page;
+    }
+
+    static QString reloadFolder() { return QDir::home().filePath(".cr8/watch"); }
+
+    void openProject() {
+        const QString file = QFileDialog::getOpenFileName(this, "Open a compose file", QDir::homePath(), "Compose files (*.yaml *.yml)");
+        if (file.isEmpty()) return;
+        const QString name = QFileInfo(file).dir().dirName();
+        toast->say("Building and starting " + name + ". The first time can take a while.", Tone::Plain, 0);
+        runner({"compose", "-f", file, "up", "-d", "--watch"}, [=, this](bool ok, const QByteArray &out) {
+            if (ok) good("Hot reload is on for " + name);
+            else warn(lastWords(out));
+            refresh();
         });
-        connect(off, &QPushButton::clicked, d, [=, this] { compose(d, project, {"watch", "--stop"}, [=](bool, auto &) { ask(false); }); });
-        ask(false);
-        d->open();
+    }
+
+    // The end of what a command said, which is where the reason stands.
+    static QString lastWords(const QByteArray &out) {
+        const QString all = QString::fromUtf8(out).trimmed();
+        const auto at = all.lastIndexOf("cr8: ");
+        return at < 0 ? all.section('\n', -4) : all.mid(at + 5);
+    }
+
+    void askReload() {
+        if (std::exchange(reloadAsked, true)) return reloadSoon.start(200), void();
+        runner({"compose", "watch", "--status", "--all", "--format", "json"}, [this](bool ok, const QByteArray &out) {
+            reloadAsked = false;
+            if (reloadFiles.directories().isEmpty() && QFileInfo::exists(reloadFolder())) reloadFiles.addPath(reloadFolder());
+            const auto before = std::exchange(reloads, {});
+            if (ok) for (const QJsonValue v : QJsonDocument::fromJson(out).array()) reloads[v["Project"].toString()] = v.toObject();
+            for (const auto &[name, now] : reloads.asKeyValueRange()) {
+                const QString problem = now["Error"].toString();
+                if (page != Reload && now["On"].toBool() && !problem.isEmpty() && before.contains(name) && before[name]["Error"] != now["Error"]) warn("Hot reload of " + name + ": " + problem);
+            }
+            showReloads();
+        });
+    }
+
+    void showReloads() {
+        int on = 0, bad = 0;
+        for (const auto &name : cards.keys()) {
+            if (!projects.contains(name)) delete cards.take(name).frame;
+        }
+        auto *l = static_cast<QVBoxLayout *>(cardList->layout());
+        int at = 1; // below the words
+        for (const auto &name : projects.keys()) {
+            if (!cards.contains(name)) l->insertWidget(at, makeCard(name));
+            at++;
+            dressCard(name);
+            nameProject(name);
+            const auto now = reloads.value(name);
+            on += now["On"].toBool();
+            bad += now["On"].toBool() && !now["Error"].toString().isEmpty();
+        }
+        shelves[Reload]->setCurrentIndex(projects.isEmpty());
+        nav[Reload]->setNote(bad ? "Problem" : on ? QString("%1 on").arg(on) : QString());
+        subtitle[Reload]->setText(projects.isEmpty() ? " " : on ? QString("On for %1 of %2").arg(on).arg(plural(projects.size(), "project")) : "Off");
+    }
+
+    QWidget *makeCard(const QString &project) {
+        auto &c = cards[project];
+        c.frame = new QFrame;
+        c.frame->setObjectName("card");
+        c.frame->setAccessibleName(project);
+        auto *all = new QVBoxLayout(c.frame);
+        all->setContentsMargins(16, 12, 16, 14);
+        all->setSpacing(10);
+
+        auto *top = new QHBoxLayout;
+        top->setSpacing(6);
+        top->addWidget(label(project, 1.15, QFont::DemiBold));
+        top->addSpacing(6);
+        top->addWidget(c.state = label({}, 0.95, QFont::DemiBold));
+        top->addStretch(1);
+        top->addWidget(c.open = new Button(Button::Plain, "globe", "Open page", "The page that reloads itself"));
+        top->addWidget(c.now = new Button(Button::Plain, "restart", "Build now", "Do not wait for the timer or for a change"));
+        top->addWidget(c.power = new Button(Button::Primary, "bolt", "Turn on"));
+        all->addLayout(top);
+
+        const auto field = [](const QString &title, QWidget *w) {
+            auto *l = new QVBoxLayout;
+            l->setSpacing(4);
+            auto *t = label(title, 0.92, QFont::Normal, true);
+            t->setBuddy(w);
+            l->addWidget(t);
+            l->addWidget(w, 0, Qt::AlignVCenter);
+            w->setMinimumHeight(34);
+            w->setAccessibleName(title);
+            return l;
+        };
+        auto *fields = new QHBoxLayout;
+        fields->setSpacing(18);
+        c.every = new QDoubleSpinBox;
+        c.every->setRange(0.1, 86400);
+        c.every->setDecimals(1);
+        c.every->setSingleStep(0.5);
+        c.every->setValue(1);
+        c.every->setSuffix(" s");
+        c.page = new QComboBox;
+        c.page->setMinimumWidth(150);
+        c.services = new Button(Button::Plain, "down", "All services");
+        c.menu = new QMenu(c.services);
+        fields->addLayout(field("Look for changes every", c.every));
+        fields->addLayout(field("Reload in the browser", c.page));
+        fields->addLayout(field("Services", c.services));
+        fields->addStretch(1);
+        all->addLayout(fields);
+
+        auto *low = new QHBoxLayout;
+        low->addWidget(c.said = words({}), 1);
+        c.said->setTextFormat(Qt::PlainText);
+        low->addWidget(c.logButton = new Button(Button::Ghost, "terminal", "Log"), 0, Qt::AlignTop);
+        c.logButton->setCheckable(true);
+        all->addLayout(low);
+        c.log = new QPlainTextEdit;
+        c.log->setReadOnly(true);
+        c.log->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+        c.log->setFixedHeight(200);
+        c.log->hide();
+        all->addWidget(c.log);
+
+        // While it runs, a change here counts at once. A moment later, so that not every step of the timer does.
+        c.apply = new QTimer(c.frame);
+        c.apply->setSingleShot(true);
+        connect(c.apply, &QTimer::timeout, this, [=, this] { if (reloads.value(project)["On"].toBool()) turnOn(project); });
+        connect(c.every, &QDoubleSpinBox::valueChanged, this, [=, this] { touch(project); });
+        connect(c.page, &QComboBox::activated, this, [=, this] {
+            auto *page = cards[project].page;
+            if (page->currentData() == "other") {
+                bool ok = false;
+                const QString typed = QInputDialog::getText(this, "Another address", "Your page's port, or NEW:PORT to choose the new one too, like 8000:3000", QLineEdit::Normal, {}, &ok).trimmed();
+                if (!cards.contains(project)) return;
+                selectPage(page, ok ? typed : reloads.value(project)["Page"][0].toString());
+                if (!ok) return;
+            }
+            touch(project);
+        });
+        connect(c.menu, &QMenu::triggered, this, [=, this] { nameServices(project); touch(project); });
+        connect(c.services, &QPushButton::clicked, c.menu, [m = c.menu, b = c.services] { m->popup(b->mapToGlobal(QPoint(0, b->height() + 2))); });
+        connect(c.logButton, &QPushButton::toggled, this, [=, this](bool on) { cards[project].log->setVisible(on); showReloadLog(project); });
+        connect(c.power, &QPushButton::clicked, this, [=, this] { reloads.value(project)["On"].toBool() ? turnOff(project) : turnOn(project); });
+        connect(c.now, &QPushButton::clicked, this, [=, this] { compose(project, {"watch", "--now"}, [this](bool ok, const QByteArray &out) { if (!ok) warn(lastWords(out)); }); });
+        connect(c.open, &QPushButton::clicked, this, [=, this] { QDesktopServices::openUrl(QUrl(reloads.value(project)["Pages"][0].toString())); });
+        return c.frame;
+    }
+
+    void touch(const QString &project) {
+        auto &c = cards[project];
+        c.touched = true;
+        c.apply->start(700);
+    }
+
+    static void selectPage(QComboBox *page, const QString &wanted) {
+        if (page->findData(wanted) < 0) page->insertItem(page->count() - 1, "Port " + wanted, wanted);
+        page->setCurrentIndex(page->findData(wanted));
+    }
+
+    void nameServices(const QString &project) {
+        const auto some = pickedServices(project);
+        cards[project].services->setText(some.isEmpty() ? "All services" : some.size() == 1 ? some.first() : plural(some.size(), "service"));
+        cards[project].services->updateGeometry();
+    }
+
+    // Empty means all of them.
+    QStringList pickedServices(const QString &project) const {
+        QStringList out;
+        const auto all = cards[project].menu->actions();
+        for (auto *a : all) if (a->isChecked()) out << a->data().toString();
+        return out.size() == all.size() ? QStringList() : out;
+    }
+
+    // Everything in a card that comes from the project and from `cr8 compose watch --status`.
+    void dressCard(const QString &project) {
+        auto &c = cards[project];
+        const auto now = reloads.value(project);
+        const bool on = now["On"].toBool(), busy = now["Busy"].toBool();
+        const QString problem = !c.failed.isEmpty() ? c.failed : on ? now["Error"].toString() : QString();
+        QList<QJsonObject> mine;
+        QStringList services;
+        for (const auto &k : std::as_const(known)) if (projectOf(k) == project) mine << k, services << k["Labels"]["com.docker.compose.service"].toString();
+        services.removeDuplicates();
+        services.sort();
+
+        // What was chosen here stays until it is in use. Nothing changes under someone's hands either.
+        QStringList have;
+        for (auto *a : c.menu->actions()) have << a->data().toString(); // desktops add shortcuts to the text
+        const bool fresh = !c.touched && !c.menu->isVisible() && !c.page->view()->isVisible();
+        if (fresh || have != services) {
+            QStringList wanted = have.isEmpty() || fresh ? QStringList() : pickedServices(project);
+            if (fresh) for (const QJsonValue s : now["Services"].toArray()) wanted << s.toString();
+            if (have != services) {
+                c.menu->clear();
+                for (const auto &s : std::as_const(services)) {
+                    auto *a = c.menu->addAction(s);
+                    a->setCheckable(true);
+                    a->setData(s);
+                }
+            }
+            for (auto *a : c.menu->actions()) a->setChecked(wanted.isEmpty() || wanted.contains(a->data().toString()));
+            nameServices(project);
+        }
+        if (fresh) {
+            const QSignalBlocker quiet(c.every);
+            if (!now.isEmpty() && !c.every->hasFocus()) c.every->setValue(now["Every"].toDouble(1));
+        }
+        const auto ports = webPorts(mine);
+        if (fresh || c.page->count() == 0) {
+            const QSignalBlocker quiet(c.page);
+            c.page->clear();
+            c.page->addItem("No page", "");
+            for (int p : ports) c.page->addItem(QString("Port %1").arg(p), QString::number(p));
+            c.page->addItem("Another address…", "other");
+            QString wanted;
+            if (now["Page"].isArray()) {
+                QStringList all;
+                for (const QJsonValue p : now["Page"].toArray()) all << p.toString();
+                wanted = all.join(", ");
+            } else {
+                // The first time: the first port that is not a database's or a debugger's.
+                static const QSet<int> others{1433, 1521, 3306, 5432, 5672, 6379, 9092, 9229, 11211, 27017};
+                for (int p : ports) if (wanted.isEmpty() && !others.contains(p)) wanted = QString::number(p);
+            }
+            selectPage(c.page, wanted);
+        }
+
+        const auto colors = Colors::now();
+        const QString state = c.working ? "Working" : busy ? "Building" : !problem.isEmpty() ? "Problem" : on ? "On" : "Off";
+        c.state->setText(state);
+        c.state->setStyleSheet("color: " + (state == "Problem" ? colors.red : state == "On" ? colors.link : colors.dim).name());
+        c.power->become(on ? Button::Plain : Button::Primary, on ? "stop" : "bolt", on ? "Turn off" : "Turn on");
+        c.power->setEnabled(!c.working);
+        c.now->setVisible(on);
+        c.now->setEnabled(!busy && !c.working);
+        c.open->setVisible(on && !now["Pages"][0].toString().isEmpty());
+        const QString last = now["Last"].toString(), time = QLocale().toString(QDateTime::fromSecsSinceEpoch(now["At"].toInteger()).time(), QLocale::ShortFormat);
+        const bool runs = std::any_of(mine.begin(), mine.end(), isUp);
+        c.said->setText((!problem.isEmpty() ? problem + (on ? "\nThe old version keeps running." : "")
+            : !on ? QString(runs ? "Turn it on, and saved files show up in the running containers." : "Turning it on also starts the project.")
+            : last.isEmpty() ? "Nothing changed yet." : last + ", at " + time));
+        c.said->setStyleSheet(problem.isEmpty() ? QString() : "color: " + colors.red.name());
+        c.logButton->setVisible(QFileInfo::exists(QDir(reloadFolder()).filePath(project + ".log")));
+        showReloadLog(project);
+    }
+
+    void showReloadLog(const QString &project) {
+        auto *log = cards[project].log;
+        if (log->isHidden()) return;
+        QFile f(QDir(reloadFolder()).filePath(project + ".log"));
+        if (!f.open(QIODevice::ReadOnly)) return;
+        f.seek(qMax(0, f.size() - 65536));
+        const QString text = LogReader(true).read(f.readAll());
+        if (text == log->toPlainText()) return;
+        log->setPlainText(text);
+        log->verticalScrollBar()->setValue(log->verticalScrollBar()->maximum());
+    }
+
+    void turnOn(const QString &project) {
+        auto &c = cards[project];
+        c.apply->stop();
+        if (c.working) return c.apply->start(700);
+        QStringList args{"watch", "-d", "--every", QString::number(c.every->value(), 'f', 1) + "s"};
+        // Containers that run already stay as they are.
+        if (std::any_of(known.cbegin(), known.cend(), [&](const auto &k) { return projectOf(k) == project && isUp(k); })) args << "--no-up";
+        for (const auto &p : c.page->currentData().toString().split(',', Qt::SkipEmptyParts)) args << "--page" << p.trimmed();
+        c.touched = false;
+        work(project, args + pickedServices(project));
+    }
+    void turnOff(const QString &project) { work(project, {"watch", "--stop"}); }
+
+    void work(const QString &project, const QStringList &args) {
+        cards[project].working = true;
+        cards[project].failed.clear();
+        dressCardLater(project);
+        compose(project, args, [=, this](bool ok, const QByteArray &out) {
+            if (!cards.contains(project)) return;
+            cards[project].working = false;
+            if (!ok) cards[project].failed = lastWords(out);
+            askReload();
+        });
+    }
+    // Only what says that something happens: the fields still show what was just chosen.
+    void dressCardLater(const QString &project) {
+        auto &c = cards[project];
+        c.state->setText("Working");
+        c.state->setStyleSheet("color: " + Colors::now().dim.name());
+        c.power->setEnabled(false);
+        c.now->setEnabled(false);
+    }
+
+    void showReload(const QString &project) {
+        go(Reload);
+        showReloads();
+        if (!cards.contains(project)) return;
+        cardArea->widget()->layout()->activate();
+        cardArea->ensureWidgetVisible(cards[project].frame);
+        cards[project].power->setFocus(Qt::ShortcutFocusReason);
     }
 
     void enableActions() {
@@ -764,6 +1049,7 @@ private:
         deleteAction->setEnabled(!down.isEmpty() && up.isEmpty());
         shellAction->setEnabled(up.size() == 1 && down.isEmpty() && up.first()["State"] == "running");
         browseAction->setEnabled(!webPorts(up).isEmpty());
+        reloadAction->setEnabled(!chosenProject().isEmpty());
         const auto n = up.size() + down.size();
         editAction->setEnabled(ownEngine && n == 1);
         const auto items = containers->selectedItems();
@@ -844,12 +1130,10 @@ private:
                 delete projects.take(name);
                 continue;
             }
-            int up = 0;
-            for (int i = 0; i < p->childCount(); i++) up += isUp(known[static_cast<Row *>(p->child(i))->id()]);
-            p->setData(0, List::Sub, QString("%1 of %2 running").arg(up).arg(p->childCount()));
+            const int up = nameProject(name);
             QStringList can;
             if (up < p->childCount()) can << "play|Start all";
-            if (up) can << "restart|Hot reload" << "stop|Stop all";
+            if (up) can << "bolt|Hot reload" << "stop|Stop all";
             p->setData(6, List::Buttons, can);
         }
         containers->setSortingEnabled(true);
@@ -858,6 +1142,16 @@ private:
         showDetails(before != known.value(shown)["State"].toString());
         static bool first = true;
         if (std::exchange(first, false)) usage();
+    }
+
+    // What stands next to a project's name. Returns how many of its containers run.
+    int nameProject(const QString &name) {
+        auto *p = projects[name];
+        int up = 0;
+        for (int i = 0; i < p->childCount(); i++) up += isUp(known[static_cast<Row *>(p->child(i))->id()]);
+        const auto now = reloads.value(name);
+        p->setData(0, List::Sub, QString("%1 of %2 running").arg(up).arg(p->childCount()) + (!now["On"].toBool() ? "" : now["Error"].toString().isEmpty() ? ", hot reload on" : ", hot reload has a problem"));
+        return up;
     }
 
     void showReady(const QJsonDocument &d) {
@@ -889,6 +1183,7 @@ private:
         top->addWidget(bound(shellAction, Button::Plain, "terminal", "Shell"));
         top->addWidget(bound(browseAction, Button::Plain, "globe", "Open"));
         top->addWidget(bound(editAction, Button::Plain, "rename", "Change"));
+        top->addWidget(bound(reloadAction, Button::Ghost, "bolt", {}));
         top->addWidget(bound(deleteAction, Button::Ghost, "trash", {}));
         auto *close = new Button(Button::Ghost, "close", {}, "Close (Esc)");
         connect(close, &QPushButton::clicked, containers, &QTreeWidget::clearSelection);

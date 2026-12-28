@@ -201,12 +201,27 @@ fn remember(project: &str, change: Value) -> Res<()> {
     Ok(std::fs::rename(new, file)?) // never half written, because others read it at any time
 }
 
+/// What the window and scripts get to know.
+fn describe(project: &str) -> Value {
+    let v = recall(project);
+    let every = v["every"].as_str().and_then(|e| timer(e).ok()).unwrap_or(Duration::from_secs(1));
+    json!({ "Project": project, "On": runs(project), "Busy": v["busy"] == true, "Every": every.as_secs_f64(), "Last": v["last"], "At": v["at"], "Error": v["error"], "Pages": v["pages"], "Page": v["page"], "Services": v["services"] })
+}
+
+fn everyone() -> Res<Vec<String>> {
+    let mut all: Vec<String> = std::fs::read_dir(folder()?)?.flatten().filter_map(|e| Some(e.file_name().to_str()?.strip_suffix(".json")?.to_owned())).collect();
+    all.sort();
+    Ok(all)
+}
+
 fn lock(project: &str) -> Res<File> {
     Ok(File::options().create(true).truncate(false).write(true).open(folder()?.join(format!("{project}.lock")))?)
 }
 
 fn runs(project: &str) -> bool {
-    lock(project).is_ok_and(|f| f.try_lock().is_err()) && recall(project)["on"] == true
+    // Without making the file: the window looks for changes in this folder, and asks this then.
+    let held = || File::options().write(true).open(folder().ok()?.join(format!("{project}.lock"))).ok()?.try_lock().is_err().then_some(());
+    held().is_some() && recall(project)["on"] == true
 }
 
 /// `stop` and `down` mean the whole project, also what works on it in the background.
@@ -261,7 +276,25 @@ fn chosen(a: &Args, project: &str) -> Res<Duration> {
 // ---- the command ----
 
 pub async fn watch(wish: &Wish, args: &[String]) -> Res<u8> {
-    let a = args::read("compose watch", args, &["d,detach", ",every=", ",page=", ",no-up", ",stop", ",status", ",format=", ",quiet", ",prune", "t,timeout=", ",token="], true)?;
+    let a = args::read("compose watch", args, &["d,detach", ",every=", ",page=", ",no-up", ",stop", ",status", ",all", ",now", ",format=", ",quiet", ",prune", "t,timeout=", ",token="], true)?;
+    if a.on("status") && a.on("all") {
+        let all = everyone()?;
+        if a.get("format") == Some("json") {
+            say(&Value::from(all.iter().map(|p| describe(p)).collect::<Vec<_>>()).to_string());
+        } else {
+            all.iter().filter(|p| runs(p)).for_each(|p| say(p));
+        }
+        return Ok(0);
+    }
+    if a.on("now") {
+        let p = load(wish, false)?;
+        if !runs(&p.name) {
+            return Err("hot reload is not on. Turn it on with: cr8 compose watch -d".into());
+        }
+        remember(&p.name, json!({ "now": token() }))?;
+        say("It builds now, in the background. How it went: cr8 compose watch --status");
+        return Ok(0);
+    }
     if a.on("stop") || a.on("status") {
         let p = load(wish, false)?;
         let on = runs(&p.name);
@@ -271,7 +304,7 @@ pub async fn watch(wish: &Wish, args: &[String]) -> Res<u8> {
             remember(&p.name, json!({ "on": false }))?;
             say(if on { "Hot reload is off. The containers keep running." } else { "Hot reload was not on." });
         } else if a.get("format") == Some("json") {
-            say(&json!({ "On": on, "Every": chosen(&a, &p.name)?.as_secs_f64(), "Last": v["last"], "Error": v["error"], "Pages": v["pages"] }).to_string());
+            say(&describe(&p.name).to_string());
         } else if on {
             say(&format!("On, looks for changes every {every}.\nLast: {}", v["last"].as_str().unwrap_or("nothing changed yet")));
             v["pages"].as_array().into_iter().flatten().for_each(|p| say(&format!("Open: {}", text(p))));
@@ -383,7 +416,8 @@ async fn reload(wish: &Wish, how: Reload) -> Res<()> {
     let mut names = p.choose(&how.names, true)?;
     let mut plan_now = plan(&p, wish, &names)?;
     let (mut seen, mut took) = look(&plan_now.places).await?;
-    remember(&project, json!({ "ready": how.token, "every": how.every.as_secs_f64().to_string(), "pages": page.addresses(), "error": "" }))?;
+    remember(&project, json!({ "ready": how.token, "every": how.every.as_secs_f64().to_string(), "pages": page.addresses(), "page": how.pages, "services": how.names, "error": "", "busy": false }))?;
+    let mut asked = recall(&project)["now"].clone();
     say(&format!("Watching {} files of {}, every {}.", seen.iter().map(Files::len).sum::<usize>(), plan_now.rules.iter().map(|r| r.service.as_str()).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", "), nice(how.every)));
     page.addresses().iter().for_each(|a| say(&format!("Open {a}: that page also reloads itself.")));
     // What was saved between the last build and now. Usually nothing, and then this takes a moment only.
@@ -394,18 +428,19 @@ async fn reload(wish: &Wish, how: Reload) -> Res<()> {
         if !work.is_empty() {
             waiting = None;
             let start = Instant::now();
+            remember(&project, json!({ "busy": !first }))?;
             let (done, problems) = apply(&p, &plan_now, &work, &changed, &how, first).await;
             let last = format!("{} {} in {}", done.join(", "), if done.len() == 1 { "is new" } else { "are new" }, nice(start.elapsed()));
             if !done.is_empty() {
                 say(&last);
-                remember(&project, json!({ "last": last }))?;
+                remember(&project, json!({ "last": last, "at": SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() }))?;
             }
             let problem = problems.join("\n");
             if !problem.is_empty() {
                 eprintln!("cr8: {problem}\nThe old version keeps running. It is tried again after the next change.");
             }
             page.problem(&problem);
-            remember(&project, json!({ "error": problem }))?;
+            remember(&project, json!({ "error": problem, "busy": false }))?;
             if !done.is_empty() {
                 // Whether it really runs is found out on the side, so that the next change does not have to wait.
                 let (page, project, done) = (page.clone(), project.clone(), done.clone());
@@ -425,6 +460,7 @@ async fn reload(wish: &Wish, how: Reload) -> Res<()> {
             work.clear();
         }
         first = false;
+        let mut again = false;
 
         // A very large folder is looked at less often, so that this never takes more than a few percent of a processor.
         let until = Instant::now() + how.every.max(took * 20);
@@ -436,6 +472,12 @@ async fn reload(wish: &Wish, how: Reload) -> Res<()> {
             if !wanted(&project, &how.token) {
                 drop(held);
                 return Ok(());
+            }
+            let now = recall(&project)["now"].clone();
+            if now != asked {
+                asked = now;
+                again = true;
+                break;
             }
             if checked.elapsed() > Duration::from_secs(20) {
                 checked = Instant::now();
@@ -450,6 +492,10 @@ async fn reload(wish: &Wish, how: Reload) -> Res<()> {
 
         let (mut new, t) = look(&plan_now.places).await?;
         took = t;
+        if again {
+            say("Building because it was asked for");
+            work = plan_now.rules.iter().filter(|r| r.act == Act::Rebuild).map(|r| (r.service.clone(), Act::Rebuild)).collect();
+        }
         if new == seen {
             continue;
         }

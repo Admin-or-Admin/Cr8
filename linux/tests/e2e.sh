@@ -446,6 +446,8 @@ Y
   web=$($c ps -q web); echo x >web/x.log; sleep 1; same "ignored files change nothing" "$($c ps -q web)" "$web"
   echo 'RUN exit 3' >>web/Dockerfile; broken() { changed | grep -q 'code: 3'; }; soon "a broken build is shown" broken
   same "and the old version runs on" "$(page 7300) $($c ps -q web)" "TWO $web"; sed -i.bak '$d' web/Dockerfile; echo three >web/page; until_ok sees THREE; same "until it is repaired" "$(page 7300)$(changed | grep -o '"problem":""')" 'THREE"problem":""'
+  $c watch -d --every 1h --page 7400:7300 >/dev/null; echo asked >web/page; sleep 1; check "building at once" $c watch --now; until_ok sees ASKED; same "without waiting for the timer" "$(page 7300)" ASKED
+  has "status of all projects" "$($cr8 compose watch --status --all --format json)" '"Every":3600.0,.*"On":true,"Page":\["7400:7300"\],.*"Project":"hot"'; $c watch -d --every 200ms --page 7400:7300 >/dev/null
   echo 2 >api/v; both() { [ "$(for i in 1 2; do $c exec -T --index $i api cat /v; done | tr -d '\n')" = 22 ]; }; soon "every copy of a service is new" both
   live=$($c ps -q live); began=$($c exec -T live cat /began); mkdir -p live/sub; echo b >live/sub/g; until_ok inside live /live/sub/g b; same "files are copied without a restart" "$($c exec -T live cat /live/sub/g) $($c exec -T live cat /began)" "b $began"
   rm live/sub/g; gone() { ! $c exec -T live test -e /live/sub/g; }; soon "and deleted" gone
