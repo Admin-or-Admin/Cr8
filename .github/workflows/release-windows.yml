@@ -1,0 +1,55 @@
+# Publishes a new Windows version when a change to it reaches main. The version number: see .github/next-version.sh
+name: release windows
+on:
+  push:
+    branches: [main]
+    paths: ["windows/**", "shared/**", "window/**", ".github/workflows/release-windows.yml", "!**.md"]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: release-windows # one after the other, so that each gets its own number
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # the tags say which version is next
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4
+        with:
+          version: 6.8.*
+      - name: Set the version
+        run: |
+          version=$(.github/next-version.sh windows)
+          echo "VERSION=$version" >>"$GITHUB_ENV"
+          sed -i.old "s/^version = \".*\"/version = \"$version\"/" windows/Cargo.toml
+      - run: cargo test --release
+        working-directory: windows
+      - run: cargo build --release
+        working-directory: windows
+      - name: Window
+        run: |
+          cmake -S window -B windows/target/window
+          cmake --build windows/target/window --config Release --parallel
+          ctest --test-dir windows/target/window -C Release --output-on-failure
+      - name: Pack
+        run: |
+          name=betterdocker-$VERSION-windows-x86_64
+          mkdir "$name"
+          cp -r windows/target/release/bd.exe windows/target/release/window window/qt-license LICENSE README.md "$name"
+          # The window and Qt need Microsoft's C++ runtime, which not every Windows has.
+          cp "$(cygpath "$(vswhere -latest -property installationPath)")"/VC/Redist/MSVC/14.*/x64/Microsoft.VC*.CRT/*.dll "$name/window"
+          7z a -bso0 "$name.zip" "$name"
+          echo "FILE=$name.zip" >>"$GITHUB_ENV"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          previous=$(git tag -l "windows-v*" --sort=-v:refname | head -1)
+          gh release create "windows-v$VERSION" "$FILE" --target "$GITHUB_SHA" --title "Windows $VERSION" \
+            --generate-notes ${previous:+--notes-start-tag "$previous"}

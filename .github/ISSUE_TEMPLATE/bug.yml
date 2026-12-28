@@ -1,0 +1,44 @@
+name: Something does not work
+description: A crash, a wrong result, or something Docker does and BetterDocker does not
+labels: [bug]
+body:
+  - type: dropdown
+    id: system
+    attributes:
+      label: System
+      options: [Linux, Windows, macOS]
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Versions
+      description: Of your system, and of BetterDocker (the name of the file you downloaded, or the commit you built)
+      placeholder: Fedora 43, linux-v0.1.3
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What did you do?
+      description: The exact commands, and the compose file or Dockerfile if there is one. Take out passwords first.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log of the service
+      description: "On Linux: `journalctl -u betterdocker -n 100`. Look through it for private data before you send it."
+      render: text
+  - type: checkboxes
+    id: docker
+    attributes:
+      label: Docker
+      options:
+        - label: The same commands work with Docker on this computer

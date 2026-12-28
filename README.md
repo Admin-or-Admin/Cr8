@@ -1,37 +1,43 @@
 # BetterDocker
 
-A small replacement for Docker Desktop, written in Rust. No virtual machine, no WSL, no account.
+A small replacement for Docker Desktop, written in Rust, with a native Qt window. No virtual machine, no WSL, no account.
 
-- On Windows it runs Windows images directly on the Windows kernel, with its own engine.
-- On Linux it runs Linux images directly on the Linux kernel, also with its own engine.
+- **Linux:** runs Linux images directly on the Linux kernel, with its own engine.
+- **Windows:** runs Windows images directly on the Windows kernel, also with its own engine.
   Neither uses Docker's engine, containerd or runc.
-- On macOS it has no engine of its own. It connects to the one that is running: Docker Desktop, OrbStack or Colima.
+- **macOS:** has no engine of its own. It connects to the one that is running: Docker Desktop, OrbStack or Colima.
   When you stop that one and start another, it follows.
 
 Linux images do not run on Windows: they need a Linux kernel.
 
+In our tests on Linux, a container starts in 38 ms instead of Docker's 333 ms, and the idle engine uses 3 MB instead of 57 MB.
+See [Tests and benchmarks](#tests-and-benchmarks).
+
 ## Install
 
-Building needs Rust, CMake, a C++ compiler and Qt 6.8 or newer (on Arch `qt6-base`, on Fedora `qt6-qtbase-devel`,
-on Debian 13 `qt6-base-dev`, on macOS `brew install qt cmake`):
+Download the newest version for [Linux](https://github.com/Admin-or-Admin/BetterDocker/releases?q=linux-v), [Windows](https://github.com/Admin-or-Admin/BetterDocker/releases?q=windows-v) or [macOS](https://github.com/Admin-or-Admin/BetterDocker/releases?q=macos-v) and unpack it.
 
-    cargo build --release
-    cmake -S ui -B target/ui                       # on Windows add -DCMAKE_PREFIX_PATH=C:\Qt\6.8.0\msvc2022_64
-    cmake --build target/ui --config Release
-    target/release/bd install                      # add --data D:\Containers to choose the drive
+| System | Then | It needs |
+|---|---|---|
+| Linux | `./bd install` | a 64-bit Intel or AMD processor, systemd, kernel 5.12 or newer with version 2 control groups (the default since about 2021), and `ip`, `iptables` and `curl`. The window needs Qt 6.8 or newer: `qt6-base` on Arch, `qt6-qtbase` on Fedora, `libqt6widgets6` and `libqt6network6` on Debian 13 |
+| Windows | `.\bd.exe install` | one restart, to turn on Windows' Containers feature |
+| macOS | `xattr -dr com.apple.quarantine .` and then `./bd` | an Apple processor, and Docker Desktop, OrbStack or Colima. Nothing is installed |
 
-It asks for admin rights: through the Windows prompt, or on Linux through `pkexec`, or `sudo` where that is missing.
-Run it as yourself, because the user who runs it is the one who may use BetterDocker.
-Windows needs one restart to turn on its Containers feature. On Linux it needs systemd, a 64-bit Intel or AMD processor,
-kernel 5.12 or newer with version 2 control groups (the default since about 2021), and the programs `ip`, `iptables` and `curl`.
-On macOS there is nothing to install: run `target/release/bd`. It uses the `docker`, Compose and buildx you have,
-also those from Homebrew (`brew install docker docker-compose docker-buildx`). Volumes are inside the engine's virtual
-machine there, so renaming one copies it, checks the copy and then deletes the old one. That takes time and space for large volumes.
-Without the two cmake lines you get only the command line, which needs no Qt.
-The installer downloads two command line programs, `docker` and Compose, and checks their checksums. They only send requests to the engine.
+The downloads are not signed yet. That is why macOS needs the `xattr` command, and why Windows may show a warning first.
+
+`bd install` asks for admin rights: through the Windows prompt, or on Linux through `pkexec`, or `sudo` where that is missing.
+Run it as yourself, because the user who runs it is the one who may use BetterDocker. Add `--data D:\Containers` to choose
+where images and volumes go. It downloads two command line programs, `docker` and Compose, and checks their checksums.
+They only send requests to the engine.
+
+On macOS, `bd` uses the `docker`, Compose and buildx you have, also those from Homebrew
+(`brew install docker docker-compose docker-buildx`). Volumes are inside the engine's virtual machine there, so renaming one
+copies it, checks the copy and then deletes the old one. That takes time and space for large volumes.
 
 If Docker is also installed on your Linux computer, both run next to each other. Each has its own containers, images and
 volumes. To see and control Docker's instead: `bd install --attach /var/run/docker.sock`. To go back: `bd install`.
+
+To build it yourself, see [CONTRIBUTING.md](CONTRIBUTING.md#build-and-run).
 
 ## Use
 
@@ -117,8 +123,72 @@ groups. When a container is created, the service adds a one-second health check 
 Whoever can use BetterDocker can control the engine, which equals admin rights on that computer. Only the user who
 installed it, and admins, can connect.
 
-## Test
+## Tests and benchmarks
 
-    cargo test
-    ctest --test-dir target/ui -C Release          # the whole window, against sample data; needs no Docker
-    bash tests/linux.sh ~/.cache/bd-test           # the Linux engine for real, no root needed
+Measured in December 2026. Times are medians. Your numbers will differ; the machines were in normal use, not lab computers.
+
+### Linux against Docker
+
+A laptop with CachyOS, kernel 7.3.9 and Docker 29.10.2. Both ran the same images through the same `docker` command.
+
+| | BetterDocker | Docker |
+|---|---:|---:|
+| `run --rm hello-world` | 38 ms | 333 ms |
+| the same without a network | 21 ms | 304 ms |
+| 30 runs, one after the other | 0.27 s | 3.4 s |
+| Processor time of the engine per run | 10 ms | 159 ms |
+| Memory of the idle engine | 3 MB | 57 MB |
+| Highest memory during the tests | 20 MB | 383 MB |
+| First download of `hello-world` | 1.3 s | 2.3 s |
+| Pulling it again | 0.6 s | 1.3 s |
+
+`bd` answers the most common commands itself, which is faster than going through Docker's client: `bd ps` takes 1.6 ms instead
+of 9.8 ms, and `bd run` 29 ms instead of 42 ms. A download through a published port reached about 8 GB/s.
+
+### Windows against Docker's Windows engine
+
+A PC with Windows 11 Pro (build 26300) and Docker 29.10.2. Both ran the same Windows image.
+
+| | BetterDocker | Docker's `dockerd` |
+|---|---:|---:|
+| `run --rm hello-world` | 8.35 s | 8.42 s |
+| 10 containers at once | 84.5 s | **79.7 s** |
+| Processor time of the engine per run | 31 ms | 125 ms |
+| Memory before the tests | 4.4 MB | 30.4 MB |
+| Memory after the tests | 8.8 MB | 29.5 MB |
+| First download of `nats` | 19.1 s | 27.8 s |
+| Disk space for `hello-world` and `nats` | 672 MB | 815 MB |
+| Size of the engine program | 1.7 MB | 90.5 MB |
+
+Starting takes the same time, because nearly all of it is Windows itself. About 5 seconds are Windows preparing the disk of a
+new container; for one that already exists, that step takes 0.75 seconds. With 10 at once, Docker was a little faster.
+
+Docker Desktop normally runs Linux images on Windows, in a virtual machine. That is different work, so these are not a
+comparison of speed: its Linux `hello-world` took 4.5 s, faster than any Windows container here. The difference is in what
+stays in memory: 268 MB when idle and 2,067 MB after a few runs, against 1.1 MB and 2.4 MB in the same test.
+
+There are no measurements for macOS, because the engine there is not ours.
+
+### What is tested
+
+| | Tests | Run |
+|---|---|---|
+| Linux engine with real containers: networks, volumes, builds, compose, restarts | 203 checks | on every change to it |
+| Rust code | 29 tests on Linux, 22 on Windows | on every change |
+| The window, against sample data | 25 checks on each system | on every change to it |
+| Real images on Linux: nginx, Postgres, Redis, Python, Debian, hello-world | 16 checks | by hand |
+| The window against the real Windows engine | 20 checks | by hand |
+
+Not tested on Windows yet: installing and removing the service, recovery after a crash, interactive terminals and UDP traffic.
+Known there: `bd stats` always shows 0 for the network. On macOS, only the code and the window are tested, not a running engine.
+
+## Contributing
+
+Each system has its own folder, so you can work on one without the others: `linux/`, `windows/` and `macos/`, plus `shared/`
+and `window/` for what all of them use. [CONTRIBUTING.md](CONTRIBUTING.md) says how to build, test and send changes.
+Report security problems [in private](SECURITY.md).
+
+## License
+
+[Apache License 2.0](LICENSE). The window uses Qt under the LGPL 3; its license is in [window/qt-license](window/qt-license).
+BetterDocker is not made by or connected to Docker, Inc.

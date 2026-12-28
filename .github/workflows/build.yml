@@ -1,38 +1,86 @@
-# Builds everything and tests the window on all three systems. The pictures show how it looks on each.
-name: build
-on: [push, pull_request, workflow_dispatch]
+# Checks a pull request. Only the systems whose folder changed are checked; `shared` and `window` belong to all of them.
+# Nothing is released here. That happens after the merge, in the release-*.yml files.
+name: checks
+on:
+  pull_request:
+  workflow_dispatch: # checks everything
 permissions:
   contents: read
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      systems: ${{ steps.find.outputs.systems }}
+      window: ${{ steps.find.outputs.window }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2 # a pull request is checked out as a merge; its first parent is main
+      - id: find
+        run: |
+          files=$(git diff --name-only HEAD^1 | grep -v '\.md$' || true)
+          all='^(shared|window)/|^\.github/workflows/build\.yml$'
+          [ "$GITHUB_EVENT_NAME" = pull_request ] || all=
+          systems=()
+          for system in linux windows macos; do
+            if grep -qE "^$system/|$all" <<<"$files"; then systems+=("\"$system\""); fi
+          done
+          echo "systems=[$(IFS=,; echo "${systems[*]}")]" | tee -a "$GITHUB_OUTPUT"
+          echo "window=$(grep -qE "$all" <<<"$files" && echo true || echo false)" | tee -a "$GITHUB_OUTPUT"
+
+  system:
+    needs: changes
+    if: needs.changes.outputs.systems != '[]'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+        system: ${{ fromJSON(needs.changes.outputs.systems) }}
+    name: ${{ matrix.system }}
+    runs-on: ${{ matrix.system == 'linux' && 'ubuntu-24.04' || format('{0}-latest', matrix.system) }}
     defaults:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
-      - uses: jurplel/install-qt-action@v4
+      - uses: actions/checkout@v7
+      - run: cargo clippy --tests -- -D warnings
+        working-directory: ${{ matrix.system }}
+      - run: cargo test
+        working-directory: ${{ matrix.system }}
+      - if: needs.changes.outputs.window == 'true'
+        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4
         with:
           # Qt 6.8 links to AGL, which Apple has since removed.
-          version: ${{ matrix.os == 'macos-latest' && '6.10.*' || '6.8.*' }}
-      - run: cargo build --release
-      - run: cargo test --release
-      - run: cmake -S ui -B target/ui
-      - run: cmake --build target/ui --config Release --parallel
-      - run: ctest --test-dir target/ui -C Release --output-on-failure
-      - name: Test in the system's own style and take pictures
-        env:
-          QT_QPA_PLATFORM: ${{ matrix.os == 'ubuntu-latest' && 'offscreen' || '' }}
+          version: ${{ matrix.system == 'macos' && '6.10.*' || '6.8.*' }}
+      - name: Window
+        if: needs.changes.outputs.window == 'true'
         run: |
-          test=target/ui/window-test; [ -d target/ui/Release ] && test=target/ui/Release/window-test.exe
-          "$test" pictures/light
-          BD_DARK=1 "$test" pictures/dark
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: window-${{ matrix.os }}
-          path: pictures/**/*.png
+          build=${{ matrix.system }}/target/window
+          cmake -S window -B $build
+          cmake --build $build --config Release --parallel --target window-test
+          ctest --test-dir $build -C Release --output-on-failure
+
+  linux-engine: # runs real containers
+    needs: changes
+    if: contains(needs.changes.outputs.systems, 'linux')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Allow containers without root
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get install -y -q uidmap iproute2 iptables
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >>"$GITHUB_ENV"
+      - run: cd linux && cargo build
+      - run: BD_BIN=$PWD/linux/target/debug/bd bash linux/tests/e2e.sh "$RUNNER_TEMP/engine"
+
+  passed: # the one check that a merge waits for
+    needs: [changes, system, linux-engine]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
