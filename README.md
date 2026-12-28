@@ -81,6 +81,8 @@ The Windows engine speaks Docker's API, so `docker`, Compose, the window and the
 - build or commit images, or import them from a file
 - `docker cp`
 - UDP ports limited to one address
+- pause containers: Windows can only do that with virtual machines
+- share the load between several copies of a compose service: its name leads to the first one
 - make extra networks. In compose files, use the existing one:
 
       networks:

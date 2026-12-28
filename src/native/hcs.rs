@@ -93,9 +93,8 @@ impl System {
         let _ = operate("", 30, None, |op| unsafe { HcsTerminateComputeSystem(self.0, op, null()) });
     }
 
-    pub fn pause(&self, on: bool) -> Res<()> {
-        // SAFETY: the handle is valid; null options are allowed.
-        operate("pausing failed", 30, None, |op| unsafe { if on { HcsPauseComputeSystem(self.0, op, null()) } else { HcsResumeComputeSystem(self.0, op, null()) } }).map(drop)
+    pub fn pause(&self, _on: bool) -> Res<()> {
+        Err("Windows can only pause containers that are virtual machines, and BetterDocker does not use those".into())
     }
 
     fn query(&self, kind: &str) -> Res<Value> {

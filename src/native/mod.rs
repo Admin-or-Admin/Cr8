@@ -175,6 +175,9 @@ struct Run {
     system: Arc<System>,
     process: Arc<Process>,
     helpers: Vec<AbortHandle>,
+    /// Where its file system is.
+    #[cfg(windows)]
+    volume: String,
 }
 
 struct Container {
@@ -339,6 +342,43 @@ impl Native {
     #[cfg(windows)]
     fn leave_networks(&self, id: &str) {
         net::disconnect(id);
+    }
+
+    /// The hosts lines for a container: itself and all that run, those of its own compose project first.
+    #[cfg(windows)]
+    fn names_for(&self, c: &Container) -> String {
+        let project = |m: &Meta| m.config["Labels"]["com.docker.compose.project"].clone();
+        let (mine, mut seen, mut out) = (project(&c.meta()), HashSet::new(), String::new());
+        let mut all: Vec<_> = self.list().iter().filter(|o| o.running() || o.id == c.id).map(|o| (o.id.clone(), o.meta())).filter(|(_, m)| !m.address.0.is_empty()).collect();
+        all.sort_by_key(|(_, m)| project(m) != mine);
+        for (id, m) in all {
+            let aliases = m.nets.get("nat").map(|n| strings(&n["Aliases"])).unwrap_or_default();
+            for name in [m.name, id[..12].to_owned()].into_iter().chain(aliases) {
+                // shortcut: several copies of a service do not take turns, the first one gets it all; that needs a name server.
+                if !name.contains(|c: char| c.is_whitespace() || c == '#') && seen.insert(name.to_lowercase()) {
+                    out += &format!("{}\t{name}\n", m.address.0);
+                }
+            }
+        }
+        out
+    }
+
+    /// Tells every running container who else runs now.
+    #[cfg(windows)]
+    fn share_names(&self) {
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap();
+        for c in self.list() {
+            let names = self.names_for(&c);
+            // Locked while writing, so that the disk is not taken away meanwhile.
+            let run = c.run.lock().unwrap();
+            if let Some(r) = run.as_ref()
+                && c.meta().host["NetworkMode"] != "none"
+                && let Err(e) = layer::write_names(&r.volume, &names)
+            {
+                eprintln!("names for {}: {e}", c.meta().name);
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -687,8 +727,9 @@ impl Native {
             setup::check(&host)?;
             self.wanted_networks(&body)?
         };
+        // One network, so the other names it was given are all there is to remember.
         #[cfg(windows)]
-        let nets = Map::new();
+        let nets: Map<String, Value> = body["NetworkingConfig"]["EndpointsConfig"].as_object().into_iter().flatten().take(1).map(|(_, end)| ("nat".into(), json!({ "Aliases": end["Aliases"] }))).collect();
         #[cfg(windows)]
         if body["HostConfig"]["Isolation"] == "hyperv" {
             return Err(bad("BetterDocker does not use virtual machines, so --isolation=hyperv is not available"));
@@ -944,9 +985,20 @@ impl Native {
         let doc = self.system_config(c, &m, &volume, address.as_ref());
         #[cfg(target_os = "linux")]
         let volumes = if m.started == 0 || m.fill { m.mounts.clone() } else { vec![] };
+        #[cfg(windows)]
+        let (names, place) = {
+            c.meta.lock().unwrap().address = address.as_ref().map(|a| (a.ip.clone(), a.gateway.clone(), a.mac.clone(), a.prefix)).unwrap_or_default();
+            (network.then(|| self.names_for(c)), volume.clone())
+        };
         let started = blocking(move || {
             #[cfg(target_os = "linux")]
             setup::fill_volumes(&volumes, Path::new(&volume))?;
+            #[cfg(windows)]
+            if let Some(names) = names
+                && let Err(e) = layer::write_names(&place, &names)
+            {
+                eprintln!("names for {place}: {e}"); // it runs without them
+            }
             let system = System::start(&id, doc?)?;
             let up = t0.elapsed();
             match system.run(&spec) {
@@ -1030,15 +1082,16 @@ impl Native {
             n.pid = process.id;
             n.ports = m.ports.clone();
             (n.starved, n.fill) = (false, false);
-            #[cfg(windows)]
-            {
-                n.address = address.map(|a| (a.ip, a.gateway, a.mac, a.prefix)).unwrap_or_default();
-            }
             #[cfg(target_os = "linux")]
             n.nets.extend(address.map(|a| a.nets).unwrap_or_default());
             n.health = Value::Null;
         });
-        *c.run.lock().unwrap() = Some(Run { system: system.clone(), process: process.clone(), helpers });
+        *c.run.lock().unwrap() = Some(Run { system: system.clone(), process: process.clone(), helpers, #[cfg(windows)] volume });
+        #[cfg(windows)]
+        {
+            let n = self.clone();
+            let _ = spawn_blocking(move || n.share_names()).await;
+        }
         self.touch_image(&m.image_id);
         self.container_event(c, "start", Value::Null);
         if has_health(&m.config) {
@@ -1084,10 +1137,14 @@ impl Native {
         self.container_event(&c, "die", json!({ "exitCode": code.to_string() }));
         // Tell everyone who waits right away; the cleanup below is not their concern.
         c.life.send_modify(|l| (l.exits, l.exit_code) = (l.exits + 1, code));
+        #[cfg(windows)]
+        let n = self.clone();
         let _ = spawn_blocking(move || {
             system.end();
             drop(system);
             undo();
+            #[cfg(windows)]
+            n.share_names();
         })
         .await;
         drop(busy);

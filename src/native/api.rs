@@ -128,7 +128,7 @@ fn network(m: &Meta) -> Value {
         return json!({ "none": {} });
     }
     let (ip, gateway, mac, prefix) = if m.running { m.address.clone() } else { Default::default() };
-    json!({ "nat": { "NetworkID": NETWORK_ID, "IPAddress": ip, "IPPrefixLen": prefix, "Gateway": gateway, "MacAddress": mac, "Aliases": null } })
+    json!({ "nat": { "NetworkID": NETWORK_ID, "IPAddress": ip, "IPPrefixLen": prefix, "Gateway": gateway, "MacAddress": mac, "Aliases": m.nets.get("nat").map(|n| &n["Aliases"]) } })
 }
 
 const NETWORK_ID: &str = "bd0c4e5d7a1b4f0e9c55be77e2d0c4e2bd0c4e5d7a1b4f0e9c55be77e2d0c4e2";
@@ -394,7 +394,7 @@ impl Native {
             #[cfg(windows)]
             ("GET", ["networks"]) => {
                 let f = Filters::read(&req)?;
-                Ok(reply(&json!(["nat", "none"].iter().filter(|n| f.any("name", |w| n.contains(w))).map(|n| self.network(n)).collect::<Vec<_>>())))
+                Ok(reply(&json!(["nat", "none"].iter().filter(|n| f.any("name", |w| n.contains(w))).map(|n| self.network(n)).filter(|n| f.labels(&n["Labels"])).collect::<Vec<_>>())))
             }
             #[cfg(windows)]
             ("GET", ["networks", name]) if ["nat", "none", NETWORK_ID].contains(name) => Ok(reply(&self.network(if *name == "none" { name } else { "nat" }))),

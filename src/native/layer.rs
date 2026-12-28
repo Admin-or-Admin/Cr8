@@ -518,6 +518,31 @@ pub fn mount(dir: &Path, parents: &[PathBuf]) -> Res<String> {
     }
 }
 
+/// Marks our lines in a hosts file, so that everything else in it stays.
+const OURS: &str = "\t# BetterDocker";
+
+fn with_names(old: &str, names: &str) -> String {
+    let others = old.lines().filter(|l| !l.ends_with(OURS)).map(|l| format!("{l}\r\n"));
+    others.chain(names.lines().map(|l| format!("{l}{OURS}\r\n"))).collect()
+}
+
+/// Puts the names of other containers in the hosts file of a mounted disk. The container may run and could have
+/// put a link there, so this goes through `Root` too.
+pub fn write_names(volume: &str, names: &str) -> Res<()> {
+    let root = Root::open(Path::new(&format!("{}\\", volume.trim_end_matches('\\'))))?;
+    let mut f = root.file(r"Windows\System32\drivers\etc\hosts", FILE_GENERIC_READ | FILE_GENERIC_WRITE, FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE)?;
+    let mut old = Vec::new();
+    (&f).take(1 << 20).read_to_end(&mut old)?;
+    let old = String::from_utf8_lossy(&old);
+    let new = with_names(&old, names);
+    if new != old {
+        f.rewind()?;
+        f.write_all(new.as_bytes())?;
+        f.set_len(new.len() as u64)?;
+    }
+    Ok(())
+}
+
 pub fn disk_size(dir: &Path) -> u64 {
     std::fs::metadata(dir.join("sandbox.vhdx")).map_or(0, |m| m.len())
 }
@@ -559,6 +584,13 @@ mod tests {
         assert_eq!(file_time("1.5"), Some(116_444_736_015_000_000));
         assert_eq!(file_time("1.123456789"), Some(116_444_736_011_234_567));
         assert_eq!(file_time("x"), None);
+    }
+
+    #[test]
+    fn names_replace_only_ours() {
+        let one = with_names("# mine\r\n1.2.3.4 a\r\n", "172.24.0.2\tweb\n");
+        assert_eq!(one, "# mine\r\n1.2.3.4 a\r\n172.24.0.2\tweb\t# BetterDocker\r\n");
+        assert_eq!(with_names(&one, ""), "# mine\r\n1.2.3.4 a\r\n");
     }
 
     /// A link inside an image must not let a later file land outside the layer.
