@@ -1257,11 +1257,19 @@ async fn read_all<F: Future<Output = bool>>(mut pipe: impl AsyncRead + Unpin, mu
 /// Listens on this computer and passes connections to the container. Done here and not by the system's address
 /// translation: that goes around the firewall.
 async fn forward_port(listener: tokio::net::TcpListener, to: net::Goal) {
+    let port = listener.local_addr().map_or(0, |a| a.port());
     let mut open = tokio::task::JoinSet::new(); // dropped with this task, which ends the connections
     loop {
         tokio::select! {
             r = listener.accept() => match r {
-                Ok((a, visitor)) => drop(open.spawn(to.clone().serve(a, visitor))),
+                Ok((a, visitor)) => {
+                    let to = to.clone();
+                    open.spawn(async move {
+                        if let Some(a) = crate::detour::lead(a, visitor, port).await {
+                            to.serve(a, visitor).await;
+                        }
+                    });
+                }
                 Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
             },
             Some(_) = open.join_next() => {}

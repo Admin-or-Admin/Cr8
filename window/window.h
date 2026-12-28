@@ -873,7 +873,7 @@ private:
             auto *page = cards[project].page;
             if (page->currentData() == "other") {
                 bool ok = false;
-                const QString typed = QInputDialog::getText(this, "Another address", "Your page's port, or NEW:PORT to choose the new one too, like 8000:3000", QLineEdit::Normal, {}, &ok).trimmed();
+                const QString typed = QInputDialog::getText(this, "Another address", "The port your page is published at, like 3000", QLineEdit::Normal, {}, &ok).trimmed();
                 if (!cards.contains(project)) return;
                 selectPage(page, ok ? typed : reloads.value(project)["Page"][0].toString());
                 if (!ok) return;
@@ -981,7 +981,7 @@ private:
         const bool runs = std::any_of(mine.begin(), mine.end(), isUp);
         c.said->setText((!problem.isEmpty() ? problem + (on ? "\nThe old version keeps running." : "")
             : !on ? QString(runs ? "Turn it on, and saved files show up in the running containers." : "Turning it on also starts the project.")
-            : last.isEmpty() ? "Nothing changed yet." : last + ", at " + time));
+            : last.isEmpty() ? (now["Pages"].toArray().isEmpty() ? QString("Nothing changed yet.") : "Nothing changed yet. If " + now["Pages"][0].toString() + " was open before, reload it once. From then on it does so itself.") : last + ", at " + time));
         c.said->setStyleSheet(problem.isEmpty() ? QString() : "color: " + colors.red.name());
         c.logButton->setVisible(QFileInfo::exists(QDir(reloadFolder()).filePath(project + ".log")));
         showReloadLog(project);

@@ -616,10 +616,10 @@ pub async fn feed(id: &str, command: &[&str], user: &str, input: &[u8]) -> Res<(
     }
 }
 
-type Raw = TokioIo<hyper::upgrade::Upgraded>;
+pub type Raw = TokioIo<hyper::upgrade::Upgraded>;
 
 /// A request whose connection then carries input and output.
-async fn raw(path: &str, body: Value) -> Res<Raw> {
+pub async fn raw(path: &str, body: Value) -> Res<Raw> {
     let io = platform::dial(&crate::sock()).await.map_err(|e| format!("Cr8 is not running. Run: cr8 doctor ({e})"))?;
     let mut req = request(Method::POST, path, if body.is_null() { empty() } else { full(body.to_string()) })?;
     req.headers_mut().insert(header::CONNECTION, "Upgrade".parse()?);

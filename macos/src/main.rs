@@ -5,6 +5,8 @@
 mod app;
 #[path = "../../shared/cli/mod.rs"]
 mod cli;
+#[path = "../../shared/detour.rs"]
+mod detour;
 #[path = "../../shared/http.rs"]
 mod http;
 #[path = "../../shared/insight.rs"]

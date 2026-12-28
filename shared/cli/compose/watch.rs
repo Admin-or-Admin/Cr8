@@ -470,6 +470,7 @@ async fn reload(wish: &Wish, how: Reload) -> Res<()> {
                 () = async { waiting.as_mut().unwrap().await }, if waiting.is_some() => waiting = None,
             }
             if !wanted(&project, &how.token) {
+                page.close().await; // before someone else may start
                 drop(held);
                 return Ok(());
             }
