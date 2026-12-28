@@ -3,9 +3,7 @@
 #![recursion_limit = "256"] // for one large json!
 #[path = "../../shared/app.rs"]
 mod app;
-#[path = "../../shared/download.rs"]
-mod download;
-#[path = "../../shared/cli.rs"]
+#[path = "../../shared/cli/mod.rs"]
 mod cli;
 #[path = "../../shared/http.rs"]
 mod http;
@@ -13,8 +11,6 @@ mod http;
 mod insight;
 #[path = "../../shared/mcp.rs"]
 mod mcp;
-#[path = "../../shared/secrets.rs"]
-mod secrets;
 #[path = "../../shared/service.rs"]
 mod service;
 #[path = "../../shared/socket.rs"]
@@ -25,7 +21,6 @@ mod install;
 mod machine;
 mod platform;
 mod settings;
-mod tools;
 mod volumes;
 
 use app::*;
@@ -35,13 +30,10 @@ fn main() -> ExitCode {
     app::main()
 }
 
-/// Every command that is Docker's and not ours. The most used ones are done here, which is faster than Docker's client.
+/// Every command that is not about Cr8 itself.
 async fn command(args: &[String]) -> Res<u8> {
     if args[0] == "settings" {
         return settings::cli(&args[1..].iter().map(String::as_str).collect::<Vec<_>>()).await.map(|()| 0);
     }
-    match cli::own(args).await {
-        Some(code) => code,
-        None => docker(secrets::docker_command(args).await?).await,
-    }
+    cli::main(args).await
 }

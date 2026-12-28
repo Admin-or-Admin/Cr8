@@ -1,5 +1,6 @@
 //! Talks to image registries over HTTPS. `web` is the system's own HTTP client, proxies and certificates included.
 use super::web::{self, Answer, Line};
+pub use crate::http::{base64_decode, base64_encode};
 use crate::{Res, http::enc};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -159,7 +160,7 @@ impl Registry {
         }
         match answer.status {
             200 | 206 => Ok(answer),
-            401 | 403 | 404 => Err(format!("pull access denied for {}, repository or tag does not exist or may require 'docker login'", self.image.full()).into()),
+            401 | 403 | 404 => Err(format!("pull access denied for {}, repository or tag does not exist or may need a login: cr8 login", self.image.full()).into()),
             429 => Err(format!("{} says you have reached its download limit. Sign in with 'cr8 login' or try again later", self.image.host).into()),
             code => Err(format!("{} answered with error {code}", self.image.host).into()),
         }
@@ -287,39 +288,6 @@ pub fn hex(b: &[u8]) -> String {
 }
 
 /// Both the normal and the URL-safe alphabet, with or without padding.
-pub fn base64_decode(s: &str) -> Res<Vec<u8>> {
-    let (mut out, mut acc, mut bits) = (Vec::with_capacity(s.len() * 3 / 4), 0u32, 0);
-    for b in s.trim_end().trim_end_matches('=').bytes() {
-        let v = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            _ => return Err("bad base64".into()),
-        };
-        acc = acc << 6 | v as u32;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    Ok(out)
-}
-
-pub fn base64_encode(b: &[u8]) -> String {
-    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for c in b.chunks(3) {
-        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
-        for i in 0..4 {
-            out.push(if i <= c.len() { A[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -38,11 +38,11 @@ Build on the system you want to run it on. For Linux:
 For the others, write `windows` or `macos` in place of `linux`. On Windows, tell the first cmake line where Qt is:
 `-DCMAKE_PREFIX_PATH=C:\Qt\6.8.0\msvc2022_64`.
 
-On a Mac the Linux machine has to be built once more, with a docker for ARM. Cr8 itself will do once it works:
+On a Mac there is also the Linux machine. Cr8 builds it itself, with a version that already works, for example the last release:
 
-    DOCKER=macos/target/release/cr8 macos/vm/build.sh     # into macos/target/release/vm
+    CR8=cr8 macos/vm/build.sh     # into macos/target/release/vm
 
-Without another docker, take the `machine` file from a run of the checks on GitHub, and put `kernel` and `initrd` into that folder.
+Without one, take the `machine` file from a run of the checks on GitHub, and put `kernel` and `initrd` into that folder.
 Do the same after a change to the Linux engine that you want to try on a Mac.
 
 On Linux and Windows, `cr8 install` sets up the background service, with the version you just built. Run it again after a change.

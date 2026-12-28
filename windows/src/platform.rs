@@ -1,4 +1,4 @@
-use crate::{Config, Res, download::Download, http::Body, service::Engine};
+use crate::{Config, Res, http::Body, service::Engine};
 use hyper::{Request, Response, body::Incoming};
 use std::{
     ffi::OsStr,
@@ -33,14 +33,9 @@ pub fn stopped() -> &'static str {
 /// The window's program, inside the folder `window`.
 pub const WINDOW: &str = "Cr8.exe";
 pub const TAR: &str = r"C:\Windows\System32\tar.exe";
-pub const CURL: &str = r"C:\Windows\System32\curl.exe";
 const SERVICE: &str = "Cr8";
 const SHORTCUT: &str = r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Cr8.lnk";
 
-pub const DOWNLOADS: &[Download] = &[
-    ("https://download.docker.com/win/static/stable/x86_64/docker-29.10.2.zip", "3438bfa948dbdc580c02d2f8679589a3ff18876192ee5ec999275b27a67b54bf", ""),
-    ("https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-windows-x86_64.exe", "7a0e8c884521adfb5dbf7c6250f89172cd7f5cb68ce284c401cc3fe1a116f988", "docker-compose.exe"),
-];
 
 pub fn default_sock() -> String {
     r"\\.\pipe\cr8".into()
@@ -50,9 +45,6 @@ pub fn default_install_dir() -> PathBuf {
 }
 pub fn default_data() -> PathBuf {
     r"C:\ProgramData\Cr8".into()
-}
-pub fn docker_host(sock: &str) -> String {
-    format!("npipe://{}", sock.replace('\\', "/"))
 }
 pub fn hide_window(cmd: &mut tokio::process::Command) {
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -220,10 +212,6 @@ pub fn stop_service() -> Res<()> {
 }
 
 pub fn install(dir: &Path) -> Res<()> {
-    // The archive with the docker command also holds Docker's engine, which Cr8 replaces.
-    for extra in ["dockerd.exe", "docker-proxy.exe"] {
-        let _ = std::fs::remove_file(dir.join("engine").join(extra));
-    }
     println!("Turning on the Windows Containers feature...");
     let dism = Command::new(r"C:\Windows\System32\dism.exe").args(["/online", "/enable-feature", "/featurename:Containers", "/all", "/norestart", "/quiet"]).status()?;
     let restart = dism.code() == Some(3010);
@@ -299,9 +287,6 @@ fn edit_path(dir: &Path, add: bool) -> Res<()> {
     Ok(())
 }
 
-pub fn make_executable(_: &Path) -> Res<()> {
-    Ok(())
-}
 
 fn powershell(script: &str) -> Command {
     let mut c = Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
@@ -384,10 +369,6 @@ pub async fn wake() -> Res<()> {
     Ok(()) // Windows starts the service
 }
 
-pub fn finish_command(mut cmd: tokio::process::Command, _: &[String]) -> tokio::process::Command {
-    cmd.env("DOCKER_BUILDKIT", "0"); // our own engine does not have BuildKit
-    cmd
-}
 
 pub fn on_request() {}
 

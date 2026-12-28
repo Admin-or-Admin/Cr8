@@ -2,7 +2,7 @@
 # Tests the engine on a Mac for real, next to yours and without touching it. Build everything first (see CONTRIBUTING.md), then:
 #   macos/tests/e2e.sh NEW_FOLDER        it uses the ports 18096 to 18099, and about 1 GB until it is done
 set -u
-cr8=$(cd "$(dirname "$0")/.." && pwd)/target/release/cr8
+cr8=${CR8_BIN:-$(cd "$(dirname "$0")/.." && pwd)/target/release/cr8}
 [ -n "${1:-}" ] && [ ! -e "$1" ] || { echo "name a folder that does not exist yet"; exit 1; }
 mkdir -p "$1/home" && cd "$1" && work=$PWD || exit 1
 export CR8_HOME=$work/home CR8_SOCKET=$work/s

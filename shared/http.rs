@@ -27,7 +27,7 @@ pub fn reply(v: &Value) -> Response<Body> {
     respond(StatusCode::OK, v)
 }
 
-/// Errors use the engine's own format, so the docker CLI prints the message.
+/// Errors use the engine's own format, so every client prints the message.
 pub fn fail(code: StatusCode, e: impl ToString) -> Response<Body> {
     respond(code, &json!({ "message": e.to_string() }))
 }
@@ -43,7 +43,7 @@ pub async fn send(io: impl Io, req: Request<Body>) -> Res<Response<Incoming>> {
     Ok(tx.send_request(req).await?)
 }
 
-/// Passes a request on, including `docker exec` style connections that turn into raw streams.
+/// Passes a request on, including connections of `exec` and the like that turn into raw streams.
 pub async fn forward(io: impl Io, mut req: Request<Body>) -> Res<Response<Body>> {
     let client = upgrade::on(&mut req);
     let mut res = send(io, req).await?;
@@ -77,8 +77,18 @@ pub async fn checked(res: Response<Incoming>) -> Res<Response<Incoming>> {
 
 /// Calls the Cr8 service.
 pub async fn call(method: Method, path: &str, body: Body) -> Res<Response<Incoming>> {
+    call_with(method, path, body, &[]).await
+}
+
+pub async fn call_with(method: Method, path: &str, body: Body, headers: &[(&'static str, String)]) -> Res<Response<Incoming>> {
     let io = platform::dial(&crate::sock()).await.map_err(|e| format!("Cr8 is not running. Run: cr8 doctor ({e})"))?;
-    checked(send(io, request(method, path, body)?).await?).await
+    let mut req = request(method, path, body)?;
+    for (name, value) in headers {
+        req.headers_mut().insert(*name, value.parse()?);
+    }
+    // When a file could not be read halfway, that is what went wrong, and not the connection.
+    let res = send(io, req).await.map_err(|e| e.source().filter(|_| e.is::<hyper::Error>()).map(ToString::to_string).map_or(e, Into::into))?;
+    checked(res).await
 }
 
 pub async fn get(path: &str) -> Res<Value> {
@@ -134,4 +144,37 @@ pub fn ago(seconds: i64) -> String {
         1_209_600..5_184_000 => format!("{} weeks", s / 604_800),
         _ => format!("{} months", s / 2_592_000),
     }
+}
+
+pub fn base64_decode(s: &str) -> Res<Vec<u8>> {
+    let (mut out, mut acc, mut bits) = (Vec::with_capacity(s.len() * 3 / 4), 0u32, 0);
+    for b in s.trim_end().trim_end_matches('=').bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return Err("bad base64".into()),
+        };
+        acc = acc << 6 | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Ok(out)
+}
+
+pub fn base64_encode(b: &[u8]) -> String {
+    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in b.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            out.push(if i <= c.len() { A[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
 }

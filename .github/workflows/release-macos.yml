@@ -17,7 +17,15 @@ jobs:
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
-      - run: macos/vm/build.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: linux
+          shared-key: linux-arm
+      - name: Build it with Cr8 itself
+        run: |
+          (cd linux && cargo build --release)
+          sudo linux/target/release/cr8 install --owner "$(id -u)"
+          CR8=linux/target/release/cr8 macos/vm/build.sh
       - uses: actions/upload-artifact@v4
         with:
           name: machine
