@@ -51,7 +51,7 @@ jobs:
         run: |
           name=cr8-$VERSION-linux-x86_64
           mkdir "$name"
-          cp -r linux/target/release/cr8 linux/target/release/window LICENSE README.md "$name"
+          cp -r linux/target/release/cr8 linux/target/release/window LICENSE TRADEMARK.md README.md "$name"
           tar -czf "$name.tar.gz" "$name"
           echo "FILE=$name.tar.gz" >>"$GITHUB_ENV"
       - name: Publish

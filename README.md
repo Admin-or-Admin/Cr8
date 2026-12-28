@@ -347,5 +347,7 @@ Report security problems [in private](SECURITY.md).
 
 ## License
 
-[Apache License 2.0](LICENSE). The window uses Qt under the LGPL 3; its license is in [window/qt-license](window/qt-license).
+The code is under the [Apache License 2.0](LICENSE). The name Cr8™ and the logo are not: see [TRADEMARK.md](TRADEMARK.md).
+If you publish your own version, give it another name and logo.
+The window uses Qt under the LGPL 3; its license is in [window/qt-license](window/qt-license).
 Cr8 is not made by or connected to Docker, Inc.
