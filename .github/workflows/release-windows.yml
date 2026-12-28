@@ -53,7 +53,9 @@ jobs:
           mkdir "$name"
           cp -r windows/target/release/cr8.exe windows/target/release/window window/qt-license LICENSE README.md "$name"
           # The window and Qt need Microsoft's C++ runtime, which not every Windows has.
-          cp "$(cygpath "$(vswhere -latest -property installationPath)")"/VC/Redist/MSVC/14.*/x64/Microsoft.VC*.CRT/*.dll "$name/window"
+          # Several versions can be installed. The newest one also works for programs made with an older one.
+          runtime=$(ls -d "$(cygpath "$(vswhere -latest -property installationPath)")"/VC/Redist/MSVC/14.*/x64/Microsoft.VC*.CRT | sort -V | tail -1)
+          cp "$runtime"/*.dll "$name/window"
           7z a -bso0 "$name.zip" "$name"
           echo "FILE=$name.zip" >>"$GITHUB_ENV"
       - name: Publish
