@@ -7,6 +7,8 @@ on:
   workflow_dispatch:
 permissions:
   contents: write
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0 # faster to build and to cache; the release has none either way
 concurrency: release-macos # one after the other, so that each gets its own number
 
 jobs:
@@ -20,15 +22,23 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # the tags say which version is next
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: macos
+          shared-key: macos # the same for pull requests and releases: a pull request can use what main has saved
       - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4
         with:
           version: 6.10.* # 6.8 links to AGL, which Apple has since removed
+          archives: qtbase
+          cache: true
       - name: Set the version
         run: |
           version=$(.github/next-version.sh macos)
           echo "VERSION=$version" >>"$GITHUB_ENV"
           sed -i.old "s/^version = \".*\"/version = \"$version\"/" macos/Cargo.toml
-      - run: cargo test --release
+      - run: cargo clippy --tests -- -D warnings
+        working-directory: macos
+      - run: cargo test
         working-directory: macos
       - run: cargo build --release
         working-directory: macos

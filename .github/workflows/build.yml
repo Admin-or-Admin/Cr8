@@ -6,6 +6,8 @@ on:
   workflow_dispatch: # checks everything
 permissions:
   contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0 # faster to build and to cache
 concurrency:
   group: checks-${{ github.ref }}
   cancel-in-progress: true
@@ -46,6 +48,10 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: ${{ matrix.system }}
+          shared-key: ${{ matrix.system }} # the same for pull requests and releases: a pull request can use what main has saved
       - run: cargo clippy --tests -- -D warnings
         working-directory: ${{ matrix.system }}
       - run: cargo test
@@ -55,6 +61,8 @@ jobs:
         with:
           # Qt 6.8 links to AGL, which Apple has since removed.
           version: ${{ matrix.system == 'macos' && '6.10.*' || '6.8.*' }}
+          archives: qtbase ${{ matrix.system == 'linux' && 'icu' || matrix.system == 'windows' && 'qttools' || '' }}
+          cache: true
       - name: Window
         if: needs.changes.outputs.window == 'true'
         run: |
@@ -62,29 +70,22 @@ jobs:
           cmake -S window -B $build
           cmake --build $build --config Release --parallel --target window-test
           ctest --test-dir $build -C Release --output-on-failure
-
-  linux-engine: # runs real containers
-    needs: changes
-    if: contains(needs.changes.outputs.systems, 'linux')
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - name: Allow containers without root
+      - name: Linux engine, with real containers
+        if: matrix.system == 'linux'
         run: |
+          # The test makes containers without root, in a systemd session that may limit memory, disk and processor use.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          sudo apt-get install -y -q uidmap iproute2 iptables
-          # The tests need a systemd session that may limit memory, disk and processor use. A runner has none.
           sudo mkdir -p /etc/systemd/system/user@.service.d
           printf '[Service]\nDelegate=yes\n' | sudo tee /etc/systemd/system/user@.service.d/delegate.conf
           sudo systemctl daemon-reload
           sudo loginctl enable-linger "$USER"
           sudo systemctl restart "user@$(id -u)"
-          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >>"$GITHUB_ENV"
-      - run: cd linux && cargo build
-      - run: BD_BIN=$PWD/linux/target/debug/bd bash linux/tests/e2e.sh "$RUNNER_TEMP/engine"
+          export XDG_RUNTIME_DIR=/run/user/$(id -u)
+          (cd linux && cargo build)
+          BD_BIN=$PWD/linux/target/debug/bd bash linux/tests/e2e.sh "$RUNNER_TEMP/engine"
 
   passed: # the one check that a merge waits for
-    needs: [changes, system, linux-engine]
+    needs: [changes, system]
     if: always()
     runs-on: ubuntu-latest
     steps:
