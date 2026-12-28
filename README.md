@@ -277,14 +277,15 @@ earlier downloads with Cr8 took 88 to 99 s, which is still slower than Docker.
 
 | | Tests | Run |
 |---|---|---|
-| Linux engine with real containers: networks, volumes, builds, compose, restarts | 203 checks | on every change to it |
-| Rust code | 29 tests on Linux, 22 on Windows, 17 on macOS | on every change |
+| Linux engine with real containers: networks, volumes, builds, compose, restarts | 252 checks | on every change to it |
+| Rust code | 47 tests on Linux, 44 on Windows, 34 on macOS | on every change |
+| Windows engine with real containers: the command line, volumes, compose | 28 checks | on every change to it |
 | The window, against sample data | 26 checks on each system, 29 on macOS | on every change to it |
 | Real images on Linux: nginx, Postgres, Redis, Python, Debian, hello-world | 16 checks | by hand |
 | The window against the real Windows engine | 20 checks | by hand |
 | The engine on a Mac: ports, shared folders, volumes, builds, compose, sleep | 29 checks | by hand |
 
-Not tested on Windows yet: installing and removing the service, recovery after a crash, interactive terminals and UDP traffic.
+Not tested on Windows yet: recovery after a crash, interactive terminals and UDP traffic.
 Known there: `cr8 stats` always shows 0 for the network. On macOS, the automatic checks build the Linux machine but cannot start it.
 
 ## Contributing

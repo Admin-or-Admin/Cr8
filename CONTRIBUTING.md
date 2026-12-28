@@ -54,6 +54,7 @@ On Linux and Windows, `cr8 install` sets up the background service, with the ver
 | Rust code | `cargo test` and `cargo clippy --tests` in the system's folder |
 | The window | `ctest --test-dir linux/target/window -C Release` (sample data, needs no engine) |
 | The Linux engine for real | `bash linux/tests/e2e.sh ~/.cache/cr8-test` (no root, does not touch your containers) |
+| The Windows engine for real | `windows/tests/e2e.sh NEW_FOLDER` in Git Bash, as admin (installs this version, and removes Cr8 afterwards) |
 | The engine on a Mac for real | `macos/tests/e2e.sh NEW_FOLDER` (does not touch your containers) |
 
 Please add a test when you change how something behaves. The code uses long lines and is not formatted with `rustfmt`:
