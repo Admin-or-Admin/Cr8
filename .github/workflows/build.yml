@@ -103,5 +103,10 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     steps:
+      - name: main only takes what dev already has
+        if: github.base_ref == 'main' && (github.head_ref != 'dev' || github.event.pull_request.head.repo.full_name != github.repository)
+        run: |
+          echo "::error::Pull requests go to the branch dev. Press Edit next to the title and choose dev in place of main."
+          exit 1
       # Asks for success by name: a job that found no free computer is neither failed nor cancelled. Skipped: nothing to check.
       - run: ${{ needs.changes.result == 'success' && (needs.system.result == 'success' || needs.system.result == 'skipped') && (needs.machine.result == 'success' || needs.machine.result == 'skipped') }}
