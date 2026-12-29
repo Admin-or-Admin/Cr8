@@ -12,16 +12,24 @@ mount -t mqueue mqueue /dev/mqueue
 mount -t tmpfs -o mode=755 run /run
 mount -t tmpfs -o mode=1777 tmp /tmp
 mount -t cgroup2 cgroup2 /sys/fs/cgroup
-modprobe -a $(cat /etc/modules-at-start) || echo "cr8: some kernel modules are missing"
 mount --make-rshared /
+# What does not depend on each other happens side by side: the network, the disks and the firewall.
+modules() { modprobe -a "$@" || echo "cr8: some kernel modules are missing"; }
+network() {
+  modules virtio_net af_packet
+  # macOS offers IPv6 on this line, but connections over it open and then hang now and then. Containers have IPv4 only anyway.
+  sysctl -qw net.ipv6.conf.eth0.disable_ipv6=1
+  ip link set lo up
+  ip link set eth0 up
+  udhcpc -i eth0 -q -n -t 20 -T 1 -s /sbin/cr8-address || echo "cr8: no network"
+  touch /run/network # the engine waits for this before the first thing that needs it
+}
+modules virtio_pci
+network &
+modules $(grep -E '^(nf|nft|xt|br)_|^(bridge|veth|tun)$' /etc/modules-at-start) & firewall=$!
+modules $(grep -vE '^(nf|nft|xt|br)_|^(bridge|veth|tun)$' /etc/modules-at-start)
 hostname cr8
 sysctl -qw fs.inotify.max_user_watches=1048576 fs.inotify.max_user_instances=8192 vm.max_map_count=1048576 net.ipv4.ip_unprivileged_port_start=0 vm.overcommit_memory=1
-
-# macOS offers IPv6 on this line, but connections over it open and then hang now and then. Containers have IPv4 only anyway.
-sysctl -qw net.ipv6.conf.eth0.disable_ipv6=1
-ip link set lo up
-ip link set eth0 up
-udhcpc -i eth0 -q -n -t 20 -T 1 -s /sbin/cr8-address || echo "cr8: no network"
 
 # Disks are told apart by the name the Mac gives them, never by their order.
 disk() { for d in /sys/block/vd*; do [ "$(cat $d/serial 2>/dev/null)" = "$1" ] && echo /dev/${d##*/} && return; done; }
@@ -37,6 +45,7 @@ mount -o noatime "$data" /data || { echo "cr8: FAILED the disk cannot be used"; 
 
 # Images are only written once, so they are kept compressed, in a file system of their own inside a file. Containers and
 # volumes are not: databases change small parts in place, which was less than half as fast that way.
+# "force", because btrfs otherwise gives up on a whole file after one piece that does not get smaller. That took 28% more space.
 images=/data/engine/images.btrfs layers=/data/engine/layers size=$(blockdev --getsize64 "$data")
 mkdir -p $layers
 if [ ! -e $images ] && ! ls $layers | grep -q json; then # a disk from before this keeps its images as they are
@@ -44,7 +53,7 @@ if [ ! -e $images ] && ! ls $layers | grep -q json; then # a disk from before th
 fi
 if [ -e $images ]; then
   truncate -s $size $images
-  loop=$(losetup -f --show --direct-io=on $images) && mount -t btrfs -o noatime,compress=zstd:1 $loop $layers || { echo "cr8: FAILED the images cannot be read"; exit 1; }
+  loop=$(losetup -f --show --direct-io=on $images) && mount -t btrfs -o noatime,compress-force=zstd:3 $loop $layers || { echo "cr8: FAILED the images cannot be read"; exit 1; }
   btrfs -q filesystem resize max $layers
 fi
 temp=$(disk temp)
@@ -62,4 +71,5 @@ if mount -t virtiofs rosetta /rosetta 2>/dev/null; then
   echo ':rosetta:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00:\xff\xff\xff\xff\xff\xfe\xfe\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/rosetta/rosetta:OCF' > /proc/sys/fs/binfmt_misc/register && touch /run/rosetta
 fi
 mkdir -p /var/run 2>/dev/null; ln -sf /run/cr8.sock /var/run/docker.sock
+wait $firewall
 echo "cr8: ready after $(cut -d' ' -f1 /proc/uptime) s"

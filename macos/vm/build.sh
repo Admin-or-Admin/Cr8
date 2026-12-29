@@ -9,7 +9,6 @@ $cr8 build -f macos/vm/Dockerfile -t cr8-machine .
 id=$($cr8 create cr8-machine)
 trap '$cr8 rm "$id" >/dev/null' EXIT
 mkdir -p "$to"
-$cr8 cp "$id:/out/kernel" "$to/kernel.new"
-$cr8 cp "$id:/out/initrd" "$to/initrd.new"
-mv "$to/kernel.new" "$to/kernel"; mv "$to/initrd.new" "$to/initrd"
+for f in kernel initrd root; do $cr8 cp "$id:/out/$f" "$to/$f.new"; done
+for f in kernel initrd root; do mv "$to/$f.new" "$to/$f"; done
 ls -lh "$to"

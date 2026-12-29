@@ -532,7 +532,7 @@ impl Native {
     }
 
     pub(super) async fn cache_prune(&self, until: i64) -> Api<Value> {
-        let _one = self.pulling.lock().await;
+        let _one = self.pulling.write().await;
         if self.cache.running.load(SeqCst) > 0 {
             return Err(conflict("a build is running and needs the build cache"));
         }
@@ -718,7 +718,7 @@ impl Native {
         stage.base["created"] = json!(stamp(stage.time));
         stage.base["config"] = stage.settings;
         let id = {
-            let _one = self.pulling.lock().await;
+            let _one = self.pulling.write().await;
             self.add_image(stage.base, stage.layers, &wish.tags)?
         };
         let _ = tx.send(line(json!({ "aux": { "ID": id } }))).await;
@@ -825,7 +825,7 @@ impl Native {
     /// Someone who saves a file every minute must not fill the disk with every version of it.
     async fn forget_replaced(&self, wish: &Wish) -> Api<()> {
         let used = std::mem::take(&mut *wish.used.lock().unwrap());
-        let _one = self.pulling.lock().await;
+        let _one = self.pulling.write().await;
         let layers: Vec<String> = {
             let (mut steps, mut slots) = (self.cache.steps.lock().unwrap(), self.cache.slots.lock().unwrap());
             let mut old = slots.remove(&wish.slot).unwrap_or_default();
@@ -863,7 +863,7 @@ impl Native {
 
     /// Turns the folder with a step's changes into a layer and remembers it.
     async fn keep(self: &Arc<Self>, key: &str, made: Scratch, stage: &Stage, step: &str) -> Res<Kept> {
-        let _one = self.pulling.lock().await; // so that nobody removes it as unused before it is remembered
+        let _one = self.pulling.write().await; // so that nobody removes it as unused before it is remembered
         let (n, below) = (self.clone(), stage.layers.last().cloned());
         let (layer, diff) = blocking(move || n.commit_layer(&made.0.join("disk/upper"), below.as_ref())).await?;
         let k = Kept { layer, diff, created: now(), used: now(), step: step.into() };
@@ -919,7 +919,7 @@ impl Native {
         let (dir, parents) = (self.scratch()?, self.layer_dirs(&layers));
         blocking(move || {
             layer::create_writable(&dir.0, &parents)?;
-            layer::mount(&dir.0, &parents)?;
+            layer::mount(&dir.0, &parents, false)?;
             Ok((dir, key))
         })
         .await
@@ -1096,7 +1096,7 @@ impl Native {
         let made = blocking(move || {
             let disk = dir.0.join("disk");
             layer::create_writable(&disk, &parents)?;
-            let merged = PathBuf::from(layer::mount(&disk, &parents)?);
+            let merged = PathBuf::from(layer::mount(&disk, &parents, false)?);
             let copied = (|| -> Res<()> {
                 let goal = join(&workdir, &to);
                 let into = Root::Folder(&merged);

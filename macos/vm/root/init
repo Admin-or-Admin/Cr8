@@ -1,6 +1,0 @@
-#!/bin/sh
-# The first program. Containers cannot start from the kernel's first file system, so everything moves into a normal one.
-mount -t tmpfs -o size=512m,mode=755 none /mnt
-for d in bin sbin lib usr etc root var; do cp -a /$d /mnt/; done
-mkdir -p /mnt/proc /mnt/sys /mnt/dev /mnt/run /mnt/tmp /mnt/data /mnt/temp /mnt/mac /mnt/rosetta
-exec switch_root /mnt /sbin/init

@@ -17,10 +17,10 @@ static void say(Done done, void *context, int fd, NSError *e) {
     done(context, fd, e ? text.UTF8String : NULL);
 }
 
-static VZStorageDeviceConfiguration *disk(const char *path, NSString *name, NSError **e) {
+static VZStorageDeviceConfiguration *disk(const char *path, NSString *name, BOOL fixed, NSError **e) {
     NSURL *url = [NSURL fileURLWithPath:@(path)];
     // Cached, because the framework's own choice can damage data on some versions of macOS. Fsync reaches the disk like for any program.
-    VZDiskImageStorageDeviceAttachment *a = [[VZDiskImageStorageDeviceAttachment alloc] initWithURL:url readOnly:NO cachingMode:VZDiskImageCachingModeCached synchronizationMode:VZDiskImageSynchronizationModeFsync error:e];
+    VZDiskImageStorageDeviceAttachment *a = [[VZDiskImageStorageDeviceAttachment alloc] initWithURL:url readOnly:fixed cachingMode:VZDiskImageCachingModeCached synchronizationMode:VZDiskImageSynchronizationModeFsync error:e];
     if (!a) return nil;
     VZVirtioBlockDeviceConfiguration *d = [[VZVirtioBlockDeviceConfiguration alloc] initWithAttachment:a];
     d.blockDeviceIdentifier = name;
@@ -28,25 +28,27 @@ static VZStorageDeviceConfiguration *disk(const char *path, NSString *name, NSEr
 }
 
 // Returns the machine, or NULL and calls `done` with the reason. Otherwise `done` is called once it runs or failed to.
-void *cr8_vm_start(const char *kernel, const char *initrd, const char *data, const char *temp, const char *log, unsigned cpus, uint64_t memory,
+void *cr8_vm_start(const char *kernel, const char *initrd, const char *root, const char *data, const char *temp, const char *log, unsigned cpus, uint64_t memory,
                   const char *const *folders, const char *const *names, size_t count, Done done, void *context) {
     @autoreleasepool {
         NSError *e = nil;
         VZVirtualMachineConfiguration *c = [[VZVirtualMachineConfiguration alloc] init];
         VZLinuxBootLoader *boot = [[VZLinuxBootLoader alloc] initWithKernelURL:[NSURL fileURLWithPath:@(kernel)]];
         boot.initialRamdiskURL = [NSURL fileURLWithPath:@(initrd)];
+        // rcu*: the kernel otherwise waits several of its slow ticks whenever a network device or firewall rule comes or goes,
+        // which was most of the time that starting and removing a container took.
         // Clearing pages that the machine hands back would make macOS keep them. Programs still only get cleared memory.
-        boot.commandLine = @"console=hvc0 quiet loglevel=4 panic=1 init_on_alloc=0";
+        boot.commandLine = @"console=hvc0 quiet loglevel=4 panic=1 init_on_alloc=0 rcupdate.rcu_expedited=1 rcutree.jiffies_till_first_fqs=0 rcutree.jiffies_till_next_fqs=1";
         c.bootLoader = boot;
         c.platform = [[VZGenericPlatformConfiguration alloc] init];
         c.CPUCount = MIN(MAX(cpus, VZVirtualMachineConfiguration.minimumAllowedCPUCount), VZVirtualMachineConfiguration.maximumAllowedCPUCount);
         c.memorySize = MIN(MAX(memory, VZVirtualMachineConfiguration.minimumAllowedMemorySize), VZVirtualMachineConfiguration.maximumAllowedMemorySize);
 
         NSMutableArray *disks = [NSMutableArray new];
-        for (int i = 0; i < 2; i++) {
-            const char *path = i ? temp : data;
-            if (!path) continue;
-            VZStorageDeviceConfiguration *d = disk(path, i ? @"temp" : @"data", &e);
+        const char *paths[] = { root, data, temp };
+        for (int i = 0; i < 3; i++) {
+            if (!paths[i]) continue;
+            VZStorageDeviceConfiguration *d = disk(paths[i], @[ @"root", @"data", @"temp" ][i], i == 0, &e);
             if (!d) return say(done, context, -1, e), NULL;
             [disks addObject:d];
         }

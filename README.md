@@ -8,11 +8,12 @@ except on a Mac, which cannot run Linux programs without one.
 - **Linux:** runs Linux images directly on the Linux kernel, with its own engine.
 - **Windows:** runs Windows images directly on the Windows kernel, also with its own engine.
 - **macOS:** runs Linux images with the engine from Linux. It works inside a small Linux machine that is part of Cr8,
-  starts in about half a second and needs nothing else: no Docker Desktop, OrbStack or Colima.
+  starts in under 0.4 seconds and needs nothing else: no Docker Desktop, OrbStack or Colima.
 
 Nothing in Cr8 comes from Docker: not the engine, not containerd or runc, and also not the command line or Compose. Linux images do not run on Windows: they need a Linux kernel.
 
 In our tests on Linux, a container starts in 38 ms instead of Docker's 333 ms, and the idle engine uses 3 MB instead of 57 MB.
+On a Mac, a container takes 15 ms instead of 140 ms, and the engine starts in 0.37 s instead of 12.4 s.
 On a Mac, a project with 11 services uses 2.9 GB instead of 4.4 GB. See [Tests and benchmarks](#tests-and-benchmarks).
 
 **Hot reload is built in:** save a file, and Cr8 builds and swaps in the new version in the background, on a timer you choose. Even the page in your browser reloads. [How it works](#hot-reload).
@@ -24,11 +25,11 @@ These are problems people often report with Docker and Docker Desktop, and what 
 | The complaint | What Cr8 does |
 |---|---|
 | [The disk fills up](https://forums.docker.com/t/docker-eating-up-space-like-crazy/145537), and it is hard to find out what may go | `cr8 clean`, or "Free up space" in the window, shows everything with its size and when it was last used, and asks before it deletes. It never picks volumes by itself |
-| On a Mac, [deleting images does not make the disk file smaller](https://dev.to/nixeton/docker-ate-your-disk-reclaiming-20-50gb-on-macos-4k86) | Space goes back to the Mac after you delete something. A new disk takes 11 MB, not 2.1 GB |
+| On a Mac, [deleting images does not make the disk file smaller](https://dev.to/nixeton/docker-ate-your-disk-reclaiming-20-50gb-on-macos-4k86) | Space goes back to the Mac after you delete something. A new disk takes 10 MB, not 2.1 GB |
 | Leftovers of builds and endless logs pile up | Build leftovers go after a week without use. Hot reload deletes the version before. Logs stop at about 20 MB per container |
 | Everything sits on the system drive | You choose where images, volumes and temporary files go, [also later on a Mac](#where-things-are-kept-macos) |
-| It needs a lot of memory, even when idle | The idle engine takes 3 MB on Linux. On a Mac, the Linux machine stops when there is nothing to do |
-| It starts slowly | On a Mac the engine is ready in 0.5 s instead of 12.4 s. On Linux a container starts in 38 ms instead of 333 ms |
+| It needs a lot of memory, even when idle | The idle engine takes 3 MB on Linux. On a Mac, the Linux machine stops after a minute with nothing to do, and then about 10 MB are left |
+| It starts slowly | On a Mac the engine is ready in 0.37 s instead of 12.4 s, and a container runs in 15 ms instead of 140 ms. On Linux a container starts in 38 ms instead of 333 ms |
 | [Compose Watch misses changes](https://forums.docker.com/t/compose-watch-only-detecting-new-files/140840), or [restarts other services too](https://github.com/docker/compose/issues/11695) | [Hot reload](#hot-reload) compares the files themselves, on your timer, and replaces only the service that changed |
 | Files made by a container [belong to root](https://github.com/moby/moby/issues/2259) | On Linux, one tick or `--label cr8.own-files=true` makes them yours |
 | A port is taken, and nobody says by what | `cr8 doctor 5432` tells you |
@@ -142,7 +143,7 @@ The window has these under Settings, and the command line under `cr8 settings`:
     cr8 settings temp /Volumes/SSD/temp               # downloads and builds
     cr8 settings memory 4g
     cr8 settings cpus 4
-    cr8 settings sleep 5                              # minutes with nothing to do before it stops; "off" never stops
+    cr8 settings sleep 1                              # minutes with nothing to do before it stops; "off" never stops
     cr8 settings tidy 7                               # days before unused leftovers of builds go; "off" keeps them
 
 - A move to another drive copies first and checks the copy. The original is deleted only after the engine runs from the new place.
@@ -157,7 +158,7 @@ The window has these under Settings, and the command line under `cr8 settings`:
 
 What happens by itself:
 
-- Images are stored compressed. PostgreSQL's takes 267 MB instead of 525 MB. Volumes are not, because that made databases less than half as fast.
+- Images are stored compressed. PostgreSQL's takes 199 MB instead of 498 MB. Volumes are not, because that made databases less than half as fast.
 - Deleted data gives its space back to the Mac.
 - Temporary files go when a download or build ends. What a crash leaves behind goes at the next start.
 - The build cache, and images that lost their name to a newer build, go when nothing used them for a week.
@@ -247,9 +248,9 @@ groups. When a container is created, the service adds a one-second health check 
 
 On a Mac the service starts a small Linux machine (Alpine's kernel and a few megabytes of programs) through Apple's
 Virtualization framework, and the engine runs in there. The two talk over a direct line between machine and Mac, not over the network.
-About half a minute after containers stop needing memory, most of it goes back to macOS. With no container running and nothing connected
-for five minutes, the machine stops, and the next command starts it. When a shared file changes on the Mac, the service tells Linux, so programs that
-reload by themselves notice.
+Memory that Linux has used once stays with the machine until it stops: macOS does not take it back earlier, also when Linux offers it.
+So Cr8 keeps its own use small, and stops the machine when no container runs and nothing is connected for a minute. The next command starts it again.
+When a shared file changes on the Mac, the service tells Linux, so programs that reload by themselves notice.
 
 Whoever can use Cr8 can control the engine, which equals admin rights on that computer. Only the user who
 installed it, and admins, can connect.
@@ -300,19 +301,19 @@ stays in memory: 268 MB when idle and 2,067 MB after a few runs, against 1.1 MB 
 
 ### macOS against Docker in Colima
 
-A MacBook with an M2 and 8 GB of memory, on 28 December 2026. "Docker" is Docker's own engine in Colima 0.10.1. Docker Desktop
+A MacBook with an M2 and 8 GB of memory. Docker was measured on 28 December 2026, Cr8 again on 29 December after the changes below. "Docker" is Docker's own engine in Colima 0.10.1. Docker Desktop
 was not measured. Both had 4 processors, 4 GB and a new, empty disk. Memory is what macOS counts for the whole Linux machine.
 
 | | Cr8 | Docker (Colima) |
 |---|---:|---:|
-| Start the engine | 0.5 s | 12.4 s |
-| Run a container | 39 ms | 140 ms |
+| Start the engine | 0.37 s | 12.4 s |
+| Run a container | 15 ms | 140 ms |
 | 30 containers at once | 0.12 s | 1.55 s |
-| Memory with no containers | 425 MB, and about 10 MB once it sleeps after 5 minutes | 1087 MB |
+| Memory with no containers | 322 MB, and about 10 MB once it sleeps after a minute | 1087 MB |
 | Processor time when idle, per minute | 0.4 s | 0.6 s |
-| New, empty disk | 11 MB | 2.1 GB |
+| New, empty disk | 10 MB | 2.1 GB |
 
-A real project with 11 services (Kafka, ZooKeeper, PostgreSQL, Elasticsearch, six Python services and a web page):
+A real project with 11 services, measured on 28 December, before those changes (Kafka, ZooKeeper, PostgreSQL, Elasticsearch, six Python services and a web page):
 
 | | Cr8 | Docker (Colima) |
 |---|---:|---:|
@@ -327,12 +328,43 @@ A real project with 11 services (Kafka, ZooKeeper, PostgreSQL, Elasticsearch, si
 The project was measured once on each, so small differences mean little. Building and downloading also depend on the internet:
 earlier downloads with Cr8 took 88 to 99 s, which is still slower than Docker.
 
+#### What made it faster on a Mac
+
+The version of 28 December against that of 29 December 2026, on the same MacBook, each with a new disk, 4 processors and 4 GB:
+
+| | Before | After |
+|---|---:|---:|
+| Run a container | 39 ms | 15 ms |
+| Run a container without a network | 9.0 ms | 8.8 ms |
+| 30 containers at once | 0.13 s | 0.12 s |
+| Start the engine | 0.51 s | 0.37 s |
+| Start the engine and download `alpine` | 5.2 s | 2.5 s |
+| Download 5 images at once (PostgreSQL, Redis, Python, nginx, Node.js) | 44 s | 29 s |
+| Space for those and `alpine` | 1.03 GB | 0.77 GB |
+| Memory with no containers | 390 MB | 322 MB |
+| Memory after downloading them | 1.1 GB | 1.0 GB |
+
+What we found, for anyone who builds something similar:
+
+- **Most of a container's start was waiting.** Linux waits for several ticks of its clock whenever a network card or firewall rule comes or
+  goes. Three settings of the kernel (`rcu_expedited` and two about `fqs`) end that. Of the 15 ms that are left, about 4 are macOS starting the command itself.
+- **Taking a container apart wrote its files to the disk first,** also with `--rm`, where they are deleted right after. Those are not written out any more.
+- **The Mac answers no questions about names for about two seconds after the machine starts,** unless they come over TCP. So Cr8 asks that way too.
+- **btrfs gives up on compressing a file too early.** `compress-force=zstd:3` made the images 22% smaller than `compress=zstd:1`. Writing them
+  took 4.2 s instead of 3.5 s, and reading them took the same.
+  This counts for images that are downloaded or built from now on.
+- **Images are downloaded side by side,** and each layer is unpacked while it is still arriving.
+- **The machine's own system is a compressed disk** that is read as needed, and no longer copied into memory.
+- **macOS does not take memory back from a running machine.** After containers had used 1 GB and ended, the Mac still counted all of it, also when Linux
+  gave it up in whole pages of 16 KB. Only stopping the machine helps, so that now happens after one minute instead of five, and downloads may
+  fill at most 384 MB with files. That limit makes large downloads about 15% slower than they could be, but halves the memory they leave behind.
+
 ### What is tested
 
 | | Tests | Run |
 |---|---|---|
 | Linux engine with real containers: networks, volumes, builds, compose, hot reload, restarts | 287 checks | on every change to it |
-| Rust code | 47 tests on Linux, 44 on Windows, 34 on macOS | on every change |
+| Rust code | 53 tests on Linux, 44 on Windows, 39 on macOS | on every change |
 | Windows engine with real containers: the command line, volumes, compose, hot reload | 34 checks | on every change to it |
 | The window, against sample data | 34 checks on each system, 37 on macOS | on every change to it |
 | Real images on Linux: nginx, Postgres, Redis, Python, Debian, hello-world | 16 checks | by hand |

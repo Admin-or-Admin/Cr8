@@ -39,11 +39,11 @@ pub async fn wake() -> Res<()> {
     let log = std::fs::File::create(crate::install_dir().join("service.log"))?;
     // A process group of its own, so closing the terminal does not end it.
     std::os::unix::process::CommandExt::process_group(&mut Command::new(crate::me()?), 0).arg("daemon").stdin(quiet()).stdout(quiet()).stderr(log).spawn()?;
-    for _ in 0..50 {
+    for _ in 0..1000 {
         if dial(&sock()).await.is_ok() {
             return Ok(());
         }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     Err("the Cr8 service did not start".into())
 }

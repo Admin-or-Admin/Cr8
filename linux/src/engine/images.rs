@@ -96,7 +96,7 @@ impl Native {
         let (disk, parents) = (c.disk(), self.layer_dirs(&c.meta().layers));
         blocking(move || {
             let _busy = busy; // so that it cannot start or go away meanwhile
-            let root = layer::mount(&disk, &parents)?;
+            let root = layer::mount(&disk, &parents, false)?;
             let r = f(Root::Folder(Path::new(&root)));
             layer::unmount(&disk);
             r
@@ -206,7 +206,7 @@ impl Native {
         for change in changes.lines() {
             build::change(&mut settings, change).map_err(bad)?;
         }
-        let _one = self.pulling.lock().await;
+        let _one = self.pulling.write().await;
         let system = c.run.lock().unwrap().as_ref().map(|r| r.system.clone()).filter(|_| pause && !m.paused);
         if let Some(s) = &system {
             s.pause(true)?;
@@ -246,11 +246,11 @@ impl Native {
         }
         let tags = named(&repo, &tag)?;
         let upload = self.spool(req).await?;
-        let _one = self.pulling.lock().await;
+        let _one = self.pulling.write().await;
         let n = self.clone();
         let (chain, diff) = blocking(move || {
             let dir = n.scratch()?;
-            layer::unpack_layer(File::open(&upload.0)?, &dir.0, |_| true)?;
+            layer::unpack_layer(File::open(&upload.0)?, None, &dir.0, |_| true)?;
             n.commit_layer(&dir.0, None)
         })
         .await
@@ -321,7 +321,7 @@ impl Native {
 
     pub(super) async fn load(self: &Arc<Self>, req: Request<Incoming>) -> Api<Response<Body>> {
         let upload = self.spool(req).await?;
-        let _one = self.pulling.lock().await;
+        let _one = self.pulling.write().await;
         let n = self.clone();
         let names = blocking(move || {
             let dir = n.scratch()?;
@@ -340,7 +340,7 @@ impl Native {
                 let mut chains: Vec<String> = vec![];
                 for (file, diff) in files.iter().zip(&diffs) {
                     let to = n.scratch()?;
-                    layer::import(open(file)?, &to.0, &[], diff, |_| true)?;
+                    layer::import(open(file)?, None, &to.0, &[], diff, |_| true)?;
                     let below = chains.last().cloned();
                     let (chain, own) = n.commit_layer(&to.0, below.as_ref())?;
                     if own != *diff {
