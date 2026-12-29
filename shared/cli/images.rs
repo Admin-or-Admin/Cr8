@@ -43,6 +43,12 @@ pub async fn list(args: &[String]) -> Res<u8> {
 }
 
 /// Downloads an image and shows how far it is.
+/// The TCP ports that an image says its program listens on.
+pub async fn image_ports(name: &str) -> Res<Vec<u16>> {
+    let v = get(&format!("/images/{}/json", path(name))).await?;
+    Ok(v["Config"]["ExposedPorts"].as_object().into_iter().flatten().filter_map(|(p, _)| p.strip_suffix("/tcp").unwrap_or(p).parse().ok()).collect())
+}
+
 pub async fn pull_one(image: &str, platform: &str, quiet: bool) -> Res<()> {
     let mut layers = progress::Layers::new();
     pull_with(image, platform, |v| if !quiet { layers.show(v) }).await

@@ -11,7 +11,7 @@ inline QString enc(const QString &s) { return QString::fromLatin1(QUrl::toPercen
 
 class Window : public QMainWindow {
 public:
-    enum Page { Containers, Reload, Images, Volumes, Clean, Offline };
+    enum Page { Containers, Reload, Images, Volumes, Clean, GitHub, Offline };
     enum View { Log, Startup, Settings };
 
     Window() {
@@ -31,6 +31,7 @@ public:
         pages->addWidget(imagesPage());
         pages->addWidget(volumesPage());
         pages->addWidget(cleanPage());
+        pages->addWidget(gitPage());
         auto *wake = new Button(Button::Primary, "play", "Start the engine");
         connect(wake, &QPushButton::clicked, this, [this] {
             toast->say("Starting the engine", Tone::Plain, 0);
@@ -73,6 +74,7 @@ public:
         if (pages->currentIndex() != Offline) pages->setCurrentIndex(p);
         if (p == Clean) refresh();
         if (p == Reload) askReload();
+        if (p == GitHub) askGit();
     }
     void look(View v) {
         view = v;
@@ -82,11 +84,15 @@ public:
         showDetails(true);
     }
 
-    List *containers, *images, *volumes, *junk;
+    List *containers, *images, *volumes, *junk, *repos;
     QPlainTextEdit *log;
     QWidget *startup, *settings;
     using Ran = std::function<void(bool, const QByteArray &)>;
     std::function<void(const QStringList &, Ran)> runner = [this](const QStringList &args, Ran done) { run(args, done); }; // the test has its own
+    // The same for what takes long: gives it an input, hears every line at once, and returns how to stop it.
+    using Line = std::function<void(const QString &)>;
+    std::function<std::function<void()>(const QStringList &, const QByteArray &, Line, Ran)> streamer = [this](const QStringList &args, const QByteArray &input, Line line, Ran done) { return stream(args, input, line, done); };
+    std::function<QString()> pickFolder = [this] { return QFileDialog::getExistingDirectory(this, "Choose the folder that your repositories go into", QDir::homePath()); };
 
 protected:
     // Nothing is asked while the window is minimized, so the engine can go to sleep.
@@ -109,6 +115,7 @@ protected:
         containers->setColumnHidden(4, width() < 980);
         containers->setColumnHidden(5, width() < 900);
         images->setColumnHidden(2, width() < 900);
+        repos->setColumnHidden(3, width() < 1000);
     }
     void closeEvent(QCloseEvent *e) override {
         QSettings s;
@@ -144,12 +151,12 @@ private:
     QNetworkAccessManager net;
     QTimer soon, again, usageTimer;
     Toast *toast;
-    QStackedWidget *pages, *views, *shelves[5]; // each page shows its list, or a word about why it is empty
-    Empty *offline, *noMatch;
-    Button *nav[5], *segments[3], *cleanButton, *newest, *detailStart, *detailStop;
-    QLabel *subtitle[5], *engine, *detailName, *detailState, *found;
-    QLineEdit *filters[5] = {}, *finder;
-    QWidget *details, *bulk, *logTools;
+    QStackedWidget *pages, *views, *shelves[6]; // each page shows its list, or a word about why it is empty
+    Empty *offline, *noMatch, *gitLink, *gitWait;
+    Button *nav[6], *gitToken, *gitCancel, *gitFolder, *segments[3], *cleanButton, *newest, *detailStart, *detailStop;
+    QLabel *subtitle[6], *engine, *detailName, *detailState, *found;
+    QLineEdit *filters[6] = {}, *finder;
+    QWidget *details, *bulk, *logTools, *gitTools;
     QSplitter *split;
     LogColors *logColors;
     ShareBar *shares;
@@ -167,7 +174,13 @@ private:
     QScrollArea *cardArea;
     QWidget *cardList;
     bool reloadAsked = false;
-    QJsonArray imageList, volumeList;
+    QJsonObject git;                      // what `cr8 github status` says
+    QHash<QString, QString> repoBusy;     // what is being done with a repository
+    QHash<QString, std::pair<bool, QByteArray>> repoSaid; // how it went the last time, and everything it said
+    QString gitCode, gitPageUrl;          // while someone signs in with the browser
+    std::function<void()> gitStop;
+    bool reposAsked = false;
+    QJsonArray imageList, volumeList, repoList;
     QString shown, os = "linux";
     bool ownEngine = false; // not Docker's, so it can do more
     QWidget *ages;
@@ -376,12 +389,14 @@ private:
         l->addLayout(top);
         l->addSpacing(16);
         const std::pair<const char *, const char *> items[]{{"container", "Containers"}, {"bolt", "Hot reload"}, {"image", "Images"}, {"volume", "Volumes"}, {"clean", "Free up space"}};
-        for (int i = 0; i < Offline; i++) {
-            nav[i] = new Button(Button::Nav, items[i].first, items[i].second, keyName(QKeySequence(Qt::CTRL | Qt::Key(Qt::Key_1 + i))));
+        const auto entry = [&](int i, const char *glyph, const char *name) {
+            nav[i] = new Button(Button::Nav, glyph, name, keyName(QKeySequence(Qt::CTRL | Qt::Key(Qt::Key_1 + i))));
             connect(nav[i], &QPushButton::clicked, this, [=, this] { go(Page(i)); });
             l->addWidget(nav[i]);
-        }
+        };
+        for (int i = 0; i < GitHub; i++) entry(i, items[i].first, items[i].second);
         l->addStretch();
+        entry(GitHub, "github", "GitHub");
 #ifdef Q_OS_MACOS
         // Also there when the engine does not start, because a missing drive is put right here.
         auto *prefs = new Button(Button::Nav, "settings", "Settings", keyName(QKeySequence::Preferences));
@@ -472,7 +487,7 @@ private:
         key(QKeySequence::New, [this] { runDialog(); });
         key(QKeySequence::Refresh, [this] { refresh(); });
         key(QKeySequence::Find, [this] {
-            auto *f = page == Containers && details->isVisible() && view == Log && details->isAncestorOf(QApplication::focusWidget()) ? finder : page < Clean ? filters[page] : nullptr;
+            auto *f = page == Containers && details->isVisible() && view == Log && details->isAncestorOf(QApplication::focusWidget()) ? finder : filters[page];
             if (!f) return;
             f->setFocus(Qt::ShortcutFocusReason);
             f->selectAll();
@@ -512,7 +527,7 @@ private:
         }
         shelves[Containers]->setCurrentIndex(known.isEmpty() ? 1 : visible ? 0 : 2);
         noMatch->text->setText("Nothing here is called " + want + ", and no image or project is either.");
-        for (auto [p, list] : {std::pair(Images, images), std::pair(Volumes, volumes)}) {
+        for (auto [p, list] : {std::pair(Images, images), std::pair(Volumes, volumes), std::pair(GitHub, repos)}) {
             for (int i = 0; i < list->topLevelItemCount(); i++) list->topLevelItem(i)->setHidden(!list->topLevelItem(i)->text(0).contains(filters[p]->text().trimmed(), Qt::CaseInsensitive));
         }
     }
@@ -696,6 +711,44 @@ private:
         p->setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *a) { a->flags |= CREATE_NO_WINDOW; });
 #endif
         p->start(program(), args);
+    }
+
+    std::function<void()> stream(const QStringList &args, const QByteArray &input, Line line, Ran done) {
+        auto *p = new QProcess(this);
+        auto all = std::make_shared<QByteArray>();
+        auto rest = std::make_shared<QByteArray>();
+        const auto read = [=] {
+            const auto data = p->readAll();
+            *all += data;
+            *rest += data;
+            // Progress is written over and over into the same line, with \r.
+            rest->replace('\r', '\n');
+            for (qsizetype n; (n = rest->indexOf('\n')) >= 0;) {
+                const auto text = QString::fromUtf8(rest->left(n)).trimmed();
+                rest->remove(0, n + 1);
+                if (!text.isEmpty()) line(text);
+            }
+        };
+        p->setProcessChannelMode(QProcess::MergedChannels);
+        connect(p, &QProcess::readyRead, this, read);
+        connect(p, &QProcess::errorOccurred, this, [=](QProcess::ProcessError e) {
+            if (e != QProcess::FailedToStart) return;
+            p->deleteLater();
+            done(false, p->errorString().toUtf8());
+        });
+        connect(p, &QProcess::finished, this, [=](int code, QProcess::ExitStatus how) { p->deleteLater(); read(); done(code == 0 && how == QProcess::NormalExit, *all); });
+#ifdef Q_OS_WIN
+        p->setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *a) { a->flags |= CREATE_NO_WINDOW; });
+#endif
+        p->start(program(), args);
+        p->write(input);
+        p->closeWriteChannel();
+        return [this, p = QPointer(p)] {
+            if (!p) return;
+            p->disconnect(this);
+            p->kill();
+            p->deleteLater();
+        };
     }
 
     void compose(const QString &project, const QStringList &args, Ran done) {
@@ -1137,6 +1190,7 @@ private:
             p->setData(6, List::Buttons, can);
         }
         containers->setSortingEnabled(true);
+        for (int i = 0; i < repos->topLevelItemCount(); i++) dressRepo(static_cast<Row *>(repos->topLevelItem(i)));
         applyFilter();
         enableActions();
         showDetails(before != known.value(shown)["State"].toString());
@@ -1678,6 +1732,296 @@ private:
             else warn(freed + ", but not everything could go:\n" + problems.join('\n'));
             refresh();
         }, [this](const QString &e, int) { warn(e); refresh(); });
+    }
+
+    // ---- GitHub ----
+
+    // `cr8 github` does the work: it signs in, lists the repositories, and clones, builds and starts one.
+    QWidget *gitPage() {
+        repos = new List({"Repository", "State", "", "Last push", ""});
+        // A list leaves out a button that does not fit, and this one has to be there with large letters too.
+        repos->widths({190, qMax(150, repos->fontMetrics().horizontalAdvance("Build and run") + 40), 110, 80});
+        repos->sortByColumn(3, Qt::DescendingOrder);
+        repos->setSelectionMode(QAbstractItemView::SingleSelection);
+        const auto picked = [this] { return repos->selectedItems().isEmpty() ? QString() : static_cast<Row *>(repos->selectedItems().first())->id(); };
+        action(repos, "play", "Build and run", [=, this] { if (!picked().isEmpty()) getRepo(picked(), true); });
+        action(repos, "save", "Only clone", [=, this] { if (!picked().isEmpty()) getRepo(picked(), false); });
+        action(repos, "folder", "Open the folder", [=, this] { if (!picked().isEmpty()) openRepo(picked()); });
+        action(repos, "terminal", "Show what the build said", [=, this] { if (!picked().isEmpty()) showSaid(picked()); });
+        repos->hit = [this](Row *row, const QString &what) {
+            if (what == "stop") command(repoContainers(row->id(), true), "stop");
+            else if (what == "folder") openRepo(row->id());
+            else if (what == "save") getRepo(row->id(), false);
+            else if (what == "terminal") showSaid(row->id());
+            else if (what.startsWith("link ") && what[5].isDigit()) QDesktopServices::openUrl(QUrl("http://localhost:" + what.mid(5)));
+            else if (what.startsWith("link ")) getRepo(row->id(), true);
+        };
+
+        auto *link = new Button(Button::Primary, "github", "Connect GitHub");
+        link->setObjectName("connect");
+        connect(link, &QPushButton::clicked, this, [this] { connectGit(); });
+        gitLink = new Empty("github", "Connect GitHub", {}, link);
+        gitToken = new Button(Button::Plain, {}, "Use an access token");
+        connect(gitToken, &QPushButton::clicked, this, [this] { tokenDialog(); });
+        gitCancel = new Button(Button::Plain, {}, "Cancel");
+        connect(gitCancel, &QPushButton::clicked, this, [this] {
+            if (gitStop) std::exchange(gitStop, {})();
+            gitCode.clear();
+            dressGit();
+        });
+        auto *l = static_cast<QVBoxLayout *>(gitLink->layout());
+        for (auto *b : {gitToken, gitCancel}) l->insertWidget(l->count() - 1, b, 0, Qt::AlignHCenter);
+
+        auto *more = new Button(Button::Plain, "restart", "Try again");
+        connect(more, &QPushButton::clicked, this, [this] { askRepos(); });
+        gitWait = new Empty("github", {}, {}, more);
+
+        gitFolder = new Button(Button::Plain, "folder", "Choose a folder");
+        connect(gitFolder, &QPushButton::clicked, this, [this] { chooseFolder({}); });
+        auto *again = new Button(Button::Ghost, "restart", {}, "Look for new repositories");
+        connect(again, &QPushButton::clicked, this, [this] { askRepos(); });
+        auto *leave = new Button(Button::Plain, {}, "Disconnect", "Forget the login. What you cloned stays");
+        connect(leave, &QPushButton::clicked, this, [this] {
+            runner({"github", "logout"}, [this](bool ok, const QByteArray &out) {
+                if (!ok) warn(lastWords(out));
+                repoList = {};
+                askGit();
+            });
+        });
+        gitTools = new QWidget;
+        auto *tools = new QHBoxLayout(gitTools);
+        tools->setContentsMargins(0, 0, 0, 0);
+        for (auto *w : std::initializer_list<QWidget *>{search(GitHub, "Find a repository"), gitFolder, again, leave}) tools->addWidget(w);
+        auto *page = stack({header(GitHub, "GitHub", {gitTools}), shelve(GitHub, repos, gitLink)});
+        shelves[GitHub]->addWidget(gitWait);
+        dressGit();
+        return page;
+    }
+
+    void askGit(const std::function<void()> &then = {}) {
+        runner({"github", "status", "--format", "json"}, [=, this](bool ok, const QByteArray &out) {
+            if (!ok) return warn(lastWords(out));
+            git = QJsonDocument::fromJson(out).object();
+            dressGit();
+            showRepos();
+            if (!git["user"].toString().isEmpty() && repoList.isEmpty()) askRepos();
+            if (then) then();
+        });
+    }
+
+    void askRepos() {
+        if (std::exchange(reposAsked, true)) return;
+        gitWait->title->setText("Getting your repositories");
+        gitWait->text->setText("This takes a few seconds.");
+        gitWait->button->hide();
+        if (repoList.isEmpty()) shelves[GitHub]->setCurrentIndex(2);
+        runner({"github", "repos", "--format", "json"}, [this](bool ok, const QByteArray &out) {
+            reposAsked = false;
+            if (ok) repoList = QJsonDocument::fromJson(out).array();
+            else if (!repoList.isEmpty()) warn(lastWords(out));
+            gitWait->title->setText(ok ? "No repositories yet" : "Your repositories could not be read");
+            gitWait->text->setText(ok ? "This account has none, and works on nobody else's." : lastWords(out));
+            gitWait->button->show();
+            dressGit();
+            showRepos();
+        });
+    }
+
+    // Which part of the page is there, and what the invitation to connect says.
+    void dressGit() {
+        const QString user = git["user"].toString(), folder = git["folder"].toString();
+        const bool in = !user.isEmpty(), waits = !gitCode.isEmpty(), browser = git["browser"].toBool(), gh = git["gh"].toBool();
+        gitTools->setVisible(in);
+        shelves[GitHub]->setCurrentIndex(!in ? 1 : repoList.isEmpty() ? 2 : 0);
+        gitFolder->setText(folder.isEmpty() ? "Choose a folder" : QDir(folder).dirName());
+        gitFolder->setToolTip(folder.isEmpty() ? "Where your repositories go" : "Your repositories go into " + QDir::toNativeSeparators(folder));
+        gitFolder->updateGeometry();
+        gitLink->title->setText(waits ? "Type this code on GitHub" : "Connect GitHub");
+        gitLink->text->setText(waits ? "This page goes on by itself when GitHub knows the code." : QString("See all your repositories here. One click clones, builds and starts one.") + (!browser && gh ? "\nThe program gh is signed in on this computer already, so its login can be used." : ""));
+        gitLink->code->setText(gitCode);
+        gitLink->code->setFont(scaled(QFontDatabase::systemFont(QFontDatabase::FixedFont), 1.8, QFont::DemiBold));
+        gitLink->code->setVisible(waits);
+        gitLink->button->setText(waits ? "Copy the code and open GitHub" : browser || !gh ? "Connect GitHub" : "Connect with the login of gh");
+        gitLink->button->updateGeometry();
+        gitToken->setVisible(!waits && (browser || gh)); // otherwise the large button does this
+        gitCancel->setVisible(waits);
+        if (!in) subtitle[GitHub]->setText("Not connected"), nav[GitHub]->setNote({});
+    }
+
+    void connectGit() {
+        if (!gitCode.isEmpty()) {
+            QGuiApplication::clipboard()->setText(gitCode);
+            QDesktopServices::openUrl(QUrl(gitPageUrl));
+            return;
+        }
+        if (!git["browser"].toBool()) return git["gh"].toBool() ? signIn({"--gh"}, {}) : tokenDialog();
+        signIn({"--browser"}, {});
+    }
+
+    void signIn(const QStringList &how, const QByteArray &input, Ran done = {}) {
+        gitLink->button->setEnabled(false);
+        gitStop = streamer(QStringList{"github", "login", "--format", "json"} + how, input, [this](const QString &line) {
+            const auto said = QJsonDocument::fromJson(line.toUtf8());
+            if (said["code"].toString().isEmpty()) return;
+            gitCode = said["code"].toString();
+            gitPageUrl = said["page"].toString();
+            gitLink->button->setEnabled(true);
+            dressGit();
+        }, [=, this](bool ok, const QByteArray &out) {
+            gitStop = {};
+            gitCode.clear();
+            gitLink->button->setEnabled(true);
+            if (done) done(ok, out);
+            else if (!ok) warn(lastWords(out));
+            dressGit();
+            if (ok) askGit([this] { good("Connected to GitHub as " + git["user"].toString()); });
+        });
+    }
+
+    void tokenDialog() {
+        auto *d = new QDialog(this);
+        d->setObjectName("token");
+        d->setAttribute(Qt::WA_DeleteOnClose);
+        d->setWindowTitle("Connect GitHub");
+        auto *all = new QVBoxLayout(d);
+        all->setContentsMargins(24, 20, 24, 20);
+        all->setSpacing(10);
+        auto *about = words("An access token lets Cr8 read your repositories, without your password. Make one on GitHub: everything is filled in there, so scroll down, press \"Generate token\" and copy it.");
+        about->setMinimumWidth(440);
+        all->addWidget(about);
+        auto *make = new Button(Button::Plain, "github", "Make a token on GitHub");
+        connect(make, &QPushButton::clicked, this, [this] { QDesktopServices::openUrl(QUrl(git["newToken"].toString())); });
+        all->addWidget(make, 0, Qt::AlignLeft);
+        auto *field = new QLineEdit;
+        field->setEchoMode(QLineEdit::Password);
+        field->setPlaceholderText("Paste it here");
+        all->addWidget(field);
+        auto *status = words({});
+        status->hide();
+        all->addWidget(status);
+        auto *low = new QHBoxLayout;
+        low->addStretch();
+        auto *no = new Button(Button::Plain, {}, "Cancel"), *yes = new Button(Button::Primary, {}, "Connect");
+        yes->setDefault(true);
+        yes->setEnabled(false);
+        connect(no, &QPushButton::clicked, d, &QDialog::reject);
+        connect(field, &QLineEdit::textChanged, yes, [=](const QString &t) { yes->setEnabled(!t.trimmed().isEmpty()); });
+        connect(yes, &QPushButton::clicked, this, [=, this, d = QPointer(d)] {
+            yes->setEnabled(false);
+            signIn({"--token-stdin"}, field->text().trimmed().toUtf8(), [=](bool ok, const QByteArray &out) {
+                if (!d) return;
+                if (ok) return d->accept();
+                yes->setEnabled(true);
+                status->setText(lastWords(out));
+                status->setStyleSheet("color: " + Colors::now().red.name());
+                status->show();
+            });
+        });
+        low->addWidget(no);
+        low->addWidget(yes);
+        all->addLayout(low);
+        d->open();
+    }
+
+    // Asks where repositories go, once. Then goes on with what needed it.
+    void chooseFolder(const std::function<void()> &then) {
+        const QString dir = pickFolder();
+        if (dir.isEmpty()) return;
+        runner({"github", "folder", dir}, [=, this](bool ok, const QByteArray &out) { ok ? askGit(then) : warn(lastWords(out)); });
+    }
+
+    void getRepo(const QString &name, bool start) {
+        if (repoBusy.contains(name)) return;
+        const QString folder = git["places"][name].toString();
+        if (folder.isEmpty() && git["folder"].toString().isEmpty()) return chooseFolder([=, this] { if (!git["folder"].toString().isEmpty()) getRepo(name, start); });
+        repoBusy[name] = folder.isEmpty() ? "Cloning" : "Looking for changes";
+        repoSaid.remove(name);
+        dressRepo(name);
+        streamer({"github", start ? "run" : "clone", name}, {}, [=, this](const QString &line) {
+            repoBusy[name] = line;
+            dressRepo(name);
+        }, [=, this](bool ok, const QByteArray &out) {
+            repoBusy.remove(name);
+            repoSaid[name] = {ok, out};
+            if (ok) good(QString::fromUtf8(out).trimmed().section('\n', -1));
+            else warn(lastWords(out));
+            askGit();
+            refresh();
+        });
+    }
+
+    void openRepo(const QString &name) {
+        if (const QString dir = git["places"][name].toString(); !dir.isEmpty()) QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
+    }
+
+    void showSaid(const QString &name) {
+        if (!repoSaid.contains(name)) return;
+        auto *d = new QDialog(this);
+        d->setAttribute(Qt::WA_DeleteOnClose);
+        d->setWindowTitle(name);
+        d->resize(760, 480);
+        auto *l = new QVBoxLayout(d);
+        auto *all = new QPlainTextEdit(LogReader(true).read(repoSaid[name].second));
+        all->setReadOnly(true);
+        all->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+        l->addWidget(all);
+        d->open();
+        all->verticalScrollBar()->setValue(all->verticalScrollBar()->maximum());
+    }
+
+    // The containers that were made from a repository's folder on this computer.
+    QList<QJsonObject> repoContainers(const QString &name, bool running) const {
+        QList<QJsonObject> out;
+        const QString dir = git["places"][name].toString();
+        for (const auto &c : known) if (!dir.isEmpty() && c["Labels"]["com.docker.compose.project.working_dir"] == dir && isUp(c) == running) out << c;
+        return out;
+    }
+
+    void dressRepo(const QString &name) {
+        for (int i = 0; i < repos->topLevelItemCount(); i++) {
+            if (auto *row = static_cast<Row *>(repos->topLevelItem(i)); row->id() == name) dressRepo(row);
+        }
+    }
+    void dressRepo(Row *row) {
+        const QString name = row->id(), kind = row->data(2, Qt::UserRole).toString();
+        const bool here = !git["places"][name].toString().isEmpty(), works = repoBusy.contains(name), failed = repoSaid.contains(name) && !repoSaid[name].first;
+        const auto up = repoContainers(name, true);
+        const Tone tone = works ? Tone::Wait : failed ? Tone::Bad : !up.isEmpty() ? Tone::Good : here ? Tone::Accent : Tone::Plain;
+        row->setText(1, works ? "Working" : failed ? "Failed" : !up.isEmpty() ? "Running" : here ? "On this computer" : "On GitHub");
+        row->setData(1, List::Pill, int(tone));
+        row->setData(1, List::Sub, works ? repoBusy[name] : failed ? lastWords(repoSaid[name].second).simplified() : kind == "compose" ? "Has a compose file" : kind == "dockerfile" ? "Has a Dockerfile" : "Nothing Cr8 can build");
+        row->setData(0, List::Pill, int(tone));
+        QStringList links, buttons;
+        if (!works && !failed) for (int p : webPorts(up)) links << QString::number(p);
+        if (!works && links.isEmpty() && !kind.isEmpty()) links << (failed ? "Try again" : up.isEmpty() ? "Build and run" : "Build again");
+        if (repoSaid.contains(name)) buttons << "terminal|Show what the build said";
+        if (!up.isEmpty()) buttons << "stop|Stop";
+        else if (here) buttons << "folder|Open the folder";
+        else buttons << "save|Only clone";
+        row->setData(2, List::Links, links);
+        row->setData(4, List::Buttons, works ? QStringList() : buttons);
+    }
+
+    void showRepos() {
+        if (git["user"].toString().isEmpty()) return;
+        int can = 0;
+        fill(repos, repoList, [&](const QJsonObject &r) {
+            const QString name = r["Name"].toString(), about = r["About"].toString();
+            const double pushed = r["Pushed"].toDouble();
+            can += !r["Kind"].toString().isEmpty();
+            auto *row = new Row({name});
+            List::height(row, 60);
+            row->setData(0, Qt::UserRole, name);
+            row->setData(0, List::Glyph, "github");
+            row->setData(0, List::Sub, QStringList{r["Private"].toBool() ? "Private" : "Public", r["Language"].toString(), about.simplified()}.filter(QRegularExpression(".")).join(", "));
+            row->setData(2, Qt::UserRole, r["Kind"].toString());
+            row->number(3, pushed ? ago(QDateTime::currentSecsSinceEpoch() - qint64(pushed)) : "Never", pushed);
+            dressRepo(row);
+            return row;
+        });
+        nav[GitHub]->setNote(repoList.isEmpty() ? QString() : QString::number(repoList.size()));
+        subtitle[GitHub]->setText(git["user"].toString() + ", " + (repoList.size() == 1 ? "1 repository" : QString("%1 repositories").arg(repoList.size())) + QString(", Cr8 can run %1").arg(can));
+        applyFilter();
     }
 
     // ---- run an image ----

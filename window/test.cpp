@@ -1,5 +1,5 @@
 // Checks the window against a stand-in service with sample data, so it runs on every system without Docker.
-//   window-test [FOLDER]         also saves pictures of the pages; CR8_DARK=1 makes them dark
+//   window-test [FOLDER]         also saves pictures of the pages; CR8_DARK=1 makes them dark, CR8_FONT=20 the letters large
 //   window-test --real FOLDER    uses the service at CR8_SOCKET instead, which must have a running container called web
 #include "window.h"
 #include <cstdio>
@@ -50,7 +50,7 @@ private:
     static QJsonObject container(const char *name, const char *image, const char *state, const char *status, int port, const char *project = "", const char *volume = "") {
         return {{"Id", QString(QByteArray(name).toHex()).leftJustified(64, '0')}, {"Names", QJsonArray{QString("/") + name}}, {"Image", image}, {"ImageID", QString("sha256:") + image}, {"State", state}, {"Status", status},
             {"Ports", port ? QJsonArray{QJsonObject{{"PublicPort", port}, {"Type", "tcp"}}} : QJsonArray()}, {"Mounts", *volume ? QJsonArray{QJsonObject{{"Name", volume}}} : QJsonArray()},
-            {"Labels", *project ? QJsonObject{{"com.docker.compose.project", project}, {"com.docker.compose.service", QString(name).section('-', 1)}} : QJsonObject()}};
+            {"Labels", *project ? QJsonObject{{"com.docker.compose.project", project}, {"com.docker.compose.service", QString(name).section('-', 1)}, {"com.docker.compose.project.working_dir", QString("/home/me/code/") + project}} : QJsonObject()}};
     }
     static QJsonObject image(const char *name, double size, int days) {
         return {{"Id", QString("sha256:") + name}, {"RepoTags", *name ? QJsonArray{name} : QJsonArray()}, {"Size", size}, {"Created", QDateTime::currentSecsSinceEpoch() - (days + 30) * 86400}, {"LastUsed", QDateTime::currentSecsSinceEpoch() - days * 86400}};
@@ -114,6 +114,11 @@ int main(int argc, char **argv) {
     out.mkpath(".");
     QApplication::setOrganizationName("Cr8-test");
     QSettings::setPath(QSettings::NativeFormat, QSettings::UserScope, out.path());
+    if (const int size = qEnvironmentVariableIntValue("CR8_FONT")) { // for people who need large letters
+        QFont large = app.font();
+        large.setPointSize(size);
+        app.setFont(large);
+    }
     if (qEnvironmentVariableIsSet("CR8_DARK")) {
         QPalette dark(QColor(0x2b2d30));
         dark.setColor(QPalette::Base, QColor(0x1e1f22));
@@ -134,9 +139,28 @@ int main(int argc, char **argv) {
     if (!real) qputenv("CR8_SOCKET", service.fullServerName().toUtf8());
     Window w;
     QStringList ran; // commands instead of the real program
-    QJsonObject reload;
+    QJsonObject reload, github{{"user", QJsonValue()}, {"folder", QJsonValue()}, {"places", QJsonObject()}, {"browser", true}, {"gh", true}, {"newToken", "https://github.com/settings/tokens/new"}};
+    Window::Line hear; // what the last long command says, and how it ends
+    Window::Ran end;
+    QByteArray typed;
+    if (!real) w.streamer = [&](const QStringList &args, const QByteArray &input, Window::Line line, Window::Ran done) {
+        ran << args.join(' ');
+        typed = input;
+        hear = line;
+        end = done;
+        return [] {};
+    };
+    w.pickFolder = [] { return QString("/home/me/code"); };
     if (!real) w.runner = [&](const QStringList &args, Window::Ran done) {
         const QString all = args.join(' ');
+        if (args[0] == "github") {
+            ran << all;
+            if (all.contains("folder")) github["folder"] = args[2];
+            if (all.contains("logout")) github["user"] = QJsonValue();
+            const auto repo = [](const char *name, const char *about, const char *language, const char *kind, int days, bool closed) { return QJsonObject{{"Name", name}, {"About", about}, {"Language", language}, {"Kind", kind}, {"Pushed", QDateTime::currentSecsSinceEpoch() - days * 86400}, {"Private", closed}}; };
+            const QJsonArray list{repo("me/shop", "The shop, with its database", "TypeScript", "compose", 1, true), repo("me/site", "My home page", "Go", "dockerfile", 9, false), repo("team/notes", "", "", "", 40, true), repo("team/api", "Orders and payments", "Rust", "compose", 80, true)};
+            return QTimer::singleShot(20, &w, [=, &github] { done(true, all.contains("repos") ? QJsonDocument(list).toJson() : QJsonDocument(github).toJson()); });
+        }
         if (!all.contains("--status")) ran << all;
         if (all.contains(" -d ")) reload = {{"Project", "shop"}, {"On", true}, {"Every", args[args.indexOf("--every") + 1].chopped(1).toDouble()}, {"Last", "web is new in 380 ms"}, {"At", 1798452000}, {"Error", ""}, {"Page", QJsonArray{"3000"}}, {"Pages", QJsonArray{"http://localhost:13000"}}, {"Services", QJsonArray{"web"}}};
         if (all.contains("--stop")) reload["On"] = false;
@@ -230,14 +254,14 @@ int main(int argc, char **argv) {
             every->setValue(2.5);
             for (auto *a : card->findChild<QMenu *>()->actions()) if (a->data() != "web") a->trigger();
             button("Turn on")->click();
-            check(waitFor([&] { return button("Turn off"); }) && ran.contains("compose -p shop watch -d --every 2.5s --no-up --page 3000 web"), "turns it on with the timer, page and services");
+            check(waitFor([&] { return button("Turn off"); }) && ran.contains("compose -p shop --project-directory /home/me/code/shop watch -d --every 2.5s --no-up --page 3000 web"), "turns it on with the timer, page and services");
             check(says(card, "web is new in 380 ms") && find(w.containers, "shop")->data(0, List::Sub).toString().endsWith("hot reload on"), "shows what it did last");
             shot("reload");
             every->setValue(5);
-            check(waitFor([&] { return ran.contains("compose -p shop watch -d --every 5.0s --no-up --page 3000 web"); }), "uses another timer at once");
+            check(waitFor([&] { return ran.contains("compose -p shop --project-directory /home/me/code/shop watch -d --every 5.0s --no-up --page 3000 web"); }), "uses another timer at once");
             waitFor([&] { return button("Build now") && button("Build now")->isEnabled(); });
             button("Build now")->click();
-            check(ran.contains("compose -p shop watch --now"), "builds when asked");
+            check(ran.contains("compose -p shop --project-directory /home/me/code/shop watch --now"), "builds when asked");
             reload["Error"] = "service web: RUN: The command 'npm run build' returned a non-zero code: 1";
             w.go(Window::Containers);
             w.go(Window::Reload);
@@ -298,5 +322,56 @@ int main(int argc, char **argv) {
         check(picked == QStringList{"untagged image"}, "ticks by age");
     }
     shot("clean");
+    if (!real) {
+        w.go(Window::GitHub);
+        auto *link = w.findChild<QPushButton *>("connect");
+        check(waitFor([&] { return link->isVisible() && link->text() == "Connect GitHub"; }), "invites to connect GitHub");
+        shot("github-connect");
+        link->click();
+        hear(R"({"code":"ABCD-1234","page":"https://github.com/login/device"})");
+        check(ran.last() == "github login --format json --browser" && says(&w, "ABCD-1234") && link->text() == "Copy the code and open GitHub", "shows the code to type on GitHub");
+        shot("github-code");
+        github["user"] = "me";
+        end(true, "{}");
+        const auto row = [&](const char *name) { return find(w.repos, name); };
+        check(waitFor([&] { return row("me/site"); }) && row("me/shop")->data(2, List::Links).toStringList() == QStringList{"Build and run"} && row("team/notes")->data(2, List::Links).toStringList().isEmpty(), "lists the repositories, and which can run");
+        waitFor([t = QDeadlineTimer(5000)] { return t.hasExpired(); }); // the message goes away
+        shot("github");
+        // The button with words, at the left of its column.
+        const auto press = [&](const char *name) {
+            const auto line = w.repos->visualItemRect(row(name));
+            const QPointF at(w.repos->header()->sectionViewportPosition(2) + 20, line.center().y());
+            for (auto type : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease}) {
+                QMouseEvent e(type, at, w.repos->viewport()->mapToGlobal(at), Qt::LeftButton, type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton, Qt::NoModifier);
+                QApplication::sendEvent(w.repos->viewport(), &e);
+            }
+        };
+        press("me/shop");
+        check(waitFor([&] { return ran.last() == "github run me/shop"; }) && ran.contains("github folder /home/me/code"), "one click asks for the folder once, and clones, builds and runs");
+        hear("web | Step 3/6 : RUN npm ci");
+        check(row("me/shop")->text(1) == "Working" && row("me/shop")->data(1, List::Sub).toString().contains("npm ci"), "shows how far it is");
+        shot("github-working");
+        end(false, "web | Step 3/6 : RUN npm ci\ncr8: service web: the command 'npm ci' returned a non-zero code: 1\n");
+        check(waitFor([&] { return row("me/shop")->text(1) == "Failed"; }) && row("me/shop")->data(1, List::Sub).toString().contains("returned a non-zero code") && row("me/shop")->data(2, List::Links).toStringList() == QStringList{"Try again"}, "says why a build failed");
+        shot("github-failed");
+        github["places"] = QJsonObject{{"me/shop", "/home/me/code/shop"}};
+        waitFor([t = QDeadlineTimer(300)] { return t.hasExpired(); });
+        press("me/shop");
+        end(true, "me/shop runs: http://localhost:3000\n");
+        check(waitFor([&] { return row("me/shop")->text(1) == "Running"; }) && row("me/shop")->data(2, List::Links).toStringList() == QStringList{"3000", "5432", "8080"}, "links to what runs");
+        shot("github-running");
+        for (auto *b : w.findChildren<QPushButton *>()) if (b->text() == "Disconnect") b->click();
+        check(waitFor([&] { return link->isVisible(); }), "disconnects");
+        for (auto *b : w.findChildren<QPushButton *>()) if (b->text() == "Use an access token") b->click();
+        auto *d = w.findChild<QDialog *>("token");
+        check(d && d->findChild<QLineEdit *>()->echoMode() == QLineEdit::Password, "takes a token instead, and hides it");
+        if (d) {
+            d->findChild<QLineEdit *>()->setText("secret");
+            waitFor([t = QDeadlineTimer(100)] { return t.hasExpired(); });
+            d->grab().save(out.filePath("github-token.png"));
+            for (auto *b : d->findChildren<QPushButton *>()) if (b->text() == "Connect") b->click();
+            check(ran.last() == "github login --format json --token-stdin" && typed == "secret", "never puts the token on a command line");
+        }
+    }
     return failures;
 }

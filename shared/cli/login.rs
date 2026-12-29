@@ -14,12 +14,12 @@ fn file() -> Res<PathBuf> {
     Ok(std::env::home_dir().ok_or("this user has no home folder")?.join(".cr8").join("logins.json"))
 }
 
-fn read(path: &std::path::Path) -> Value {
+pub fn read(path: &std::path::Path) -> Value {
     std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
-fn save(v: &Value) -> Res<()> {
-    let path = file()?;
+/// Into a file that only this user can read.
+pub fn save(path: &std::path::Path, v: &Value) -> Res<()> {
     std::fs::create_dir_all(path.parent().unwrap())?;
     // Beside it and then renamed, so that a crash leaves the old one.
     let tmp = path.with_extension("tmp");
@@ -54,7 +54,7 @@ fn address(host: &str) -> &str {
 }
 
 /// Runs a small program with something on its input. None: it failed, or is not there.
-fn ask(program: &str, args: &[&str], input: &str) -> Option<String> {
+pub fn ask(program: &str, args: &[&str], input: &str) -> Option<String> {
     let mut c = std::process::Command::new(program).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     c.stdin.take()?.write_all(input.as_bytes()).ok()?;
     let out = c.wait_with_output().ok()?;
@@ -64,16 +64,20 @@ fn ask(program: &str, args: &[&str], input: &str) -> Option<String> {
 const KEYCHAIN: &str = "/usr/bin/security";
 
 /// The password is not on the command line, where every program could read it.
-fn keep_secret(host: &str, user: &str, password: &str) -> Res<()> {
+pub fn keep_secret(host: &str, user: &str, password: &str) -> Res<()> {
     let quoted = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
     let hex: String = base64_encode(password.as_bytes()).bytes().map(|b| format!("{b:02x}")).collect();
     ask(KEYCHAIN, &["-i"], &format!("add-generic-password -U -s {} -a {} -X {hex}\n", quoted(&format!("Cr8 {host}")), quoted(user))).ok_or("the Keychain did not take the password")?;
     if secret(host, user).as_deref() == Some(password) { Ok(()) } else { Err("the Keychain did not take the password".into()) }
 }
 
-fn secret(host: &str, user: &str) -> Option<String> {
+pub fn secret(host: &str, user: &str) -> Option<String> {
     let saved = ask(KEYCHAIN, &["find-generic-password", "-s", &format!("Cr8 {host}"), "-a", user, "-w"], "")?;
     String::from_utf8(base64_decode(&saved).ok()?).ok()
+}
+
+pub fn forget_secret(host: &str, user: &str) {
+    ask(KEYCHAIN, &["delete-generic-password", "-s", &format!("Cr8 {host}"), "-a", user], "");
 }
 
 fn login_of(host: &str, user: &str, password: &str) -> Value {
@@ -174,7 +178,7 @@ pub async fn login(args: &[String]) -> Res<u8> {
     } else {
         json!({ "username": user, "password": password })
     };
-    save(&own)?;
+    save(&file()?, &own)?;
     terminal::say("Login Succeeded");
     Ok(0)
 }
@@ -188,9 +192,9 @@ pub async fn logout(args: &[String]) -> Res<u8> {
         return Err(format!("you are not signed in at {host} with cr8").into());
     };
     if cfg!(target_os = "macos") {
-        ask(KEYCHAIN, &["delete-generic-password", "-s", &format!("Cr8 {host}"), "-a", &text(&gone["username"])], "");
+        forget_secret(&host, &text(&gone["username"]));
     }
-    save(&own)?;
+    save(&file()?, &own)?;
     terminal::say(&format!("Signed out of {host}"));
     Ok(0)
 }
