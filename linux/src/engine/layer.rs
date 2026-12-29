@@ -224,13 +224,13 @@ fn opaque() -> &'static std::ffi::CStr {
     if rootless() { c"user.overlay.opaque" } else { c"trusted.overlay.opaque" }
 }
 
-fn set_xattr(path: &Path, name: &std::ffi::CStr, value: &[u8]) -> io::Result<()> {
+pub(super) fn set_xattr(path: &Path, name: &std::ffi::CStr, value: &[u8]) -> io::Result<()> {
     let p = text(path)?;
     // SAFETY: both names are NUL-terminated and the length is the value's own.
     ok(unsafe { libc::lsetxattr(p.as_ptr(), name.as_ptr(), value.as_ptr().cast(), value.len(), 0) }).map(drop)
 }
 
-fn xattrs(path: &Path) -> io::Result<Vec<(String, Vec<u8>)>> {
+pub(super) fn xattrs(path: &Path) -> io::Result<Vec<(String, Vec<u8>)>> {
     let p = text(path)?;
     let mut names = vec![0u8; 65536];
     // SAFETY: the buffer is as long as we say.

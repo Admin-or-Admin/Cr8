@@ -212,6 +212,19 @@ impl System {
         at(std::fs::write(self.group.join("cgroup.freeze"), if on { "1" } else { "0" }), "pausing")
     }
 
+    /// Returns once every process stands still, which the kernel only says afterwards.
+    pub fn pause_and_wait(&self) -> Res<()> {
+        self.pause(true)?;
+        for _ in 0..5000 {
+            if self.read("cgroup.events").lines().any(|l| l == "frozen 1") {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        self.pause(false)?;
+        Err("the container could not be paused".into())
+    }
+
     pub fn network(&self) -> Option<Arc<OwnedFd>> {
         self.plan.network.clone()
     }

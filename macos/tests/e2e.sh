@@ -36,6 +36,9 @@ $cr8 run --rm -v $work/w:/w alpine:3.25 sh -c 'echo linux > /w/g'; same "writes 
 mkdir -p /tmp/cr8-test; echo t > /tmp/cr8-test/f; same "/tmp works" "$($cr8 run --rm -v /tmp/cr8-test:/w alpine:3.25 cat /w/f)" t; rm -r /tmp/cr8-test
 has "folder that is not shared" "$($cr8 run --rm -v /opt/homebrew:/w alpine:3.25 ls 2>&1)" 'not in a folder that containers may use'
 same "the engine's socket in a container" "$($cr8 run --rm -v /var/run/docker.sock:/var/run/docker.sock alpine:3.25 sh -c 'apk add -q curl && curl -s --unix-socket /var/run/docker.sock http://d/_ping')" OK
+$cr8 run -d --name snap -p 18096:80 -v snapped:/usr/share/nginx/html nginx:alpine >/dev/null; $cr8 exec snap sh -c 'echo one >/usr/share/nginx/html/index.html'; $cr8 snapshot save snap >/dev/null
+$cr8 exec snap sh -c 'echo two >/usr/share/nginx/html/index.html'; $cr8 snapshot restore snap -y >/dev/null; for i in $(seq 30); do [ "$(code http://127.0.0.1:18096)" = 200 ] && break; sleep .1; done
+same "going back to a snapshot, and the port opens again" "$(curl -s http://127.0.0.1:18096)" one; $cr8 rm -f snap >/dev/null; $cr8 volume rm snapped >/dev/null; $cr8 snapshot rm snapped $($cr8 snapshot ls snapped -q) >/dev/null
 mkdir -p b; printf 'FROM alpine:3.25 AS a\nRUN --mount=type=secret,id=k cat /run/secrets/k > /k\nFROM alpine:3.25\nCOPY --from=a /k /k\nCOPY f /f\nRUN apk add -q jq\nCMD cat /k /f\n' > b/Dockerfile; echo file > b/f; echo secret > key
 has "build with stages and a secret" "$($cr8 build -t cr8-test --secret id=k,src=key b 2>&1 | tail -3)" 'Successfully tagged'
 same "built image" "$($cr8 run --rm cr8-test | tr '\n' ' ')" "secret file "

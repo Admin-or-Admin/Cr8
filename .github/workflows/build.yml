@@ -1,5 +1,5 @@
 # Checks a pull request. Only the systems whose folder changed are checked; `shared` and `window` belong to all of them.
-# Nothing is released here. That happens after the merge, in the release-*.yml files.
+# Nothing is released here. That happens after the merge, in release.yml.
 name: checks
 on:
   pull_request:
