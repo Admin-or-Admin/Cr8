@@ -12,13 +12,13 @@ if [ -z "${CR8_INSIDE:-}" ]; then
   [ -n "${CR8_BIN:-}" ] || (cd "$src" && cargo build --release -q)
   cp --remove-destination "${CR8_BIN:-$src/target/release/cr8}" home/cr8
   set +e; pids=()
-  for part in ${@:-core run net files build compose watch github}; do
+  for part in ${@:-core run net files build compose watch github snapshot}; do
     mkdir -p "$work/$part"
     CR8_INSIDE=$part systemd-run --user --scope -q -p Delegate=yes \
       unshare --user --map-root-user --map-auto --mount --cgroup timeout -k 5 "${LIMIT:-150}" bash "$(realpath "$src/tests/e2e.sh")" "$work" >"$work/$part.log" 2>&1 & pids+=($!)
   done
   failed=0; for p in "${pids[@]}"; do wait $p || failed=1; done
-  for part in ${@:-core run net files build compose watch github}; do sed "s/^/[$part] /" "$work/$part.log"; done
+  for part in ${@:-core run net files build compose watch github snapshot}; do sed "s/^/[$part] /" "$work/$part.log"; done
   exit $failed
 fi
 
@@ -465,6 +465,30 @@ Y
   check "stop" $c watch --stop; sleep 1.5; has "off" "$($c watch --status)" Off; echo four >web/page; sleep 1; same "nothing happens any more" "$(page 7300)" AGAIN5
   $c up -d --watch >/dev/null 2>&1; until_ok sees FOUR; same "up -d --watch" "$(page 7300)" FOUR; $c down -t 1 >/dev/null 2>&1; sleep 1.5; has "down ends it" "$($c watch --status)" Off
   $c up --watch >up.txt 2>&1 & up=$!; until_ok sees FOUR; echo five >web/page; until_ok sees FIVE; kill -INT $up; wait $up; same "up --watch, and Ctrl+C" "$? $($c ps -q | wc -l | tr -d ' ')" "130 0"; $c down >/dev/null 2>&1; cd ..
+}
+
+snapshot() {
+  $cr8 run -d --name db -p 7600:80 -v pg:/d test:1 sh -c '[ -f /d/v ] || echo one >/d/v; [ -f /d/big ] || head -c 5000000 /dev/urandom >/d/big; echo start >>/d/log; exec sleep 1000' >/dev/null; until_ok $cr8 exec db test -f /d/log
+  in_db() { $cr8 exec db sh -c "$1"; }
+  in_db 'mkdir -m 700 /d/sub; chown 5:6 /d/sub; ln -s v /d/l; ln /d/v /d/twin'
+  refuse "nothing to go back to" $cr8 snapshot restore pg -y; has "a volume that is not there" "$($cr8 snapshot save nope 2>&1)" 'no volume and no container called nope'
+  has "save" "$($cr8 snapshot save pg before the change)" 'Saved pg as [0-9]{14}'; same "it runs on" "$($cr8 inspect -f '{{.State.Status}}' db)" running
+  in_db 'echo two >/d/v; rm /d/l; echo x >/d/new; chmod 755 /d/sub'
+  has "by the container's name, and only what is new" "$($cr8 snapshot save db)" 'Saved pg as .* are new'; same "unchanged files are kept once" "$($cr8 snapshot ls pg --format '{{.New}}' | head -1 | awk '{print ($1 < 100)}')" 1
+  same "the list" "$($cr8 snapshot ls pg --format '{{.Name}}' | tr '\n' ',')" ',before the change,'
+  refuse "asks first" $cr8 snapshot restore pg </dev/null; same "and changes nothing" "$(in_db 'cat /d/v')" two
+  has "go back" "$($cr8 snapshot restore pg -y before the change)" 'pg is as it was on .*To undo this'
+  same "everything is as before" "$(in_db 'cat /d/v /d/l /d/twin; ls /d/new 2>/dev/null; stat -c "%a %u:%g" /d/sub; stat -c %h /d/v; wc -l </d/log' | tr '\n' ' ')" "one one one 700 5:6 2 2 "
+  same "what was there is kept" "$($cr8 snapshot ls pg --format '{{.Name}}' | head -1)" "Before going back"; $cr8 snapshot restore pg "Before going back" -y >/dev/null; same "and can be had again" "$(in_db 'cat /d/v /d/new' | tr '\n' ' ')" "two x "
+  in_db 'echo three >/d/v'; $cr8 snapshot restore pg "before the change" -y >/dev/null; same "changes do not reach into a snapshot" "$(in_db 'cat /d/v')" one
+  for i in 1 2 3; do $cr8 snapshot restore pg -y >/dev/null; done; same "only the last three of its own stay" "$($cr8 snapshot ls pg --format '{{.Own}}' | grep -c true)" 3
+  $cr8 pause db >/dev/null; $cr8 snapshot save pg paused >/dev/null; same "a paused one stays paused" "$($cr8 inspect -f '{{.State.Status}}' db)" paused; $cr8 unpause db >/dev/null
+  $cr8 run -d --rm --name gone -v pg:/d test:1 >/dev/null; has "never deletes a container with --rm" "$($cr8 snapshot restore pg -y 2>&1)" 'started with --rm'; same "which runs on" "$($cr8 ps -q --filter name=gone --filter name=db | wc -l | tr -d ' ')" 2
+  $cr8 rm -f db gone >/dev/null; $cr8 volume rename pg data; same "snapshots go along with a new name" "$($cr8 snapshot ls data -q | wc -l | tr -d ' ') $($cr8 snapshot ls -q | wc -l | tr -d ' ')" "6 6"
+  $cr8 volume rm data >/dev/null; has "clean knows snapshots without a volume" "$(echo n | $cr8 clean --volumes 2>&1)" 'snapshot .*data, 20'
+  $cr8 snapshot restore data "before the change" -y >/dev/null; same "a deleted volume comes back" "$($cr8 run --rm -v data:/d test:1 cat /d/v)" one
+  has "delete" "$($cr8 snapshot rm data paused)" '^[0-9]{14}$'; refuse "it is gone" $cr8 snapshot restore data paused -y; $cr8 snapshot rm data $($cr8 snapshot ls data -q) >/dev/null; same "nothing is left" "$(ls -A data/snapshots | wc -l)" 0
+  $cr8 volume rm data >/dev/null
 }
 
 github() {

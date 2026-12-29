@@ -216,6 +216,12 @@ pub async fn find_junk(volumes: bool, all_images: bool) -> Res<Vec<Junk>> {
                 out.push(Junk { kind: "volume".into(), id: text(&v["Name"]), name: text(&v["Name"]), size: size(&v["UsageData"]["Size"]), used: 0 });
             }
         }
+        // Snapshots of volumes that are gone. Nobody would find them otherwise. Only our own engine has any.
+        let snapshots = get("/_cr8/snapshots").await.unwrap_or_default();
+        for s in snapshots.as_array().into_iter().flatten().filter(|s| !list("Volumes").iter().any(|v| v["Name"] == s["Volume"])) {
+            let (volume, id) = (text(&s["Volume"]), text(&s["Id"]));
+            out.push(Junk { kind: "snapshot".into(), id: format!("{volume}/{id}"), name: format!("{volume}, {}", s["CreatedAt"].as_str().and_then(|t| t.get(..10)).unwrap_or(&id)), size: size(&s["New"]), used: s["Created"].as_i64().unwrap_or(0) / 1_000_000_000 });
+        }
     }
     Ok(out)
 }
@@ -229,6 +235,7 @@ pub async fn remove_junk(items: &[Junk]) -> (i64, Vec<String>) {
             "container" => call(Method::DELETE, &format!("/containers/{id}"), empty()).await,
             "image" => call(Method::DELETE, &format!("/images/{id}"), empty()).await,
             "volume" => call(Method::DELETE, &format!("/volumes/{id}"), empty()).await,
+            "snapshot" => call(Method::DELETE, &format!("/_cr8/snapshots/{}", j.id.split('/').map(enc).collect::<Vec<_>>().join("/")), empty()).await,
             "build cache" => call(Method::POST, "/build/prune?all=1", empty()).await,
             _ => continue,
         };
@@ -250,7 +257,7 @@ pub fn junk_text(items: &[Junk]) -> String {
     };
     let mut lines = String::new();
     for (title, yours) in [("Can be built or downloaded again:", false), ("May hold something of yours:", true)] {
-        let some: String = items.iter().filter(|j| ["container", "volume"].contains(&j.kind.as_str()) == yours).map(|j| format!("  {:<12} {:>11}  {:<18} {}\n", j.kind, mb(j.size), days(j), j.name)).collect();
+        let some: String = items.iter().filter(|j| ["container", "volume", "snapshot"].contains(&j.kind.as_str()) == yours).map(|j| format!("  {:<12} {:>11}  {:<18} {}\n", j.kind, mb(j.size), days(j), j.name)).collect();
         if !some.is_empty() {
             lines += &format!("{title}\n{some}\n");
         }

@@ -55,6 +55,8 @@ if [ -e $images ]; then
   truncate -s $size $images
   loop=$(losetup -f --show --direct-io=on $images) && mount -t btrfs -o noatime,compress-force=zstd:3 $loop $layers || { echo "cr8: FAILED the images cannot be read"; exit 1; }
   btrfs -q filesystem resize max $layers
+  # Snapshots of volumes are only written once as well, so they are kept compressed next to the images.
+  mkdir -p $layers/snapshots /data/engine/snapshots && mount --bind $layers/snapshots /data/engine/snapshots
 fi
 temp=$(disk temp)
 [ -n "$temp" ] && mkfs.ext4 -q -F -m 0 -O ^has_journal "$temp" && mount -o noatime "$temp" /temp

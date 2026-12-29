@@ -55,6 +55,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # One on each page, to see that all pages are read.
         all, at = list(repositories()), int(asked_for["variables"]["after"] or 0)
         node = {"nameWithOwner": all[at], "description": "Sample", "isPrivate": True, "pushedAt": "2026-12-01T10:00:00Z", "primaryLanguage": None, "t": tree(all[at], False)}
+        package = subprocess.run(["git", "-C", f"{root}/{all[at]}.git", "show", "HEAD:package.json"], capture_output=True, text=True)
+        node["p"] = {"text": package.stdout} if package.returncode == 0 else None
         self.say({"data": {"viewer": {"repositories": {"pageInfo": {"hasNextPage": at + 1 < len(all), "endCursor": str(at + 1)}, "nodes": [node]}}}})
 
     def do_GET(self):

@@ -76,6 +76,7 @@ Each has `--help`; [what they do not do](#command-line-limits) is listed below.
 | `cr8 why NAME` | shows where a container's startup time goes |
 | `cr8 clean` | shows where everything is and what can be deleted, then asks; `--volumes` and `--all-images` show more, `--unused-for 30d` only what was not used for that long |
 | `cr8 volume rename A B` | renames a volume, instantly |
+| `cr8 snapshot save NAME` | keeps how a database or other volume is, to [go back to it](#snapshots) later |
 | `cr8 github run REPO` | clones a repository of yours, builds it and starts it, [all at once](#your-github-repositories) |
 | `cr8 init` | writes a Dockerfile and a compose file for a project that has [none](#without-a-dockerfile) |
 | `cr8 settings` | on a Mac: where things are kept, and how much containers may use |
@@ -183,6 +184,26 @@ your clone. The window shows them under "Show how Cr8 builds it", where one clic
 - **It looks whether it works:** if the program stops, you get its last words. If nothing answers at its port after a minute, it says so.
 - **It is a guess.** Projects that need other settings, keys or system packages need a hand: `cr8 init` gives you the files to change.
 - Desktop programs, phone apps, firmware, and C or C++ programs cannot be run this way. The list says so where the names of the files show it.
+
+## Snapshots
+
+Save how a database is before you try something, and go back if it goes wrong. In the window: Volumes, the camera saves, and the arrow beside it goes back.
+In a terminal, with the name of a volume or of the container that uses it:
+
+    cr8 snapshot save shop-db-1 before the migration
+    cr8 snapshot ls
+    cr8 snapshot restore shop-db-1        # the newest one, or name one; asks first
+
+- **Saving** pauses the containers that use the volume, until its files are copied. A PostgreSQL database with 918 MB of files, busy with 7,000 changes
+  a second, was saved in 0.5 seconds on an M2, without a failed change.
+- **Going back** stops these containers and starts them again. For the same database that took 1.5 seconds, and the numbers in it added up.
+  How it was just before is saved first, so this can be undone too. The last three of those are kept.
+- **Room on the disk:** files that did not change since the last snapshot are kept only once. On a Mac, snapshots are also compressed, unless the disk
+  is from a version that did not compress images yet.
+- **They stay when the volume is deleted**, and `restore` then brings it back. So deleting a volume does not delete the data in its snapshots: that is
+  `cr8 snapshot rm`, or "Free up space", which lists snapshots without a volume.
+- A snapshot is on the same disk as the volume, so it is no backup. For that there is `cr8 volume export`.
+- It works with Cr8's own engine on Linux and macOS, not on Windows yet. A container started with `--rm` has to be stopped by you before going back.
 
 ## Where things are kept (macOS)
 
@@ -412,13 +433,13 @@ What we found, for anyone who builds something similar:
 
 | | Tests | Run |
 |---|---|---|
-| Linux engine with real containers: networks, volumes, builds, compose, hot reload, restarts, GitHub | 310 checks | on every change to it |
-| Rust code | 56 tests on Linux, 47 on Windows, 42 on macOS | on every change |
+| Linux engine with real containers: networks, volumes, builds, compose, hot reload, restarts, GitHub, snapshots | 346 checks | on every change to it |
+| Rust code | 63 tests on Linux, 52 on Windows, 47 on macOS | on every change |
 | Windows engine with real containers: the command line, volumes, compose, hot reload | 34 checks | on every change to it |
-| The window, against sample data | 44 checks on each system, 47 on macOS | on every change to it |
+| The window, against sample data | 50 checks on each system, 53 on macOS | on every change to it |
 | Real images on Linux: nginx, Postgres, Redis, Python, Debian, hello-world | 16 checks | by hand |
 | The window against the real Windows engine | 20 checks | by hand |
-| The engine on a Mac: ports, shared folders, volumes, builds, compose, sleep | 29 checks | by hand |
+| The engine on a Mac: ports, shared folders, volumes, snapshots, builds, compose, sleep | 30 checks | by hand |
 
 Not tested on Windows yet: recovery after a crash, interactive terminals and UDP traffic.
 Known there: `cr8 stats` always shows 0 for the network. On macOS, the automatic checks build the Linux machine but cannot start it.

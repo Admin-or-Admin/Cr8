@@ -17,6 +17,7 @@ mod images;
 mod netlink;
 mod push;
 mod setup;
+mod snapshots;
 mod sys;
 
 pub use run::container_main;
@@ -249,6 +250,8 @@ pub struct Native {
     closing: AtomicBool,
     nets: net::Nets,
     cache: build::Cache,
+    /// One snapshot at a time.
+    snapping: tokio::sync::Mutex<()>,
 }
 
 fn new_id() -> Res<String> {
@@ -259,9 +262,10 @@ impl Native {
     pub fn open(root: PathBuf, temp: Option<PathBuf>) -> Res<Arc<Self>> {
         setup::prepare(&root)?;
         // Loading these first gives a readable error instead of a crash on the first call.
-        for d in ["layers", "containers", "volumes", "downloads"] {
+        for d in ["layers", "containers", "volumes", "downloads", "snapshots"] {
             std::fs::create_dir_all(root.join(d))?;
         }
+        snapshots::tidy(&root);
         // A folder of our own in there, because what is left in it gets deleted.
         let temp = match temp {
             Some(t) => {
@@ -304,7 +308,7 @@ impl Native {
         }
         containers.sort_by_key(|c| c.meta.lock().unwrap().created);
         let nets = net::Nets::open(&root)?;
-        let n = Arc::new(Native { nets, cache: build::Cache::open(&root), root, temp, containers: Mutex::new(containers), images: Mutex::new(images), execs: Default::default(), past: Default::default(), events: broadcast::channel(256).0, pulling: Default::default(), arriving: Default::default(), arrived: Default::default(), closing: AtomicBool::new(false) });
+        let n = Arc::new(Native { nets, cache: build::Cache::open(&root), root, temp, containers: Mutex::new(containers), images: Mutex::new(images), execs: Default::default(), past: Default::default(), events: broadcast::channel(256).0, pulling: Default::default(), arriving: Default::default(), arrived: Default::default(), closing: AtomicBool::new(false), snapping: Default::default() });
         if n.root.join("images.json").exists() {
             n.forget_strays();
         }

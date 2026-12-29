@@ -180,7 +180,8 @@ private:
     QString gitCode, gitPageUrl;          // while someone signs in with the browser
     std::function<void()> gitStop;
     bool reposAsked = false;
-    QJsonArray imageList, volumeList, repoList;
+    QJsonArray imageList, volumeList, repoList, snapshotList;
+    bool snapshots = false;
     QString shown, os = "linux";
     bool ownEngine = false; // not Docker's, so it can do more
     QWidget *ages;
@@ -312,6 +313,8 @@ private:
             get("/_cr8/ready", [this](const QJsonDocument &r) { showReady(r); }, quiet);
             get("/images/json", [this](const QJsonDocument &i) { imageList = i.array(); showImages(); }, quiet);
             get("/volumes", [this](const QJsonDocument &v) { volumeList = v["Volumes"].toArray(); showVolumes(); }, quiet);
+            // Only our own engine has these, and not on Windows.
+            get("/_cr8/snapshots", [this](const QJsonDocument &s) { snapshotList = s.array(); snapshots = true; showVolumes(); }, [this](const QString &, int) { snapshots = false; });
             // Adding up sizes is slow, so only while someone looks.
             if (page == Clean) get("/_cr8/junk", [this](const QJsonDocument &j) { showJunk(j); });
         }, [this](const QString &e, int) { engineState(e); });
@@ -1545,7 +1548,7 @@ private:
 
     QWidget *volumesPage() {
         volumes = new List({"Volume", "Used by", ""});
-        volumes->widths({300, 96});
+        volumes->widths({300, 150});
         volumes->setSelectionMode(QAbstractItemView::SingleSelection);
         const auto rename = [this](const QString &from) {
             bool ok = false;
@@ -1553,11 +1556,15 @@ private:
             if (ok && !to.isEmpty() && to != from) act({{"POST", "/_cr8/volumes/rename?from=" + enc(from) + "&to=" + enc(to), {}}}, "Renamed to " + to);
         };
         const auto picked = [this] { return volumes->selectedItems().isEmpty() ? QString() : volumes->selectedItems().first()->text(0); };
+        action(volumes, "camera", "Save a snapshot", [=, this] { if (!picked().isEmpty()) snap(picked()); });
+        action(volumes, "back", "Snapshots…", [=, this] { if (!picked().isEmpty()) snapshotDialog(picked()); });
         action(volumes, "save", "Back up…", [=, this] { if (!picked().isEmpty()) backUp(picked()); });
         action(volumes, "rename", "Rename…", [=] { if (!picked().isEmpty()) rename(picked()); });
         volumes->hit = [=, this](Row *row, const QString &what) {
             if (what == "save") backUp(row->id());
             else if (what == "rename") rename(row->id());
+            else if (what == "camera") snap(row->id());
+            else if (what == "back") snapshotDialog(row->id());
         };
         auto *top = header(Volumes, "Volumes", {search(Volumes, "Find a volume")});
         return stack({top, shelve(Volumes, volumes, new Empty("volume", "No volumes yet", "Volumes keep data when a container is deleted. They show up here once a container uses one."))});
@@ -1576,16 +1583,87 @@ private:
             row->setData(0, Qt::UserRole, name);
             row->setData(0, List::Glyph, "volume");
             row->setData(0, List::Pill, int(by.isEmpty() ? Tone::Plain : Tone::Accent));
-            row->setData(0, List::Sub, v["Mountpoint"].toString());
+            const auto saved = snapshotsOf(name);
+            row->setData(0, List::Sub, saved.isEmpty() ? v["Mountpoint"].toString() : plural(saved.size(), "snapshot") + ", the last " + ago(QDateTime::currentSecsSinceEpoch() - qint64(saved.first()["Created"].toDouble() / 1e9)));
             row->setData(1, List::Pill, int(by.isEmpty() ? Tone::Plain : Tone::Accent));
             // The service only renames a volume no container has.
-            row->setData(2, List::Buttons, by.isEmpty() ? QStringList{"rename|Rename", "save|Back up"} : QStringList{"save|Back up"});
+            QStringList buttons;
+            if (by.isEmpty()) buttons << "rename|Rename";
+            buttons << "save|Back up";
+            if (snapshots && !saved.isEmpty()) buttons << "back|Go back to a snapshot";
+            if (snapshots) buttons << "camera|Save a snapshot";
+            row->setData(2, List::Buttons, buttons);
             return row;
         });
         nav[Volumes]->setNote(volumeList.isEmpty() ? QString() : QString::number(volumeList.size()));
         subtitle[Volumes]->setText(volumeList.isEmpty() ? " " : plural(volumeList.size(), "volume"));
         shelves[Volumes]->setCurrentIndex(volumeList.isEmpty());
         applyFilter();
+    }
+
+    // Newest first.
+    QList<QJsonObject> snapshotsOf(const QString &volume) const {
+        QList<QJsonObject> out;
+        for (const QJsonValue s : snapshotList) if (s["Volume"] == volume) out << s.toObject();
+        return out;
+    }
+
+    void snap(const QString &volume, const QString &name = {}) {
+        if (!snapshots) return warn("Only Cr8's own engine has snapshots, on Linux and macOS.");
+        toast->say("Saving " + volume, Tone::Plain, 0);
+        act({{"POST", "/_cr8/snapshots?volume=" + enc(volume) + "&name=" + enc(name), {}}}, "Saved a snapshot of " + volume);
+    }
+
+    void snapshotDialog(const QString &volume) {
+        if (!snapshots) return warn("Only Cr8's own engine has snapshots, on Linux and macOS.");
+        auto *d = new QDialog(this);
+        d->setObjectName("snapshots");
+        d->setAttribute(Qt::WA_DeleteOnClose);
+        d->setWindowTitle("Snapshots of " + volume);
+        d->resize(640, 420);
+        auto *l = new QVBoxLayout(d);
+        l->setContentsMargins(20, 16, 20, 16);
+        l->setSpacing(12);
+        l->addWidget(words("Going back stops the containers that use this volume, and starts them again. How it is now is saved first.", true));
+        auto *all = new List({"Saved", "Size", "", ""});
+        all->widths({90, 100, 44});
+        all->sortByColumn(0, Qt::DescendingOrder);
+        fill(all, QJsonDocument::fromVariant([&] { QVariantList v; for (const auto &s : snapshotsOf(volume)) v << s.toVariantMap(); return v; }()).array(), [&](const QJsonObject &s) {
+            const double made = s["Created"].toDouble() / 1e9;
+            const QString when = QLocale().toString(QDateTime::fromSecsSinceEpoch(qint64(made)), QLocale::ShortFormat);
+            auto *row = new Row({QString()});
+            row->number(0, s["Name"].toString().isEmpty() ? when : s["Name"].toString(), made);
+            List::height(row, 52);
+            row->setData(0, Qt::UserRole, s["Id"].toString());
+            row->setData(0, List::Sub, when + ", " + sizeText(s["New"].toDouble()) + " new");
+            row->number(1, sizeText(s["Size"].toDouble()), s["Size"].toDouble());
+            row->setData(2, List::Links, QStringList{"Go back"});
+            row->setData(3, List::Buttons, QStringList{"trash|Delete"});
+            return row;
+        });
+        const QString path = "/_cr8/snapshots/" + enc(volume) + "/";
+        all->hit = [=, this](Row *row, const QString &what) {
+            const QString id = row->id(), name = row->text(0);
+            if (what == "trash" && sure("Delete this snapshot?", name + "\n\nThe volume itself stays as it is.", "Delete")) {
+                act({{"DELETE", path + enc(id), {}}}, "Deleted the snapshot");
+                d->close();
+            } else if (what.startsWith("link ")) {
+                toast->say("Putting " + volume + " back", Tone::Plain, 0);
+                act({{"POST", path + enc(id) + "/restore", {}}}, volume + " is back at: " + name);
+                d->close();
+            }
+        };
+        l->addWidget(all, 1);
+        auto *line = new QHBoxLayout;
+        auto *name = new QLineEdit;
+        name->setPlaceholderText("Name for a new one, like: before the migration");
+        name->setMaxLength(100);
+        auto *add = new Button(Button::Primary, "camera", "Save a snapshot");
+        connect(add, &QPushButton::clicked, d, [=, this] { snap(volume, name->text().trimmed()); d->close(); });
+        line->addWidget(name, 1);
+        line->addWidget(add);
+        l->addLayout(line);
+        d->open();
     }
 
     void backUp(const QString &name) {
@@ -1692,7 +1770,7 @@ private:
             List::height(row, 44);
             row->setData(0, Qt::UserRole, id);
             row->setData(1, Qt::UserRole, j);
-            row->setData(1, List::Pill, int(kind == "volume" ? Tone::Wait : Tone::Plain));
+            row->setData(1, List::Pill, int(kind == "volume" || kind == "snapshot" ? Tone::Wait : Tone::Plain));
             const double used = j["used"].toDouble();
             dated |= used > 0;
             row->number(2, used ? ago(QDateTime::currentSecsSinceEpoch() - qint64(used)) : "Not known", used);
@@ -1715,11 +1793,11 @@ private:
         const auto picked = pickedJunk();
         QStringList data, inside;
         for (const QJsonValue j : picked) {
-            if (j["kind"] == "volume") data << j["name"].toString();
+            if (j["kind"] == "volume" || j["kind"] == "snapshot") data << j["name"].toString();
             if (j["kind"] == "container") inside << j["name"].toString();
         }
         QStringList about;
-        if (!data.isEmpty()) about << "The data in these volumes is gone for good: " + data.join(", ");
+        if (!data.isEmpty()) about << "This data is gone for good: " + data.join(", ");
         if (!inside.isEmpty()) about << "Files saved inside these containers are lost: " + inside.join(", ");
         if (about.isEmpty()) about << "Docker downloads or builds these again when it needs them.";
         if (!sure("Delete " + plural(picked.size(), "item") + "?", about.join("\n\n"), "Delete")) return;
