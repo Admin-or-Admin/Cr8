@@ -212,6 +212,7 @@ public:
         setAttribute(Qt::WA_Hover);
         // We paint the whole button. macOS would lay it out as if it had an invisible edge, so that neighbours overlap.
         setAttribute(Qt::WA_LayoutUsesWidgetRect);
+        setAttribute(Qt::WA_MacShowFocusRect, false); // for the same reason: its ring would not fit, and we draw our own
         setCursor(Qt::PointingHandCursor);
         setToolTip(tip);
         if (text.isEmpty()) setAccessibleName(tip);
@@ -299,7 +300,7 @@ private:
 // A checkbox that matches the ones in the lists.
 class Tick : public QCheckBox {
 public:
-    using QCheckBox::QCheckBox;
+    explicit Tick(const QString &text) : QCheckBox(text) { setAttribute(Qt::WA_MacShowFocusRect, false); } // it underlines its text instead
     static void draw(QPainter *p, const Colors &c, const QRectF &box, bool on) {
         p->setRenderHint(QPainter::Antialiasing);
         p->setPen(on ? Qt::NoPen : QPen(mix(c.text, c.surface, 0.55), 1.4));
