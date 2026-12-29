@@ -436,7 +436,8 @@ services:
   live: {image: "test:1", init: true, command: ["sh","-c","date +%s%N >/began; exec sleep 1000"], develop: {watch: [{path: live, action: sync, target: /live, ignore: ["*.no"]}, {path: conf, action: sync+restart, target: /conf}]}}
 Y
   soon() { local n=$1; shift; until_ok "$@" && ok "$n" || bad "$n"; }
-  page() { curl -s -m 2 -H 'Accept: text/html' "http://127.0.0.1:$1/"; }; sees() { [ "$(page 7300)" = "$1" ]; }; inside() { [ "$($c exec -T "$1" cat "$2" 2>/dev/null)" = "$3" ]; }
+  # The page's server takes one visitor at a time and is away for a moment after each, so an empty answer means: ask again.
+  page() { local p; for _ in $(seq 10); do p=$(curl -s -m 2 -H 'Accept: text/html' "http://127.0.0.1:$1/") && [ -n "$p" ] && break; sleep .1; done; echo "$p"; }; sees() { [ "$(page 7300)" = "$1" ]; }; inside() { [ "$($c exec -T "$1" cat "$2" 2>/dev/null)" = "$3" ]; }
   check "hot reload starts" $c watch -d --every 200ms --page 7400:7300; until_ok sees ONE; same "the first version" "$(page 7300)" ONE
   has "status" "$($c watch --status)" 'every 200 ms'; has "the page reloads itself" "$(page 7400)" 'ONE.*_cr8/reload.js|_cr8/reload.js'
   changed() { curl -s "http://127.0.0.1:7400/_cr8/changed"; }; v=$(changed | grep -o '"version":[0-9]*'); api=$($c ps -q api | sort)
