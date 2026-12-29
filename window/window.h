@@ -1747,12 +1747,14 @@ private:
         action(repos, "play", "Build and run", [=, this] { if (!picked().isEmpty()) getRepo(picked(), true); });
         action(repos, "save", "Only clone", [=, this] { if (!picked().isEmpty()) getRepo(picked(), false); });
         action(repos, "folder", "Open the folder", [=, this] { if (!picked().isEmpty()) openRepo(picked()); });
+        action(repos, "file", "Show how Cr8 builds it", [=, this] { if (!picked().isEmpty()) showWritten(picked()); });
         action(repos, "terminal", "Show what the build said", [=, this] { if (!picked().isEmpty()) showSaid(picked()); });
         repos->hit = [this](Row *row, const QString &what) {
             if (what == "stop") command(repoContainers(row->id(), true), "stop");
             else if (what == "folder") openRepo(row->id());
             else if (what == "save") getRepo(row->id(), false);
             else if (what == "terminal") showSaid(row->id());
+            else if (what == "file") showWritten(row->id());
             else if (what.startsWith("link ") && what[5].isDigit()) QDesktopServices::openUrl(QUrl("http://localhost:" + what.mid(5)));
             else if (what.startsWith("link ")) getRepo(row->id(), true);
         };
@@ -1955,18 +1957,40 @@ private:
     }
 
     void showSaid(const QString &name) {
-        if (!repoSaid.contains(name)) return;
+        if (repoSaid.contains(name)) showText(name, LogReader(true).read(repoSaid[name].second), true);
+    }
+
+    // Without a Dockerfile, Cr8 writes one. Here it can be read, and put into the project.
+    void showWritten(const QString &name) {
+        const QString dir = git["places"][name].toString();
+        if (dir.isEmpty()) return;
+        runner({"init", "--print", dir}, [=, this](bool ok, const QByteArray &out) {
+            if (!ok) return warn(lastWords(out));
+            auto *keep = new Button(Button::Primary, "save", "Put this into the project");
+            auto *d = showText(name, QString::fromUtf8(out), false);
+            d->layout()->addWidget(keep);
+            d->layout()->setAlignment(keep, Qt::AlignRight);
+            connect(keep, &QPushButton::clicked, d, [=, this] {
+                d->close();
+                runner({"init", "--yes", dir}, [this](bool ok, const QByteArray &out) { ok ? good(lastWords(out)) : warn(lastWords(out)); });
+            });
+        });
+    }
+
+    QDialog *showText(const QString &name, const QString &text, bool end) {
         auto *d = new QDialog(this);
+        d->setObjectName("text");
         d->setAttribute(Qt::WA_DeleteOnClose);
         d->setWindowTitle(name);
         d->resize(760, 480);
         auto *l = new QVBoxLayout(d);
-        auto *all = new QPlainTextEdit(LogReader(true).read(repoSaid[name].second));
+        auto *all = new QPlainTextEdit(text);
         all->setReadOnly(true);
         all->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
         l->addWidget(all);
         d->open();
-        all->verticalScrollBar()->setValue(all->verticalScrollBar()->maximum());
+        if (end) all->verticalScrollBar()->setValue(all->verticalScrollBar()->maximum());
+        return d;
     }
 
     // The containers that were made from a repository's folder on this computer.
@@ -1983,17 +2007,18 @@ private:
         }
     }
     void dressRepo(Row *row) {
-        const QString name = row->id(), kind = row->data(2, Qt::UserRole).toString();
+        const QString name = row->id(), kind = row->data(2, Qt::UserRole).toString(), with = row->data(2, Qt::UserRole + 50).toString();
         const bool here = !git["places"][name].toString().isEmpty(), works = repoBusy.contains(name), failed = repoSaid.contains(name) && !repoSaid[name].first;
         const auto up = repoContainers(name, true);
         const Tone tone = works ? Tone::Wait : failed ? Tone::Bad : !up.isEmpty() ? Tone::Good : here ? Tone::Accent : Tone::Plain;
         row->setText(1, works ? "Working" : failed ? "Failed" : !up.isEmpty() ? "Running" : here ? "On this computer" : "On GitHub");
         row->setData(1, List::Pill, int(tone));
-        row->setData(1, List::Sub, works ? repoBusy[name] : failed ? lastWords(repoSaid[name].second).simplified() : kind == "compose" ? "Has a compose file" : kind == "dockerfile" ? "Has a Dockerfile" : "Nothing Cr8 can build");
+        row->setData(1, List::Sub, works ? repoBusy[name] : failed ? lastWords(repoSaid[name].second).simplified() : kind == "compose" ? "Has a compose file" : kind == "dockerfile" ? "Has a Dockerfile" : kind == "guess" ? "Cr8 sees " + with : with.isEmpty() ? "Nothing Cr8 can build" : "Is " + with);
         row->setData(0, List::Pill, int(tone));
         QStringList links, buttons;
         if (!works && !failed) for (int p : webPorts(up)) links << QString::number(p);
         if (!works && links.isEmpty() && !kind.isEmpty()) links << (failed ? "Try again" : up.isEmpty() ? "Build and run" : "Build again");
+        if (here && kind == "guess") buttons << "file|Show how Cr8 builds it";
         if (repoSaid.contains(name)) buttons << "terminal|Show what the build said";
         if (!up.isEmpty()) buttons << "stop|Stop";
         else if (here) buttons << "folder|Open the folder";
@@ -2015,6 +2040,7 @@ private:
             row->setData(0, List::Glyph, "github");
             row->setData(0, List::Sub, QStringList{r["Private"].toBool() ? "Private" : "Public", r["Language"].toString(), about.simplified()}.filter(QRegularExpression(".")).join(", "));
             row->setData(2, Qt::UserRole, r["Kind"].toString());
+            row->setData(2, Qt::UserRole + 50, r["With"].toString());
             row->number(3, pushed ? ago(QDateTime::currentSecsSinceEpoch() - qint64(pushed)) : "Never", pushed);
             dressRepo(row);
             return row;

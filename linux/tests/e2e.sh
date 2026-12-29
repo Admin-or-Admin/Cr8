@@ -474,21 +474,29 @@ github() {
   printf 'FROM test:1\nCOPY page /page\nEXPOSE 80\n%s\n' "$serve" | tee mine/site/Dockerfile >mine/shop/Dockerfile; echo ONE >mine/site/page; echo SHOP >mine/shop/page; echo hi >mine/notes/README
   printf 'services: {web: {build: ., ports: ["${PORT}:80"]}}\n' >mine/shop/compose.yaml; echo PORT=7501 >mine/shop/.env.example
   publish() { (cd "mine/$1" && { [ -d .git ] || git init -q; } && git add -A && git commit -qm x && { [ -d "$dir/hub/$2/$1.git" ] || git init -q --bare "$dir/hub/$2/$1.git"; } && git push -q "$dir/hub/$2/$1.git" main && git -C "$dir/hub/$2/$1.git" update-server-info); }
-  publish site me; publish notes me; publish shop team
+  mkdir -p mine/parts/web mine/parts/docs mine/desk mine/hello; cp mine/site/* mine/parts/web/; echo PART >mine/parts/web/page; echo '{"devDependencies":{"electron":"1"}}' >mine/desk/package.json; echo HELLO >mine/hello/index.html; echo PASS=1 >mine/hello/.env
+  publish site me; publish notes me; publish parts me; publish desk me; publish hello me; publish shop team
+  # A stand-in for nginx, whose name the Dockerfile for a web page says.
+  mkdir -p nginx; printf 'FROM test:1\n%s\n' "$serve" | sed 's|/page;|/usr/share/nginx/html/index.html;|' >nginx/Dockerfile; $cr8 build -q -t nginx:alpine nginx >/dev/null
   python3 "$src/tests/github.py" 7500 "$dir/hub" & hub=$!; until_ok curl -s http://127.0.0.1:7500/
   page() { local p; for _ in $(seq 20); do p=$(curl -s -m 2 "http://127.0.0.1:$1/") && [ -n "$p" ] && break; sleep .1; done; echo "$p"; }
   refuse "no list without a login" $cr8 github repos
   same "a wrong token" "$(echo bad | $cr8 github login --token-stdin 2>&1)" 'cr8: GitHub does not accept this login, or no longer. Run: cr8 github login'
   has "signing in with the browser" "$(CR8_GITHUB_APP=app $cr8 github login --browser 2>&1)" 'type this code: ABCD-1234'; $cr8 github logout >/dev/null
   has "signing in with a token" "$(echo good | $cr8 github login --token-stdin)" 'Connected to GitHub as me'; same "only you can read it" "$(stat -c %a .cr8/github.json)" 600
-  same "the list, and what can run" "$($cr8 github repos --format '{{.Name}} {{.Kind}}' | sort | tr '\n' ',')" 'me/notes ,me/site dockerfile,team/shop compose,'
+  same "the list, and what can run" "$($cr8 github repos --format '{{.Name}} {{.Kind}}' | sort | tr '\n' ',')" 'me/desk ,me/hello guess,me/notes ,me/parts guess,me/site dockerfile,team/shop compose,'
   has "asks for a folder first" "$($cr8 github run site 2>&1 </dev/null)" 'choose a folder'; $cr8 github folder code >/dev/null
   has "clone, build and run with one command" "$($cr8 github run site 2>&1)" 'me/site runs: http://localhost:8080'; same "and it answers" "$(page 8080)" ONE
   same "the login is not in the clone" "$(grep -rc good code/site/.git/config)" 0
   echo TWO >mine/site/page; publish site me; $cr8 github run me/site >out.txt 2>&1; same "again gets what is new, at the same address" "$(page 8080)" TWO
   echo MINE >code/site/page; echo THREE >mine/site/page; publish site me; has "your own changes stay" "$($cr8 github run me/site 2>&1)" 'it stays as it is'; same "and run" "$(page 8080)" MINE
   has "a compose file, by its address" "$($cr8 github run "$CR8_GITHUB/team/shop.git" 2>&1)" 'team/shop runs: http://localhost:7501'; same "with the sample settings" "$(page 7501)" SHOP
-  has "nothing to build" "$($cr8 github run notes 2>&1)" 'no compose file and no Dockerfile'
+  same "what the others are" "$($cr8 github repos --format '{{.Name}} {{.With}}' | grep -E 'desk|hello|parts' | sort | tr '\n' ',')" 'me/desk a desktop program (Electron),me/hello a web page,me/parts a Dockerfile in web,'
+  has "nothing to build" "$($cr8 github run notes 2>&1)" 'no compose file and no Dockerfile'; has "a desktop program" "$($cr8 github run desk 2>&1)" 'cannot run in a container'
+  has "a program in a folder" "$($cr8 github run parts 2>&1)" 'me/parts runs: http://localhost:8081'; same "answers" "$(page 8081)" PART
+  has "without a Dockerfile" "$($cr8 github run hello 2>&1)" 'me/hello runs: http://localhost:8082'; same "answers too" "$(page 8082)" HELLO; same "nothing is written into the clone" "$(git -C code/hello status --short)" ""
+  same "secrets stay out of a web page" "$($cr8 exec hello-app-1 ls -A /usr/share/nginx/html)" index.html
+  has "init shows first" "$($cr8 init --print code/hello)" 'FROM nginx:alpine'; refuse "and asks" $cr8 init code/hello </dev/null; has "init writes" "$($cr8 init --yes code/hello)" 'Wrote Dockerfile, .dockerignore, compose.yaml'; refuse "init never writes over a file" $cr8 init --yes code/hello
   mkdir -p other/shop; echo x >other/shop/f; has "never into a folder with something else" "$($cr8 github run team/shop --to other 2>&1)" 'already something else'; same "which stays" "$(ls -A other/shop)" f
   has "never over another project's containers" "$($cr8 github run team/shop --to third 2>&1)" 'already a project called shop'; same "which run on" "$(page 7501)" SHOP
   $cr8 github logout >/dev/null; same "signing out forgets the token" "$(grep -c token .cr8/github.json)" 0; refuse "and the list" $cr8 github repos; kill $hub; $cr8 rm -f $($cr8 ps -aq) >/dev/null

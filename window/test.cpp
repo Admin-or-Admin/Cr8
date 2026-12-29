@@ -157,11 +157,12 @@ int main(int argc, char **argv) {
             ran << all;
             if (all.contains("folder")) github["folder"] = args[2];
             if (all.contains("logout")) github["user"] = QJsonValue();
-            const auto repo = [](const char *name, const char *about, const char *language, const char *kind, int days, bool closed) { return QJsonObject{{"Name", name}, {"About", about}, {"Language", language}, {"Kind", kind}, {"Pushed", QDateTime::currentSecsSinceEpoch() - days * 86400}, {"Private", closed}}; };
-            const QJsonArray list{repo("me/shop", "The shop, with its database", "TypeScript", "compose", 1, true), repo("me/site", "My home page", "Go", "dockerfile", 9, false), repo("team/notes", "", "", "", 40, true), repo("team/api", "Orders and payments", "Rust", "compose", 80, true)};
+            const auto repo = [](const char *name, const char *about, const char *language, const char *kind, int days, bool closed, const char *with = "") { return QJsonObject{{"Name", name}, {"With", with}, {"About", about}, {"Language", language}, {"Kind", kind}, {"Pushed", QDateTime::currentSecsSinceEpoch() - days * 86400}, {"Private", closed}}; };
+            const QJsonArray list{repo("me/shop", "The shop, with its database", "TypeScript", "compose", 1, true), repo("me/site", "My home page", "Go", "dockerfile", 9, false), repo("team/notes", "", "", "", 40, true), repo("team/api", "Orders and payments", "Rust", "compose", 80, true), repo("me/blog", "", "JavaScript", "guess", 90, false, "Node.js in server"), repo("me/notepad", "", "JavaScript", "", 95, false, "a desktop program (Electron)")};
             return QTimer::singleShot(20, &w, [=, &github] { done(true, all.contains("repos") ? QJsonDocument(list).toJson() : QJsonDocument(github).toJson()); });
         }
         if (!all.contains("--status")) ran << all;
+        if (args[0] == "init") return QTimer::singleShot(20, &w, [=] { done(true, all.contains("--print") ? "Found Node.js in server.\n\n---- server/Dockerfile ----\nFROM node:22\n" : "Wrote server/Dockerfile, compose.yaml\n"); });
         if (all.contains(" -d ")) reload = {{"Project", "shop"}, {"On", true}, {"Every", args[args.indexOf("--every") + 1].chopped(1).toDouble()}, {"Last", "web is new in 380 ms"}, {"At", 1798452000}, {"Error", ""}, {"Page", QJsonArray{"3000"}}, {"Pages", QJsonArray{"http://localhost:13000"}}, {"Services", QJsonArray{"web"}}};
         if (all.contains("--stop")) reload["On"] = false;
         QTimer::singleShot(50, &w, [=, &reload] { done(true, QJsonDocument(reload.isEmpty() ? QJsonArray() : QJsonArray{reload}).toJson()); });
@@ -335,6 +336,7 @@ int main(int argc, char **argv) {
         end(true, "{}");
         const auto row = [&](const char *name) { return find(w.repos, name); };
         check(waitFor([&] { return row("me/site"); }) && row("me/shop")->data(2, List::Links).toStringList() == QStringList{"Build and run"} && row("team/notes")->data(2, List::Links).toStringList().isEmpty(), "lists the repositories, and which can run");
+        check(row("me/blog")->data(2, List::Links).toStringList() == QStringList{"Build and run"} && row("me/blog")->data(1, List::Sub) == "Cr8 sees Node.js in server" && row("me/notepad")->data(2, List::Links).toStringList().isEmpty() && row("me/notepad")->data(1, List::Sub) == "Is a desktop program (Electron)", "says what one without a Dockerfile is");
         waitFor([t = QDeadlineTimer(5000)] { return t.hasExpired(); }); // the message goes away
         shot("github");
         // The button with words, at the left of its column.
@@ -354,12 +356,17 @@ int main(int argc, char **argv) {
         end(false, "web | Step 3/6 : RUN npm ci\ncr8: service web: the command 'npm ci' returned a non-zero code: 1\n");
         check(waitFor([&] { return row("me/shop")->text(1) == "Failed"; }) && row("me/shop")->data(1, List::Sub).toString().contains("returned a non-zero code") && row("me/shop")->data(2, List::Links).toStringList() == QStringList{"Try again"}, "says why a build failed");
         shot("github-failed");
-        github["places"] = QJsonObject{{"me/shop", "/home/me/code/shop"}};
+        github["places"] = QJsonObject{{"me/shop", "/home/me/code/shop"}, {"me/blog", "/home/me/code/blog"}};
         waitFor([t = QDeadlineTimer(300)] { return t.hasExpired(); });
         press("me/shop");
         end(true, "me/shop runs: http://localhost:3000\n");
         check(waitFor([&] { return row("me/shop")->text(1) == "Running"; }) && row("me/shop")->data(2, List::Links).toStringList() == QStringList{"3000", "5432", "8080"}, "links to what runs");
         shot("github-running");
+        w.repos->hit(static_cast<Row *>(row("me/blog")), "file");
+        check(waitFor([&] { return w.findChild<QDialog *>("text"); }) && ran.last() == "init --print /home/me/code/blog" && w.findChild<QDialog *>("text")->findChild<QPlainTextEdit *>()->toPlainText().contains("FROM node:22"), "shows what Cr8 wrote to build it");
+        w.findChild<QDialog *>("text")->grab().save(out.filePath("github-written.png"));
+        for (auto *b : w.findChild<QDialog *>("text")->findChildren<QPushButton *>()) b->click();
+        check(waitFor([&] { return ran.contains("init --yes /home/me/code/blog"); }), "and puts it into the project");
         for (auto *b : w.findChildren<QPushButton *>()) if (b->text() == "Disconnect") b->click();
         check(waitFor([&] { return link->isVisible(); }), "disconnects");
         for (auto *b : w.findChildren<QPushButton *>()) if (b->text() == "Use an access token") b->click();

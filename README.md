@@ -77,6 +77,7 @@ Each has `--help`; [what they do not do](#command-line-limits) is listed below.
 | `cr8 clean` | shows where everything is and what can be deleted, then asks; `--volumes` and `--all-images` show more, `--unused-for 30d` only what was not used for that long |
 | `cr8 volume rename A B` | renames a volume, instantly |
 | `cr8 github run REPO` | clones a repository of yours, builds it and starts it, [all at once](#your-github-repositories) |
+| `cr8 init` | writes a Dockerfile and a compose file for a project that has [none](#without-a-dockerfile) |
 | `cr8 settings` | on a Mac: where things are kept, and how much containers may use |
 | `cr8 doctor 5432` | says what is using or blocking a port |
 
@@ -149,7 +150,7 @@ After that, the row links to the page. The same in a terminal:
     cr8 github clone me/shop         # only clone
     cr8 github logout
 
-- **It needs a compose file or a Dockerfile** in the repository's main folder. Without one, nobody has said how to build it, so Cr8 only clones it.
+- **It uses the project's own compose file or Dockerfile** if there is one in the main folder. Otherwise Cr8 [looks at the code](#without-a-dockerfile).
   With only a Dockerfile, the ports it names under `EXPOSE` are opened for this computer alone: port 80 at 8080, and others at the same number if that is free.
 - **Running it again gets what is new.** If you changed files yourself and git cannot bring both together, yours stay and are what runs.
 - **Settings:** if there is an `.env.example` and no `.env`, it is copied, and Cr8 says so. Passwords that are not in there are up to you.
@@ -160,6 +161,28 @@ After that, the row links to the page. The same in a terminal:
 - On Windows, only projects that build nothing work, because the engine there cannot build images yet.
 
 Whatever you run this way is the code from that repository, and a compose file can ask for folders of your computer. So run only what you trust.
+
+### Without a Dockerfile
+
+Most projects have none. Cr8 then looks at the files, says what it found, and writes the Dockerfile and compose file itself, into `~/.cr8/github` and not into
+your clone. The window shows them under "Show how Cr8 builds it", where one click puts them into the project. This also works without GitHub:
+
+    cr8 init --print                 # show what it would write for this folder
+    cr8 init                         # show it, ask, and write it. Never over a file that is there
+
+| It knows | It looks at |
+|---|---|
+| Node.js, with npm, Yarn, pnpm or Bun; also Next.js, Vite, Angular and others | `package.json` and lock files, `.nvmrc`, where the code listens |
+| Python: Django, Flask, FastAPI, Streamlit, Gradio, scripts | `requirements.txt`, `pyproject.toml`, `Pipfile`, or what the code imports |
+| Go, Rust, PHP, Java with Spring Boot | `go.mod`, `Cargo.toml`, `index.php`, `pom.xml` or `build.gradle` |
+| Web pages | `index.html` |
+
+- **Several programs** in folders of their own, like `server` and `client`, all start together. A `Procfile` counts too.
+- **Databases:** if a program uses PostgreSQL, MySQL, MongoDB or Redis, one starts beside it, and the usual settings such as `DATABASE_URL` lead there.
+  If your `.env` names a database somewhere else, that one is used instead.
+- **It looks whether it works:** if the program stops, you get its last words. If nothing answers at its port after a minute, it says so.
+- **It is a guess.** Projects that need other settings, keys or system packages need a hand: `cr8 init` gives you the files to change.
+- Desktop programs, phone apps, firmware, and C or C++ programs cannot be run this way. The list says so where the names of the files show it.
 
 ## Where things are kept (macOS)
 

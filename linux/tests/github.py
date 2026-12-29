@@ -1,7 +1,7 @@
 """A stand-in for GitHub: signing in, the list of repositories, and cloning them. Needs git.
    github.py PORT FOLDER    serves the bare repositories FOLDER/OWNER/NAME.git to whoever has the token "good"
 """
-import base64, http.server, json, os, subprocess, sys
+import base64, http.server, json, os, re, subprocess, sys
 
 port, root = int(sys.argv[1]), sys.argv[2]
 asked = 0
@@ -10,8 +10,16 @@ asked = 0
 def repositories():
     for owner in sorted(os.listdir(root)):
         for name in sorted(os.listdir(f"{root}/{owner}")):
-            files = subprocess.run(["git", "-C", f"{root}/{owner}/{name}", "ls-tree", "--name-only", "HEAD"], capture_output=True, text=True).stdout.split()
-            yield f"{owner}/{name.removesuffix('.git')}", files
+            yield f"{owner}/{name.removesuffix('.git')}"
+
+
+def tree(repo, deep, folder=""):
+    """What is in a folder, and with `deep` also what is in the folders in there."""
+    entries = []
+    for line in subprocess.run(["git", "-C", f"{root}/{repo}.git", "ls-tree", f"HEAD:{folder}"], capture_output=True, text=True).stdout.splitlines():
+        kind, name = line.split()[1], line.split("\t")[1]
+        entries.append({"name": name, "type": kind} | ({"object": tree(repo, False, name)} if deep and kind == "tree" else {}))
+    return {"entries": entries}
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
@@ -39,14 +47,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if self.headers["Authorization"] != "Bearer good":
             return self.say({"message": "Bad credentials"}, 401)
         asked_for = json.loads(body)
+        some = re.findall(r'(r\d+):repository\(owner:"(.*?)",name:"(.*?)"\)', asked_for["query"])
+        if some:
+            return self.say({"data": {"viewer": {"login": "me"}} | {key: {"t": tree(f"{owner}/{name}", True)} for key, owner, name in some}})
         if "repositories" not in asked_for["query"]:
             return self.say({"data": {"viewer": {"login": "me"}}})
         # One on each page, to see that all pages are read.
         all, at = list(repositories()), int(asked_for["variables"]["after"] or 0)
-        name, files = all[at]
-        node = {"nameWithOwner": name, "description": "Sample", "isPrivate": True, "pushedAt": "2026-12-01T10:00:00Z", "primaryLanguage": None}
-        for i, f in enumerate(["compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml", "Dockerfile"]):
-            node[f"f{i}"] = {"__typename": "Blob"} if f in files else None
+        node = {"nameWithOwner": all[at], "description": "Sample", "isPrivate": True, "pushedAt": "2026-12-01T10:00:00Z", "primaryLanguage": None, "t": tree(all[at], False)}
         self.say({"data": {"viewer": {"repositories": {"pageInfo": {"hasNextPage": at + 1 < len(all), "endCursor": str(at + 1)}, "nodes": [node]}}}})
 
     def do_GET(self):

@@ -60,6 +60,7 @@ const USAGE: &str = "Cr8
   cr8 volume export A FILE.tar.gz
   cr8 volume import A FILE.tar.gz
   cr8 github              connect GitHub; `cr8 github run REPO` clones, builds and starts a repository
+  cr8 init [DIR]          write a Dockerfile and a compose file for a project that has none
   cr8 doctor [PORT]       find problems, or what is blocking a port
   cr8 engine status|start|stop
   cr8 settings            macOS: where things are kept, and how much may be used

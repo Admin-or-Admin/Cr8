@@ -87,6 +87,7 @@ inline void drawIcon(QPainter *p, const QString &name, const QRectF &box, const 
         {"rename", "M4 20L5 15.5L16 4.5L19.5 8L8.5 19ZM13.5 7L17 10.5"},
         {"down", "M7 9.5L12 14.5L17 9.5"},
         {"right", "M9.5 7L14.5 12L9.5 17"},
+        {"file", "M6 3.5L14 3.5L18.5 8L18.5 20.5L6 20.5ZM9 11L15.5 11M9 14L15.5 14M9 17L13 17"},
         {"folder", "M3.5 6L10 6L12 8.5L20.5 8.5L20.5 18.5L3.5 18.5Z"},
         {"copy", "M9 9L19 9L19 20L9 20ZM6 15L5 15L5 4L15 4L15 6"},
         {"settings", "M4 7L20 7M4 17L20 17E9 7 2.5 2.5E15 17 2.5 2.5"},

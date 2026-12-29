@@ -1,7 +1,7 @@
 //! `cr8 github`: the user's repositories on GitHub, and one command that clones, builds and starts one.
 //! `git` and `curl` do the transfers: every system has them, or they are quickly installed. The login is never on a command
 //! line, where every program could read it, and never saved in a repository.
-use super::{args, compose, format, images::image_ports, login::{self, ask}, terminal::{self, Terminal, say}, *};
+use super::{args, compose, detect, format, images::image_ports, login::{self, ask}, terminal::{self, Terminal, say}, *};
 use crate::Res;
 use serde_json::{Value, json};
 use std::{io::{IsTerminal, Read, Write}, net::{Ipv4Addr, TcpListener, TcpStream}, path::{Path, PathBuf}, process::{Command, Stdio}, time::Duration};
@@ -16,7 +16,8 @@ const USAGE: &str = "Usage: cr8 github COMMAND
   folder [DIR]            show or choose the folder that repositories are cloned into
   status, logout
 
-  Cr8 can run repositories with a compose file or a Dockerfile in their main folder.";
+  Without a compose file or a Dockerfile, Cr8 looks at the code and writes what is missing, but not into the repository.
+  cr8 init FOLDER puts it there.";
 
 /// The number of the OAuth app that lets people sign in with their browser. It is not a secret. Empty: there is none yet.
 /// To make one: github.com/settings/applications/new, tick "Enable Device Flow", and put its client ID here.
@@ -278,30 +279,77 @@ fn choose(dir: &str) -> Res<PathBuf> {
 
 // ---- the list ----
 
-/// What Cr8 can do with a repository, by the files in its main folder.
+/// What a repository brings along for Docker in its main folder.
 fn kind(has: impl Fn(&str) -> bool) -> &'static str {
     if COMPOSE.iter().any(|f| has(f)) { "compose" } else if has("Dockerfile") { "dockerfile" } else { "" }
 }
 
 fn list(token: &str) -> Res<Vec<Value>> {
-    let files: String = COMPOSE.iter().chain(&["Dockerfile"]).enumerate().map(|(i, f)| format!(" f{i}:object(expression:\"HEAD:{f}\"){{__typename}}")).collect();
     let all = "[OWNER,COLLABORATOR,ORGANIZATION_MEMBER]";
-    let q = format!("query($after:String){{viewer{{repositories(first:100,after:$after,affiliations:{all},ownerAffiliations:{all},orderBy:{{field:PUSHED_AT,direction:DESC}}){{pageInfo{{hasNextPage endCursor}}nodes{{nameWithOwner description isPrivate pushedAt primaryLanguage{{name}}{files}}}}}}}}}");
+    let q = format!("query($after:String){{viewer{{repositories(first:100,after:$after,affiliations:{all},ownerAffiliations:{all},orderBy:{{field:PUSHED_AT,direction:DESC}}){{pageInfo{{hasNextPage endCursor}}nodes{{nameWithOwner description isPrivate pushedAt primaryLanguage{{name}}t:object(expression:\"HEAD:\"){{...on Tree{{entries{{name type}}}}}}p:object(expression:\"HEAD:package.json\"){{...on Blob{{text}}}}}}}}}}}}");
     let places = saved()["places"].clone();
-    let (mut out, mut after) = (vec![], Value::Null);
+    let (mut out, mut unclear, mut after) = (vec![], vec![], Value::Null);
     loop {
         let page = query(token, &q, json!({ "after": after }))?["viewer"]["repositories"].clone();
         for r in page["nodes"].as_array().into_iter().flatten().filter(|r| r["nameWithOwner"].is_string()) {
             let name = text(&r["nameWithOwner"]);
-            let has = |f: &str| COMPOSE.iter().chain(&["Dockerfile"]).position(|x| *x == f).is_some_and(|i| !r[format!("f{i}")].is_null());
+            let root = entries(&r["t"]);
+            let files: Vec<&str> = root.iter().map(|e| e.0).collect();
+            let package: Value = serde_json::from_str(r["p"]["text"].as_str().unwrap_or("")).unwrap_or_default();
+            let (kind, with) = match (kind(|f| files.contains(&f)), detect::guess(&files)) {
+                ("", Some(w)) => detect::not_for_containers(&package).map_or(("guess", w), |what| ("", what)),
+                ("", None) => {
+                    if root.iter().any(|e| e.1 && detect::worth_a_look(&files, e.0)) {
+                        unclear.push(out.len());
+                    }
+                    ("", "")
+                }
+                (k, _) => (k, ""),
+            };
             let place = Some(&places[&name]).filter(|p| is_there(p));
-            out.push(json!({ "Name": name, "About": text(&r["description"]), "Private": r["isPrivate"], "Pushed": seconds(&r["pushedAt"]), "Language": text(&r["primaryLanguage"]["name"]), "Kind": kind(has), "Folder": place }));
+            out.push(json!({ "Name": name, "About": text(&r["description"]), "Private": r["isPrivate"], "Pushed": seconds(&r["pushedAt"]), "Language": text(&r["primaryLanguage"]["name"]), "Kind": kind, "With": with, "Folder": place }));
         }
         if page["pageInfo"]["hasNextPage"] != true {
-            return Ok(out);
+            break;
         }
         after = page["pageInfo"]["endCursor"].clone();
     }
+    // Some keep their programs in folders. GitHub gives up on too many of those at once, so a few at a time.
+    let found: Vec<(usize, String)> = std::thread::scope(|s| {
+        let out = &out;
+        let all: Vec<_> = unclear.chunks(10).map(|some| s.spawn(move || below(token, some, out))).collect();
+        all.into_iter().flat_map(|t| t.join().unwrap_or_default()).collect()
+    });
+    for (i, with) in found {
+        out[i]["Kind"] = json!("guess");
+        out[i]["With"] = json!(with);
+    }
+    Ok(out)
+}
+
+/// The names in a folder on GitHub, and which of them are folders.
+fn entries(tree: &Value) -> Vec<(&str, bool)> {
+    tree["entries"].as_array().into_iter().flatten().filter_map(|e| Some((e["name"].as_str()?, e["type"] == "tree"))).collect()
+}
+
+/// What is in the folders of some repositories. If GitHub does not say, they are listed as unclear, which is no reason to fail.
+fn below(token: &str, some: &[usize], all: &[Value]) -> Vec<(usize, String)> {
+    let one = |i: &usize| {
+        let name = text(&all[*i]["Name"]);
+        let (owner, name) = name.split_once('/').unwrap_or_default();
+        format!(" r{i}:repository(owner:{},name:{}){{t:object(expression:\"HEAD:\"){{...on Tree{{entries{{name type object{{...on Tree{{entries{{name type}}}}}}}}}}}}}}", json!(owner), json!(name))
+    };
+    let v = query(token, &format!("{{viewer{{login}}{}}}", some.iter().map(one).collect::<String>()), json!({})).unwrap_or_default();
+    some.iter().filter_map(|i| {
+        let tree = &v[format!("r{i}")]["t"];
+        let root: Vec<&str> = entries(tree).iter().map(|e| e.0).collect();
+        let found: Vec<String> = tree["entries"].as_array()?.iter().filter_map(|e| {
+            let dir = e["name"].as_str().filter(|d| e["type"] == "tree" && detect::worth_a_look(&root, d))?;
+            let inside: Vec<&str> = entries(&e["object"]).iter().map(|e| e.0).collect();
+            Some(format!("{} in {dir}", detect::guess_below(dir, &inside)?))
+        }).collect();
+        (1..=detect::MOST).contains(&found.len()).then(|| (*i, found.join(", ")))
+    }).collect()
 }
 
 /// Someone may have deleted the clone.
@@ -320,7 +368,7 @@ async fn repos(args: &[String]) -> Res<u8> {
         return Ok(0);
     }
     for r in &mut all {
-        r["With"] = json!(match r["Kind"].as_str() { Some("compose") => "compose file", Some("dockerfile") => "Dockerfile", _ => "-" });
+        r["With"] = json!(match r["Kind"].as_str() { Some("compose") => "compose file".to_owned(), Some("dockerfile") => "Dockerfile".into(), Some("guess") => text(&r["With"]), _ => "-".into() });
         r["Day"] = json!(date(r["Pushed"].as_i64().unwrap_or(0)).get(..10));
         r["Folder"] = json!(r["Folder"].as_str().unwrap_or("-"));
     }
@@ -428,11 +476,13 @@ async fn get_it(args: &[String], run: bool) -> Res<u8> {
 async fn start(repo: &str, dir: &Path) -> Res<u8> {
     let place = dir.to_str().ok_or("the folder's name is not text")?;
     let kind = kind(|f| dir.join(f).is_file());
-    if kind.is_empty() {
-        return Err(format!("{repo} is in {place}, but it has no compose file and no Dockerfile in its main folder, so Cr8 does not know how to build it").into());
-    }
+    let plan = match kind {
+        "compose" => None,
+        "dockerfile" => Some(detect::Plan::plain()),
+        _ => Some(detect::look(dir).map_err(|e| format!("{repo} is in {place}, but {e}"))?.ok_or_else(|| format!("{repo} is in {place}, but it has no compose file and no Dockerfile, and Cr8 does not see how to build it"))?),
+    };
     let mut words = vec!["--project-directory".to_owned(), place.to_owned()];
-    if kind == "compose" {
+    let Some(plan) = plan else {
         // Many projects keep a sample of the settings they need, for everyone to copy.
         let sample = [".env.example", ".env.sample", ".env.template"].iter().map(|f| dir.join(f)).find(|f| f.is_file());
         if let Some(s) = sample.filter(|_| !dir.join(".env").exists()) {
@@ -440,40 +490,102 @@ async fn start(repo: &str, dir: &Path) -> Res<u8> {
             say(&format!("Made .env from {}. Look into it if something does not work", s.file_name().unwrap_or_default().to_string_lossy()));
         }
         free_name(&compose::project_name(None, place)?, place).await?;
-    } else {
-        let file = home()?.join("github").join(format!("{}.yaml", repo.replace('/', "--")));
-        std::fs::create_dir_all(file.parent().unwrap())?;
-        let write = |ports: &[(u16, u16)]| -> Res<()> {
-            // Only for this computer: nobody has said that others may see it.
-            let ports: Vec<String> = ports.iter().map(|(host, inside)| format!("127.0.0.1:{host}:{inside}")).collect();
-            // JSON is YAML too. A compose file may not use $ for itself.
-            let v = json!({ "services": { "app": { "build": place.replace('$', "$$"), "ports": ports } } });
-            Ok(std::fs::write(&file, format!("# Made by `cr8 github run`, because {repo} only has a Dockerfile.\n{v}\n"))?)
-        };
-        let before = std::fs::read_to_string(&file).unwrap_or_default();
-        write(&[])?;
-        words.splice(0..0, ["-f".to_owned(), file.to_string_lossy().into_owned()]);
-        let project = compose::project_name(Some(&words[1]), place)?;
-        free_name(&project, place).await?;
-        // The image says which ports the program inside listens on.
-        let code = compose::main(&[&words[..], &["build".to_owned()]].concat()).await?;
-        if code != 0 {
-            return Ok(code);
-        }
-        let ports: Vec<(u16, u16)> = image_ports(&format!("{project}-app")).await?.into_iter().map(|p| (port_from(&before, p).unwrap_or_else(|| free_port(p)), p)).collect();
-        write(&ports)?;
+        let code = compose::main(&[&words[..], &["up".to_owned(), "-d".into(), "--build".into()]].concat()).await?;
+        return if code == 0 { running(repo, place, false).await } else { Ok(code) };
+    };
+    let base = home()?.join("github");
+    let made = base.join(repo.replace('/', "--"));
+    let file = base.join(format!("{}.yaml", repo.replace('/', "--")));
+    std::fs::create_dir_all(&base)?;
+    let dockerfile = |a: &detect::App| made.join(format!("{}.Dockerfile", a.name));
+    if plan.apps.iter().any(|a| a.dockerfile.is_some()) {
+        std::fs::create_dir_all(&made)?;
+        say(&format!("Found {}. What Cr8 wrote to build it is in {}", plan.about(), made.display()));
     }
-    let up = if kind == "compose" { &["up", "-d", "--build"][..] } else { &["up", "-d"] };
-    let code = compose::main(&words.iter().cloned().chain(up.iter().map(|w| w.to_string())).collect::<Vec<_>>()).await?;
+    for a in &plan.apps {
+        if let Some(t) = &a.dockerfile {
+            let f = dockerfile(a);
+            std::fs::write(&f, format!("# Made by `cr8 github run`, new each time. To keep it in the project: cr8 init {place}\n{t}"))?;
+            let own = std::fs::read_to_string(dir.join(&a.dir).join(".dockerignore")).unwrap_or_default();
+            std::fs::write(made.join(format!("{}.Dockerfile.dockerignore", a.name)), format!("{own}\n{}", detect::ignored(a)))?;
+        }
+    }
+    let write = |ports: &[Vec<(u16, u16)>]| std::fs::write(&file, format!("# Made by `cr8 github run`, because {repo} has no compose file.\n{}", plan.compose(place, |a| a.dockerfile.as_ref().map(|_| dockerfile(a).to_string_lossy().into_owned()), ports)));
+    let before = std::fs::read_to_string(&file).unwrap_or_default();
+    write(&[])?;
+    words.splice(0..0, ["-f".to_owned(), file.to_string_lossy().into_owned()]);
+    let project = compose::project_name(Some(&words[1]), place)?;
+    free_name(&project, place).await?;
+    // The images say which ports the programs inside listen on.
+    let code = compose::main(&[&words[..], &["build".to_owned()]].concat()).await?;
     if code != 0 {
         return Ok(code);
     }
-    let list = get(&format!("/containers/json?filters={}", filters(&[format!("label=com.docker.compose.project.working_dir={place}")])?)).await?;
-    let mut ports: Vec<u64> = list.as_array().into_iter().flatten().flat_map(|c| c["Ports"].as_array().into_iter().flatten()).filter(|p| p["Type"] == "tcp").filter_map(|p| p["PublicPort"].as_u64()).collect();
-    ports.sort_unstable();
-    ports.dedup();
+    let (mut ports, mut taken) = (vec![], vec![]);
+    for a in &plan.apps {
+        let mut own = vec![];
+        for p in image_ports(&format!("{project}-{}", a.name)).await? {
+            let host = port_from(&before, &a.name, p).filter(|h| !taken.contains(h)).unwrap_or_else(|| free_port(p, &taken));
+            taken.push(host);
+            own.push((host, p));
+        }
+        ports.push(own);
+    }
+    write(&ports)?;
+    let code = compose::main(&[&words[..], &["up".to_owned(), "-d".into()]].concat()).await?;
+    if code == 0 { running(repo, place, kind.is_empty()).await } else { Ok(code) }
+}
+
+/// Says where it runs. With `guessed`, first looks whether it does, because nobody but us said that this is how it starts.
+async fn running(repo: &str, place: &str, guessed: bool) -> Res<u8> {
+    let path = format!("/containers/json?all=1&filters={}", filters(&[format!("label=com.docker.compose.project.working_dir={place}")])?);
+    let start = std::time::Instant::now();
+    let (mut quiet, mut ports);
+    loop {
+        let list = get(&path).await?;
+        let all: Vec<&Value> = list.as_array().into_iter().flatten().collect();
+        ports = all.iter().flat_map(|c| c["Ports"].as_array().into_iter().flatten()).filter(|p| p["Type"] == "tcp").filter_map(|p| p["PublicPort"].as_u64()?.try_into().ok()).collect::<Vec<u16>>();
+        ports.sort_unstable();
+        ports.dedup();
+        quiet = vec![];
+        if !guessed {
+            break;
+        }
+        if let Some(c) = all.iter().find(|c| c["State"] == "exited") {
+            let (id, name) = (text(&c["Id"]), text(&c["Labels"]["com.docker.compose.service"]));
+            let code = get(&format!("/containers/{id}/json")).await?["State"]["ExitCode"].as_i64().unwrap_or(1);
+            containers::logs(&["--tail".into(), "30".into(), id]).await?;
+            if code != 0 {
+                return Err(format!("{repo} was built, but {name} stopped with code {code}. The lines above are the last it said").into());
+            }
+            if ports.is_empty() {
+                say(&format!("{repo} ran and is done. Above is what it said"));
+                return Ok(0);
+            }
+        }
+        quiet = tokio::task::spawn_blocking({ let ports = ports.clone(); move || ports.into_iter().filter(|p| !answers(*p)).collect::<Vec<_>>() }).await?;
+        // One that listens nowhere gets a moment to fail. Others may have to build a page first.
+        if start.elapsed() > Duration::from_secs(if ports.is_empty() { 4 } else { 60 }) || (quiet.is_empty() && !ports.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    if !quiet.is_empty() {
+        eprintln!("cr8: nothing answers yet at port {}. It may still be starting, or only listen to itself (on 127.0.0.1 instead of 0.0.0.0). See what it says with: cr8 logs", quiet.iter().map(u16::to_string).collect::<Vec<_>>().join(", "));
+    }
     say(&format!("{repo} runs{}", if ports.is_empty() { ".".into() } else { format!(": {}", ports.iter().map(|p| format!("http://localhost:{p}")).collect::<Vec<_>>().join(" ")) }));
     Ok(0)
+}
+
+/// Whether a web server is there. A connection alone says nothing: the engine takes it before the program inside does.
+fn answers(port: u16) -> bool {
+    let ask = || -> std::io::Result<usize> {
+        let mut s = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), Duration::from_secs(1))?;
+        s.set_read_timeout(Some(Duration::from_secs(10)))?;
+        s.write_all(format!("GET / HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n").as_bytes())?;
+        s.read(&mut [0; 16])
+    };
+    ask().is_ok_and(|n| n > 0)
 }
 
 /// Another project with the same name would lose its containers to this one.
@@ -484,14 +596,15 @@ async fn free_name(project: &str, place: &str) -> Res<()> {
 }
 
 /// The port that a container's port had the last time, so that its address stays the same.
-fn port_from(file: &str, inside: u16) -> Option<u16> {
-    let v: Value = serde_json::from_str(file.lines().nth(1)?).ok()?;
-    v["services"]["app"]["ports"].as_array()?.iter().filter_map(Value::as_str).find_map(|p| p.strip_prefix("127.0.0.1:")?.strip_suffix(&format!(":{inside}"))?.parse().ok())
+fn port_from(file: &str, app: &str, inside: u16) -> Option<u16> {
+    let v = compose::parsed(file).ok()?;
+    v["services"][app]["ports"].as_array()?.iter().filter_map(Value::as_str).find_map(|p| p.strip_prefix("127.0.0.1:")?.strip_suffix(&format!(":{inside}"))?.parse().ok())
 }
 
-fn free_port(inside: u16) -> u16 {
+/// `taken`: what this project already uses, although nothing listens there yet.
+fn free_port(inside: u16, taken: &[u16]) -> u16 {
     // Someone may listen on all addresses, which does not always keep us from listening on one.
-    let free = |p: u16| TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, p).into(), Duration::from_millis(200)).is_err() && TcpListener::bind((Ipv4Addr::LOCALHOST, p)).is_ok();
+    let free = |p: u16| !taken.contains(&p) && TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, p).into(), Duration::from_millis(200)).is_err() && TcpListener::bind((Ipv4Addr::LOCALHOST, p)).is_ok();
     let first = if inside < 1024 { inside + 8000 } else { inside };
     (first..=first.saturating_add(50)).find(|p| free(*p)).or_else(|| Some(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok()?.local_addr().ok()?.port())).unwrap_or(first)
 }
@@ -520,9 +633,11 @@ mod tests {
     #[test]
     fn ports_stay() {
         let file = "# Made\n{\"services\":{\"app\":{\"ports\":[\"127.0.0.1:8080:80\",\"127.0.0.1:3001:3000\"]}}}\n";
-        assert_eq!((port_from(file, 80), port_from(file, 3000), port_from(file, 0), port_from("", 80)), (Some(8080), Some(3001), None, None));
+        assert_eq!((port_from(file, "app", 80), port_from(file, "app", 3000), port_from(file, "web", 80), port_from("", "app", 80)), (Some(8080), Some(3001), None, None));
         let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let p = taken.local_addr().unwrap().port();
-        assert_ne!(free_port(p), p);
+        assert_ne!(free_port(p, &[]), p);
+        let next = free_port(p, &[]);
+        assert_ne!(free_port(p, &[next]), next);
     }
 }
