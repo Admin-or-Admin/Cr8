@@ -35,6 +35,11 @@ const USAGE: &str = "Usage: cr8 compose [-f FILE] [-p NAME] [--profile NAME] [--
 
   Each has --help.";
 
+/// What a project in this folder is called.
+pub fn project_name(file: Option<&str>, dir: &str) -> Res<String> {
+    Ok(load(&Wish { files: file.map(str::to_owned).into_iter().collect(), dir: Some(dir.to_owned()), ..Default::default() }, true)?.name)
+}
+
 pub async fn main(args: &[String]) -> Res<u8> {
     let a = args::read("compose", args, &["f,file=", "p,project-name=", ",project-directory=", ",env-file=", ",profile=", ",ansi=", ",progress=", ",parallel=", ",compatibility", ",all-resources", ",verbose", "v,version", "h,help"], false).map_err(|e| if e.to_string().starts_with(args::HELP) { USAGE.into() } else { e })?;
     if a.on("version") {

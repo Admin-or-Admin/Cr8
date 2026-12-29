@@ -65,7 +65,8 @@ inline int motion(int ms) { return QApplication::style()->styleHint(QStyle::SH_W
 
 // ---- icons ----
 
-// Shapes on a 24 by 24 grid: M and L as in SVG, Z closes, E is an ellipse (centre, radii), A an arc (same, then angles), F fills.
+// Shapes on a 24 by 24 grid: M, L and C as in SVG, Z closes, E is an ellipse (centre, radii), A an arc (same, then angles), F fills,
+// and S fills without an outline.
 inline void drawIcon(QPainter *p, const QString &name, const QRectF &box, const QColor &color) {
     static const QHash<QString, QString> shapes{
         {"container", "M12 3L20 7.5L20 16.5L12 21L4 16.5L4 7.5ZM4 7.5L12 12L20 7.5M12 12L12 21"},
@@ -90,11 +91,12 @@ inline void drawIcon(QPainter *p, const QString &name, const QRectF &box, const 
         {"copy", "M9 9L19 9L19 20L9 20ZM6 15L5 15L5 4L15 4L15 6"},
         {"settings", "M4 7L20 7M4 17L20 17E9 7 2.5 2.5E15 17 2.5 2.5"},
         {"check", "M6 12.5L10.5 17L18 8"},
+        {"github", "SM12 1.5C17.8 1.5 22.5 6.2 22.5 12C22.5 16.51 19.62 20.52 15.35 21.96C14.82 22.07 14.62 21.74 14.62 21.46C14.62 21.11 14.64 19.98 14.64 18.58C14.64 17.59 14.31 16.96 13.93 16.63C16.27 16.37 18.72 15.48 18.72 11.45C18.72 10.29 18.31 9.36 17.64 8.63C17.75 8.36 18.12 7.29 17.54 5.84C17.54 5.84 16.66 5.56 14.65 6.92C13.81 6.68 12.92 6.57 12.03 6.57C11.13 6.57 10.24 6.68 9.4 6.92C7.39 5.57 6.51 5.84 6.51 5.84C5.94 7.29 6.3 8.36 6.41 8.63C5.74 9.36 5.33 10.31 5.33 11.45C5.33 15.46 7.77 16.37 10.11 16.63C9.81 16.9 9.53 17.35 9.44 18.04C8.84 18.31 7.33 18.76 6.38 17.17C6.19 16.86 5.59 16.08 4.77 16.09C3.89 16.11 4.41 16.59 4.78 16.79C5.23 17.04 5.74 17.97 5.86 18.27C6.07 18.86 6.75 19.99 9.39 19.51C9.39 20.39 9.4 21.21 9.4 21.46C9.4 21.74 9.2 22.05 8.68 21.96C4.39 20.53 1.5 16.52 1.5 12C1.5 6.2 6.2 1.5 12 1.5Z"}, // GitHub's own mark
         {"warning", "M12 4L21 20L3 20ZM12 10L12 14.5M12 17L12 17.2"},
     };
     static const QRegularExpression step("([A-Z])([^A-Z]*)");
     QPainterPath path;
-    bool fill = false;
+    bool fill = false, solid = false;
     for (auto it = step.globalMatch(shapes.value(name)); it.hasNext();) {
         const auto m = it.next();
         QList<double> n;
@@ -102,6 +104,7 @@ inline void drawIcon(QPainter *p, const QString &name, const QRectF &box, const 
         switch (m.captured(1)[0].toLatin1()) {
         case 'M': path.moveTo(n[0], n[1]); break;
         case 'L': path.lineTo(n[0], n[1]); break;
+        case 'C': path.cubicTo(n[0], n[1], n[2], n[3], n[4], n[5]); break;
         case 'Z': path.closeSubpath(); break;
         case 'E': path.addEllipse(QPointF(n[0], n[1]), n[2], n[3]); break;
         case 'A': {
@@ -110,6 +113,7 @@ inline void drawIcon(QPainter *p, const QString &name, const QRectF &box, const 
             path.arcTo(r, n[4], n[5]);
             break;
         }
+        case 'S': solid = true; [[fallthrough]];
         case 'F': fill = true; break;
         }
     }
@@ -117,7 +121,7 @@ inline void drawIcon(QPainter *p, const QString &name, const QRectF &box, const 
     p->setRenderHint(QPainter::Antialiasing);
     p->translate(box.topLeft());
     p->scale(box.width() / 24, box.height() / 24);
-    p->setPen(QPen(color, fill ? 1.5 : 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p->setPen(solid ? QPen(Qt::NoPen) : QPen(color, fill ? 1.5 : 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
     p->setBrush(fill ? QBrush(color) : QBrush(Qt::NoBrush));
     p->drawPath(path);
     p->restore();
@@ -208,6 +212,7 @@ public:
         setAttribute(Qt::WA_Hover);
         // We paint the whole button. macOS would lay it out as if it had an invisible edge, so that neighbours overlap.
         setAttribute(Qt::WA_LayoutUsesWidgetRect);
+        setAttribute(Qt::WA_MacShowFocusRect, false); // for the same reason: its ring would not fit, and we draw our own
         setCursor(Qt::PointingHandCursor);
         setToolTip(tip);
         if (text.isEmpty()) setAccessibleName(tip);
@@ -295,7 +300,7 @@ private:
 // A checkbox that matches the ones in the lists.
 class Tick : public QCheckBox {
 public:
-    using QCheckBox::QCheckBox;
+    explicit Tick(const QString &text) : QCheckBox(text) { setAttribute(Qt::WA_MacShowFocusRect, false); } // it underlines its text instead
     static void draw(QPainter *p, const Colors &c, const QRectF &box, bool on) {
         p->setRenderHint(QPainter::Antialiasing);
         p->setPen(on ? Qt::NoPen : QPen(mix(c.text, c.surface, 0.55), 1.4));
@@ -435,7 +440,7 @@ protected:
             for (const auto &link : i->data(c, Links).toStringList()) {
                 const int w = fontMetrics().horizontalAdvance(link) + 16;
                 if (x + w > r.right()) break;
-                out << Part{QRect(x, r.center().y() - 11, w, 23), "link " + link, link.contains('/') ? QString() : "Open http://localhost:" + link};
+                out << Part{QRect(x, r.center().y() - 11, w, 23), "link " + link, link.contains('/') ? QString() : link[0].isDigit() ? "Open http://localhost:" + link : link};
                 x += w + 6;
             }
         }
