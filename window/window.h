@@ -1739,7 +1739,8 @@ private:
     // `cr8 github` does the work: it signs in, lists the repositories, and clones, builds and starts one.
     QWidget *gitPage() {
         repos = new List({"Repository", "State", "", "Last push", ""});
-        repos->widths({190, 150, 110, 80});
+        // A list leaves out a button that does not fit, and this one has to be there with large letters too.
+        repos->widths({190, qMax(150, repos->fontMetrics().horizontalAdvance("Build and run") + 40), 110, 80});
         repos->sortByColumn(3, Qt::DescendingOrder);
         repos->setSelectionMode(QAbstractItemView::SingleSelection);
         const auto picked = [this] { return repos->selectedItems().isEmpty() ? QString() : static_cast<Row *>(repos->selectedItems().first())->id(); };

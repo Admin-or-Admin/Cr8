@@ -1,5 +1,5 @@
 // Checks the window against a stand-in service with sample data, so it runs on every system without Docker.
-//   window-test [FOLDER]         also saves pictures of the pages; CR8_DARK=1 makes them dark
+//   window-test [FOLDER]         also saves pictures of the pages; CR8_DARK=1 makes them dark, CR8_FONT=20 the letters large
 //   window-test --real FOLDER    uses the service at CR8_SOCKET instead, which must have a running container called web
 #include "window.h"
 #include <cstdio>
@@ -114,6 +114,11 @@ int main(int argc, char **argv) {
     out.mkpath(".");
     QApplication::setOrganizationName("Cr8-test");
     QSettings::setPath(QSettings::NativeFormat, QSettings::UserScope, out.path());
+    if (const int size = qEnvironmentVariableIntValue("CR8_FONT")) { // for people who need large letters
+        QFont large = app.font();
+        large.setPointSize(size);
+        app.setFont(large);
+    }
     if (qEnvironmentVariableIsSet("CR8_DARK")) {
         QPalette dark(QColor(0x2b2d30));
         dark.setColor(QPalette::Base, QColor(0x1e1f22));
