@@ -368,7 +368,7 @@ async fn repos(args: &[String]) -> Res<u8> {
         return Ok(0);
     }
     for r in &mut all {
-        r["With"] = json!(match r["Kind"].as_str() { Some("compose") => "compose file".to_owned(), Some("dockerfile") => "Dockerfile".into(), Some("guess") => text(&r["With"]), _ => "-".into() });
+        r["With"] = json!(match r["Kind"].as_str() { Some("compose") => "compose file".to_owned(), Some("dockerfile") => "Dockerfile".into(), _ => Some(text(&r["With"])).filter(|w| !w.is_empty()).unwrap_or("-".into()) });
         r["Day"] = json!(date(r["Pushed"].as_i64().unwrap_or(0)).get(..10));
         r["Folder"] = json!(r["Folder"].as_str().unwrap_or("-"));
     }

@@ -433,7 +433,7 @@ What we found, for anyone who builds something similar:
 
 | | Tests | Run |
 |---|---|---|
-| Linux engine with real containers: networks, volumes, builds, compose, hot reload, restarts, GitHub, snapshots | 346 checks | on every change to it |
+| Linux engine with real containers: networks, volumes, builds, compose, hot reload, restarts, GitHub, snapshots | 347 checks | on every change to it |
 | Rust code | 63 tests on Linux, 52 on Windows, 47 on macOS | on every change |
 | Windows engine with real containers: the command line, volumes, compose, hot reload | 34 checks | on every change to it |
 | The window, against sample data | 50 checks on each system, 53 on macOS | on every change to it |
