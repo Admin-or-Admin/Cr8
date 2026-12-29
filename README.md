@@ -76,6 +76,7 @@ Each has `--help`; [what they do not do](#command-line-limits) is listed below.
 | `cr8 why NAME` | shows where a container's startup time goes |
 | `cr8 clean` | shows where everything is and what can be deleted, then asks; `--volumes` and `--all-images` show more, `--unused-for 30d` only what was not used for that long |
 | `cr8 volume rename A B` | renames a volume, instantly |
+| `cr8 github run REPO` | clones a repository of yours, builds it and starts it, [all at once](#your-github-repositories) |
 | `cr8 settings` | on a Mac: where things are kept, and how much containers may use |
 | `cr8 doctor 5432` | says what is using or blocking a port |
 
@@ -134,6 +135,31 @@ open before needs one reload by hand first. This is only so on your computer and
 `develop.watch` in compose files works too, with `sync`, `sync+restart`, `sync+exec`, `restart` and `rebuild`. With `sync`, changed files are copied
 into the running container without any build. Changes to the compose file and `.env` are applied as well. `cr8 compose stop` and `down` also end hot reload.
 On Windows, only the actions without a build work, because the engine there cannot build images yet.
+
+## Your GitHub repositories
+
+**GitHub**, at the bottom of the window's sidebar, shows all your repositories once you connect your account, also private ones and those of your
+organizations. "Build and run" clones one, builds it and starts it with one click. The first time, it asks which folder your repositories go into.
+After that, the row links to the page. The same in a terminal:
+
+    cr8 github login                 # connect; --gh uses the login of GitHub's program gh, --token-stdin an access token
+    cr8 github repos                 # all of them, and which ones Cr8 can run
+    cr8 github folder ~/code         # where they go
+    cr8 github run me/shop           # clone, build and start. Also takes an address, and --to DIR
+    cr8 github clone me/shop         # only clone
+    cr8 github logout
+
+- **It needs a compose file or a Dockerfile** in the repository's main folder. Without one, nobody has said how to build it, so Cr8 only clones it.
+  With only a Dockerfile, the ports it names under `EXPOSE` are opened for this computer alone: port 80 at 8080, and others at the same number if that is free.
+- **Running it again gets what is new.** If you changed files yourself and git cannot bring both together, yours stay and are what runs.
+- **Settings:** if there is an `.env.example` and no `.env`, it is copied, and Cr8 says so. Passwords that are not in there are up to you.
+- **It never replaces something else:** not a folder with other files, and not the containers of another project with the same name.
+- **The login** is kept in the Mac's keychain, elsewhere in `~/.cr8/github.json`, which only you can read. It is never in a clone or on a command line.
+  With `--gh` it stays with `gh`. The access that GitHub calls `repo` also allows writing, because there is none for only reading private repositories. Cr8 never writes.
+- It needs `git` and `curl`. A company's own GitHub works with `CR8_GITHUB=https://github.example.com`.
+- On Windows, only projects that build nothing work, because the engine there cannot build images yet.
+
+Whatever you run this way is the code from that repository, and a compose file can ask for folders of your computer. So run only what you trust.
 
 ## Where things are kept (macOS)
 
@@ -363,10 +389,10 @@ What we found, for anyone who builds something similar:
 
 | | Tests | Run |
 |---|---|---|
-| Linux engine with real containers: networks, volumes, builds, compose, hot reload, restarts | 287 checks | on every change to it |
-| Rust code | 53 tests on Linux, 44 on Windows, 39 on macOS | on every change |
+| Linux engine with real containers: networks, volumes, builds, compose, hot reload, restarts, GitHub | 310 checks | on every change to it |
+| Rust code | 56 tests on Linux, 47 on Windows, 42 on macOS | on every change |
 | Windows engine with real containers: the command line, volumes, compose, hot reload | 34 checks | on every change to it |
-| The window, against sample data | 34 checks on each system, 37 on macOS | on every change to it |
+| The window, against sample data | 44 checks on each system, 47 on macOS | on every change to it |
 | Real images on Linux: nginx, Postgres, Redis, Python, Debian, hello-world | 16 checks | by hand |
 | The window against the real Windows engine | 20 checks | by hand |
 | The engine on a Mac: ports, shared folders, volumes, builds, compose, sleep | 29 checks | by hand |
