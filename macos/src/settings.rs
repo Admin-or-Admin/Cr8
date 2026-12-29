@@ -13,8 +13,8 @@ pub const HELP: &str = "Change one with: cr8 settings NAME VALUE
   cpus 4                processors containers may use
   disk 200g             the most space containers may use; it only takes what is really in use
   folders /Users,...    folders of this Mac that containers may use
-  sleep 5               minutes without running containers and open windows after which the Linux machine stops, so that
-                        it uses no memory. The next command starts it in about half a second. \"off\" keeps it on
+  sleep 1               minutes without running containers and open windows after which the Linux machine stops, so that
+                        it uses no memory. The next command starts it in under half a second. \"off\" keeps it on
   tidy 7                days after which unused leftovers of builds are deleted: the build cache, and images that
                         lost their name to a newer one. Never containers, volumes or images with a name. \"off\" keeps all
   engine own            Cr8's own engine; \"auto\" uses Docker Desktop, OrbStack or Colima, a path uses that socket
@@ -150,7 +150,7 @@ pub async fn cli(args: &[&str]) -> Res<()> {
     println!("memory    {} of {}", gb(&s["memory"]), gb(&s["macMemory"]));
     println!("cpus      {} of {}", s["cpus"], s["macCpus"]);
     println!("disk      grows up to {}", gb(&s["disk"]));
-    println!("sleep     {}", if s["sleep"] == 0 { "off".into() } else { format!("after {} minutes with nothing to do", s["sleep"]) });
+    println!("sleep     {}", if s["sleep"] == 0 { "off".into() } else { format!("after {} minute{} with nothing to do", s["sleep"], if s["sleep"] == 1 { "" } else { "s" }) });
     println!("tidy      {}", if s["tidy"] == 0 { "off".into() } else { format!("leftovers of builds go after {} days without use", s["tidy"]) });
     println!("folders   {}", s["folders"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", "));
     println!("engine    {}", t("engine"));

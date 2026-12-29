@@ -429,6 +429,8 @@ pub struct Cache {
     steps: Mutex<HashMap<String, Kept>>,
     /// Builds that count on these steps right now.
     running: std::sync::atomic::AtomicUsize,
+    /// The steps of what is built again and again while someone works on it, by a name the client chose.
+    slots: Mutex<HashMap<String, HashSet<String>>>,
 }
 
 impl Cache {
@@ -437,7 +439,7 @@ impl Cache {
         // Damaged or missing only means that the next build starts from nothing.
         let steps = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let _ = std::fs::remove_dir_all(VAULT); // from a crash in the middle of a build
-        Cache { gifts: Default::default(), file, steps: Mutex::new(steps), running: Default::default() }
+        Cache { gifts: Default::default(), file, steps: Mutex::new(steps), running: Default::default(), slots: Default::default() }
     }
 }
 
@@ -485,6 +487,9 @@ impl Stage {
 
 /// What the client asked for.
 struct Wish {
+    /// Not empty: what the last build with this name used, and this one does not, goes.
+    slot: String,
+    used: Mutex<HashSet<String>>,
     dockerfile: String,
     target: String,
     tags: Vec<String>,
@@ -527,7 +532,7 @@ impl Native {
     }
 
     pub(super) async fn cache_prune(&self, until: i64) -> Api<Value> {
-        let _one = self.pulling.lock().await;
+        let _one = self.pulling.write().await;
         if self.cache.running.load(SeqCst) > 0 {
             return Err(conflict("a build is running and needs the build cache"));
         }
@@ -576,6 +581,8 @@ impl Native {
         let hosts: Vec<String> = q("extrahosts").split(',').filter(|h| !h.is_empty()).map(str::to_owned).collect();
         host["ExtraHosts"] = json!(hosts);
         let wish = Wish {
+            slot: q("slot"),
+            used: Default::default(),
             dockerfile: crate::first(&q("dockerfile"), "Dockerfile").into(),
             target: q("target"),
             tags,
@@ -594,7 +601,14 @@ impl Native {
         tokio::spawn(async move {
             n.cache.running.fetch_add(1, SeqCst);
             let _running = Running(&n.cache);
-            if let Err(e) = n.build_now(upload, wish, &tx).await {
+            let result = n.build_now(upload, &wish, &tx).await;
+            if result.is_ok()
+                && !wish.slot.is_empty()
+                && let Err(e) = n.forget_replaced(&wish).await
+            {
+                eprintln!("old build steps: {}", e.1);
+            }
+            if let Err(e) = result {
                 let text = e.to_string();
                 let _ = tx.send(line(json!({ "errorDetail": { "message": text }, "error": text }))).await;
             }
@@ -602,13 +616,21 @@ impl Native {
         Ok(streaming("application/json", body))
     }
 
-    async fn build_now(self: &Arc<Self>, upload: Scratch, wish: Wish, tx: &mpsc::Sender<Bytes>) -> Res<()> {
+    async fn build_now(self: &Arc<Self>, upload: Scratch, wish: &Wish, tx: &mpsc::Sender<Bytes>) -> Res<()> {
         let context = Arc::new(self.scratch()?);
         let (ctx, file) = (context.clone(), wish.dockerfile.clone());
         let text = blocking(move || {
             std::fs::create_dir(&ctx.0)?;
             layer::unpack_archive(File::open(&upload.0)?, Root::Folder(&ctx.0), Path::new("/"), &How { owner: Some((0, 0)), ..Default::default() })?;
-            inside(Root::Folder(&ctx.0), || std::fs::read_to_string(Path::new("/").join(&file)).map_err(|e| format!("cannot read the Dockerfile {file}: {e}").into()))
+            inside(Root::Folder(&ctx.0), || {
+                let path = Path::new("/").join(&file);
+                let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read the Dockerfile {file}: {e}"))?;
+                // One that cr8 only sent along is not part of the folder that is built.
+                if file.starts_with(".cr8-dockerfile") {
+                    std::fs::remove_file(&path)?;
+                }
+                Ok(text)
+            })
         })
         .await?;
         let steps = parse(&text).map_err(|e| format!("Dockerfile: {e}"))?;
@@ -675,17 +697,17 @@ impl Native {
             let mut stage = match earlier(image, i) {
                 Some(from) => Stage { args: BTreeMap::new(), cmd_set: false, ..done[from].clone().unwrap() },
                 None if image == "scratch" => Stage { settings: json!({}), base: json!({ "architecture": ARCH, "os": OS, "rootfs": { "type": "layers", "diff_ids": [] } }), key: "scratch".into(), ..Default::default() },
-                None => self.base_image(image, &wish, tx).await?,
+                None => self.base_image(image, wish, tx).await?,
             };
             let triggers = strings(&stage.settings["OnBuild"].take());
             for t in &triggers {
                 say(tx, &format!("# From the base image: {t}\n")).await?;
-                self.step(&mut stage, &split_step(t)?, &wish, &globals, &context, &done, &source, i, tx).await?;
+                self.step(&mut stage, &split_step(t)?, wish, &globals, &context, &done, &source, i, tx).await?;
             }
             for s in steps {
                 count += 1;
                 say(tx, &format!("Step {count}/{total} : {}\n", s.text())).await?;
-                self.step(&mut stage, s, &wish, &globals, &context, &done, &source, i, tx).await.map_err(|e| format!("{}: {e}", s.op))?;
+                self.step(&mut stage, s, wish, &globals, &context, &done, &source, i, tx).await.map_err(|e| format!("{}: {e}", s.op))?;
             }
             done[i] = Some(stage);
         }
@@ -696,7 +718,7 @@ impl Native {
         stage.base["created"] = json!(stamp(stage.time));
         stage.base["config"] = stage.settings;
         let id = {
-            let _one = self.pulling.lock().await;
+            let _one = self.pulling.write().await;
             self.add_image(stage.base, stage.layers, &wish.tags)?
         };
         let _ = tx.send(line(json!({ "aux": { "ID": id } }))).await;
@@ -800,7 +822,36 @@ impl Native {
         Ok(())
     }
 
+    /// Someone who saves a file every minute must not fill the disk with every version of it.
+    async fn forget_replaced(&self, wish: &Wish) -> Api<()> {
+        let used = std::mem::take(&mut *wish.used.lock().unwrap());
+        let _one = self.pulling.write().await;
+        let layers: Vec<String> = {
+            let (mut steps, mut slots) = (self.cache.steps.lock().unwrap(), self.cache.slots.lock().unwrap());
+            let mut old = slots.remove(&wish.slot).unwrap_or_default();
+            old.retain(|k| !used.contains(k));
+            if self.cache.running.load(SeqCst) > 1 {
+                old.extend(used); // another build may count on them, so they go after a later one
+                slots.insert(wish.slot.clone(), old);
+                return Ok(());
+            }
+            old.retain(|k| !slots.values().any(|s| s.contains(k)));
+            slots.insert(wish.slot.clone(), used);
+            let gone = old.iter().filter_map(|k| steps.remove(k)).map(|k| k.layer).collect();
+            save(&self.cache.file, &*steps)?;
+            gone
+        };
+        let kept = self.layers_in_use();
+        for l in layers.into_iter().collect::<HashSet<_>>().into_iter().filter(|l| !kept.contains(l)) {
+            self.delete_layer(&l).await?;
+        }
+        Ok(())
+    }
+
     fn cached(&self, key: &str, wish: &Wish) -> Option<Kept> {
+        if !wish.slot.is_empty() {
+            wish.used.lock().unwrap().insert(key.into()); // found or not: it is about to be made
+        }
         if wish.fresh {
             return None;
         }
@@ -812,7 +863,7 @@ impl Native {
 
     /// Turns the folder with a step's changes into a layer and remembers it.
     async fn keep(self: &Arc<Self>, key: &str, made: Scratch, stage: &Stage, step: &str) -> Res<Kept> {
-        let _one = self.pulling.lock().await; // so that nobody removes it as unused before it is remembered
+        let _one = self.pulling.write().await; // so that nobody removes it as unused before it is remembered
         let (n, below) = (self.clone(), stage.layers.last().cloned());
         let (layer, diff) = blocking(move || n.commit_layer(&made.0.join("disk/upper"), below.as_ref())).await?;
         let k = Kept { layer, diff, created: now(), used: now(), step: step.into() };
@@ -868,7 +919,7 @@ impl Native {
         let (dir, parents) = (self.scratch()?, self.layer_dirs(&layers));
         blocking(move || {
             layer::create_writable(&dir.0, &parents)?;
-            layer::mount(&dir.0, &parents)?;
+            layer::mount(&dir.0, &parents, false)?;
             Ok((dir, key))
         })
         .await
@@ -1045,7 +1096,7 @@ impl Native {
         let made = blocking(move || {
             let disk = dir.0.join("disk");
             layer::create_writable(&disk, &parents)?;
-            let merged = PathBuf::from(layer::mount(&disk, &parents)?);
+            let merged = PathBuf::from(layer::mount(&disk, &parents, false)?);
             let copied = (|| -> Res<()> {
                 let goal = join(&workdir, &to);
                 let into = Root::Folder(&merged);

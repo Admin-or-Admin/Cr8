@@ -143,7 +143,10 @@ pub fn send(line: &Line, method: &str, secure: bool, host: &str, port: u16, path
         headers.push("Content-Length: 0");
     }
     // Through the input and not as arguments, because every user can see those, and passwords are in here.
-    let wish = serde_json::to_string(&(method, url, headers, body))?;
+    crate::guest::network_ready();
+    let known = if crate::guest::is_guest() && host.parse::<std::net::IpAddr>().is_err() { super::net::look_up(host) } else { vec![] };
+    let known = if known.is_empty() { String::new() } else { format!("{host}:{port}:{}", known.iter().map(ToString::to_string).collect::<Vec<_>>().join(",")) };
+    let wish = serde_json::to_string(&(method, url, headers, body, known))?;
     let idle = line.0.lock().unwrap().pop();
     let mut helper = match idle {
         Some(h) => h,
@@ -223,9 +226,9 @@ pub fn fetch_main() -> u8 {
 }
 
 fn fetch(l: &Library, c: Curl, wish: &str) -> Res<()> {
-    let (method, url, headers, file): (String, String, Vec<String>, Option<String>) = serde_json::from_str(wish)?;
+    let (method, url, headers, file, known): (String, String, Vec<String>, Option<String>, String) = serde_json::from_str(wish)?;
     let text = |s: &str| CString::new(s);
-    let (url, method_c, agent) = (text(&url)?, text(&method)?, concat!("Cr8/", env!("CARGO_PKG_VERSION"), "\0"));
+    let (url, method_c, known, agent) = (text(&url)?, text(&method)?, text(&known)?, concat!("Cr8/", env!("CARGO_PKG_VERSION"), "\0"));
     let bundle = ["CURL_CA_BUNDLE", "SSL_CERT_FILE"].iter().find_map(|k| std::env::var(k).ok()).filter(|b| !b.is_empty()).map(|b| text(&b)).transpose()?;
     let headers = headers.iter().map(|h| text(h)).collect::<Result<Vec<_>, _>>()?;
     let mut why = [0 as c_char; 256]; // the size libcurl asks for
@@ -235,6 +238,10 @@ fn fetch(l: &Library, c: Curl, wish: &str) -> Res<()> {
         (l.reset)(c); // forgets the settings and keeps the connections
         let number = |option: c_int, n: c_long| (l.set)(c, option, n);
         let list = headers.iter().fold(null_mut(), |list, h| (l.append)(list, h.as_ptr()));
+        let addresses = if known.is_empty() { null_mut() } else { (l.append)(null_mut(), known.as_ptr()) };
+        if !addresses.is_null() {
+            (l.set)(c, 10203, addresses); // RESOLVE
+        }
         number(99, 1); // NOSIGNAL
         number(78, 15); // CONNECTTIMEOUT
         number(19, 1); // LOW_SPEED_LIMIT
@@ -265,6 +272,7 @@ fn fetch(l: &Library, c: Curl, wish: &str) -> Res<()> {
             upload = libc::fopen(text(path)?.as_ptr(), c"rb".as_ptr());
             if upload.is_null() {
                 (l.free)(list);
+                (l.free)(addresses);
                 return Err(format!("{path}: {}", io::Error::last_os_error()).into());
             }
             number(46, 1); // UPLOAD
@@ -274,6 +282,7 @@ fn fetch(l: &Library, c: Curl, wish: &str) -> Res<()> {
         let code = (l.perform)(c);
         (l.set)(c, 10010, null::<c_char>());
         (l.free)(list);
+        (l.free)(addresses);
         if !upload.is_null() {
             libc::fclose(upload);
         }

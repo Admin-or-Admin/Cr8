@@ -16,6 +16,7 @@ use std::{
     },
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
+    sync::{Condvar, Mutex},
 };
 
 /// A folder below every image with the few things a container needs mounted over,
@@ -45,7 +46,9 @@ pub fn create_writable(dir: &Path, _parents: &[PathBuf]) -> Res<()> {
 }
 
 /// Stacks the layers, nearest first, with the writable folder on top. Returns the place to use as root.
-pub fn mount(dir: &Path, parents: &[PathBuf]) -> Res<String> {
+/// `brief`: the writable folder is deleted after this use, so nothing in it has to reach the disk. Otherwise the kernel
+/// writes everything out when the stack is taken apart, which takes longer than all the rest of a short container.
+pub fn mount(dir: &Path, parents: &[PathBuf], brief: bool) -> Res<String> {
     let merged = dir.join("merged");
     let open = |p: &Path| -> Res<OwnedFd> {
         let c = text(p)?;
@@ -60,8 +63,11 @@ pub fn mount(dir: &Path, parents: &[PathBuf]) -> Res<String> {
     let list = lower.iter().map(name).collect::<Vec<_>>().join(":");
     // Without these, some kernels store changes in ways that only make sense together with the layers below.
     let plain = if rootless() { "userxattr" } else { "index=off,metacopy=off,redirect_dir=off" };
+    // The kernel leaves a mark after a brief use, and refuses the folder as long as it is there.
+    let _ = std::fs::remove_dir_all(dir.join("work/work/incompat"));
+    let brief = if brief { ",volatile" } else { "" };
     // Device files in an image would open this computer's disks, so they are inert.
-    super::sys::mount("overlay", &merged, "overlay", libc::MS_NODEV, &format!("lowerdir={list},upperdir={},workdir={},{plain}", name(&upper), name(&work)))?;
+    super::sys::mount("overlay", &merged, "overlay", libc::MS_NODEV, &format!("lowerdir={list},upperdir={},workdir={},{plain}{brief}", name(&upper), name(&work)))?;
     Ok(merged.to_str().ok_or("the data folder name is not valid text")?.into())
 }
 
@@ -103,16 +109,64 @@ fn unpacker(start: &[u8]) -> Option<&'static str> {
     [(&b"\x1f\x8b"[..], "gzip"), (b"\x28\xb5\x2f\xfd", "zstd"), (b"BZh", "bzip2"), (b"\xfd7zXZ", "xz")].iter().find(|(m, _)| start.starts_with(m)).map(|m| m.1)
 }
 
+/// How much of a file has arrived, for whoever reads it while it is still being downloaded.
+#[derive(Default)]
+pub struct Arriving(Mutex<(u64, Option<bool>)>, Condvar);
+impl Arriving {
+    pub fn came(&self, bytes: u64) {
+        self.0.lock().unwrap().0 = bytes;
+        self.1.notify_all();
+    }
+    /// Nothing more comes: the file is complete, or the download failed.
+    pub fn end(&self, complete: bool) {
+        self.0.lock().unwrap().1 = Some(complete);
+        self.1.notify_all();
+    }
+    pub fn over(&self) -> bool {
+        self.0.lock().unwrap().1.is_some()
+    }
+    /// Waits until there is something to read at this place. False: the file ends here.
+    fn wait(&self, at: u64) -> io::Result<bool> {
+        let s = self.1.wait_while(self.0.lock().unwrap(), |s| s.0 <= at && s.1.is_none()).unwrap();
+        if s.1 == Some(false) { Err(io::Error::other("the download failed")) } else { Ok(s.0 > at) }
+    }
+}
+
+/// Reads a file from its start, whatever place others are at. It may still be growing.
+struct Following<'a> {
+    file: File,
+    at: u64,
+    more: Option<&'a Arriving>,
+}
+impl Read for Following<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let more = self.more.map(|m| m.wait(self.at)).transpose()?;
+            let n = std::os::unix::fs::FileExt::read_at(&self.file, buf, self.at)?;
+            // A download that has to start over makes the file short again for a moment.
+            if n == 0 && !buf.is_empty() && more == Some(true) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+            self.at += n as u64;
+            return Ok(n);
+        }
+    }
+}
+
 /// Undoes the compression of a file. gzip is built in; the rare others need their program.
-fn plain<'a>(mut file: File, tell: impl FnMut(u64) -> bool + Send + 'a) -> Res<Box<dyn Read + Send + 'a>> {
+fn plain<'a>(mut file: File, more: Option<&'a Arriving>, tell: impl FnMut(u64) -> bool + Send + 'a) -> Res<Box<dyn Read + Send + 'a>> {
     let mut start = Vec::new();
-    file.rewind()?;
-    (&mut file).take(6).read_to_end(&mut start)?;
-    file.rewind()?;
+    Following { file: file.try_clone()?, at: 0, more }.take(6).read_to_end(&mut start)?;
+    let from = |file| BufReader::with_capacity(1 << 18, Watched { from: Following { file, at: 0, more }, done: 0, hash: None, tell });
     Ok(match unpacker(&start) {
-        None => Box::new(BufReader::with_capacity(1 << 18, Watched { from: file, done: 0, hash: None, tell })),
-        Some("gzip") => Box::new(MultiGzDecoder::new(BufReader::with_capacity(1 << 18, Watched { from: file, done: 0, hash: None, tell }))),
+        None => Box::new(from(file)),
+        Some("gzip") => Box::new(MultiGzDecoder::new(from(file))),
         Some(program) => {
+            if let Some(m) = more {
+                m.wait(u64::MAX)?; // that program cannot know that more comes
+            }
+            file.rewind()?;
             let child = Command::new(program).arg("-dc").stdin(file).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
             Box::new(Finished(child.map_err(|e| format!("this archive is compressed with {program}, which could not start: {e}"))?))
         }
@@ -135,9 +189,9 @@ impl Drop for Finished {
     }
 }
 
-/// Unpacks a layer and checks it. Returns the size of its files.
-pub fn import(blob: File, dest: &Path, _parents: &[PathBuf], diff_id: &str, progress: impl FnMut(u64) -> bool + Send) -> Res<u64> {
-    let (size, got) = unpack_layer(blob, dest, progress)?;
+/// Unpacks a layer and checks it. Returns the size of its files. `more`: the archive is still being downloaded.
+pub fn import(blob: File, more: Option<&Arriving>, dest: &Path, _parents: &[PathBuf], diff_id: &str, progress: impl FnMut(u64) -> bool + Send) -> Res<u64> {
+    let (size, got) = unpack_layer(blob, more, dest, progress)?;
     if got != diff_id {
         return Err("a layer does not match its checksum".into());
     }
@@ -145,9 +199,9 @@ pub fn import(blob: File, dest: &Path, _parents: &[PathBuf], diff_id: &str, prog
 }
 
 /// Returns the size of the files, and the checksum of the archive without its compression.
-pub fn unpack_layer(blob: File, dest: &Path, progress: impl FnMut(u64) -> bool + Send) -> Res<(u64, String)> {
+pub fn unpack_layer(blob: File, more: Option<&Arriving>, dest: &Path, progress: impl FnMut(u64) -> bool + Send) -> Res<(u64, String)> {
     std::fs::create_dir_all(dest)?;
-    let from = plain(blob, progress)?;
+    let from = plain(blob, more, progress)?;
     inside(Root::Folder(dest), move || {
         let mut from = Watched { from, done: 0, hash: Some(Sha256::new()), tell: |_| true };
         let size = extract(&mut from, Path::new("/"), &How { layer: true, ..Default::default() })?;
@@ -452,7 +506,7 @@ pub fn transfer(from: Root, items: &[(PathBuf, PathBuf)], to: Root, folder: &Pat
 
 /// Unpacks an archive the user gave us, whatever its compression.
 pub fn unpack_archive(file: File, to: Root, folder: &Path, how: &How) -> Res<()> {
-    let from = plain(file, |_| true)?;
+    let from = plain(file, None, |_| true)?;
     inside(to, move || extract(from, folder, how)).map(drop)
 }
 
@@ -485,6 +539,33 @@ mod tests {
         }
         out.extend([0; 1024]);
         out
+    }
+
+    #[test]
+    fn unpacking_while_it_arrives() {
+        let path = std::env::temp_dir().join(format!("cr8-arriving-{}", std::process::id()));
+        let read = |more: &Arriving| {
+            let mut all = vec![];
+            plain(File::open(&path)?, Some(more), |_| true)?.read_to_end(&mut all).map(|_| all).map_err(crate::Error::from)
+        };
+        let text: Vec<u8> = (0..300_000u32).flat_map(|n| n.to_le_bytes()).collect();
+        for complete in [true, false] {
+            let (mut out, more) = (File::create(&path).unwrap(), Arriving::default());
+            let got = std::thread::scope(|s| {
+                let reading = s.spawn(|| read(&more).map_err(|e| e.to_string()));
+                let mut done = 0;
+                for piece in text.chunks(100_001) {
+                    out.write_all(piece).unwrap();
+                    done += piece.len() as u64;
+                    more.came(done);
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                more.end(complete);
+                reading.join().unwrap()
+            });
+            if complete { assert!(got.unwrap() == text) } else { assert!(got.unwrap_err().contains("the download failed")) }
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -100,7 +100,11 @@ impl Nets {
             Err(_) => vec![],
         };
         let n = Nets { file, list: Mutex::new(list), leases: Default::default(), up: Default::default(), real: Default::default() };
-        n.clear();
+        // A machine on a Mac that has just started has nothing to remove. It does after a crash of the engine alone.
+        let first = crate::guest::is_guest() && std::fs::OpenOptions::new().write(true).create_new(true).open("/run/cr8-started").is_ok();
+        if !first {
+            n.clear();
+        }
         if n.named(DEFAULT).is_none() {
             n.make(&json!({ "Name": DEFAULT })).map_err(|e| e.1)?;
         }
@@ -380,6 +384,9 @@ impl Native {
     /// Prepares a container's network. None: it uses this computer's own.
     pub(super) fn join(&self, c: &Container, m: &Meta) -> Res<Option<Address>> {
         let mode = m.host["NetworkMode"].as_str().unwrap_or("");
+        if mode != "none" {
+            crate::guest::network_ready();
+        }
         if mode == "host" {
             return Ok(None);
         }
@@ -508,8 +515,13 @@ impl Native {
         let own = strings(&c.meta().host["Dns"]);
         let servers = if own.is_empty() { resolvers().0 } else { own.iter().filter_map(|s| s.parse().ok()).collect() };
         for s in servers {
-            let asking = ask(SocketAddr::new(s, 53), &question, stream);
-            if let Ok(Ok(a)) = tokio::time::timeout(Duration::from_secs(4), asking).await {
+            if let Ok(Some(a)) = tokio::time::timeout(Duration::from_secs(4), ask_both(SocketAddr::new(s, 53), &question, stream)).await {
+                // More than fits into a packet for sure: "ask again over TCP".
+                if !stream && a.len() > 512 && a.len() > room(&question, end) {
+                    let mut short = answer(&question[..end], &[]);
+                    short[2] |= 2;
+                    return Some(short);
+                }
                 return Some(a);
             }
         }
@@ -663,6 +675,99 @@ fn name_sockets(space: &OwnedFd) -> Res<Names> {
     let rules = format!("*nat\n{}{}COMMIT\n", line("udp", udp.local_addr()?.port()), line("tcp", tcp.local_addr()?.port()));
     tool("iptables-restore", &["-w"], &rules, Some(space))?;
     Ok((udp, tcp))
+}
+
+/// Asks over TCP as well when no packet comes back quickly. Packets get lost, and the Mac's side does not answer any for
+/// about two seconds after our machine has started, while TCP works from the first moment.
+async fn ask_both(server: SocketAddr, question: &[u8], stream: bool) -> Option<Vec<u8>> {
+    if stream {
+        return ask(server, question, true).await.ok();
+    }
+    let packet = ask(server, question, false);
+    let second = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        ask(server, question, true).await
+    };
+    tokio::pin!(packet, second);
+    tokio::select! {
+        r = &mut packet => match r { Ok(a) => Some(a), Err(_) => second.await.ok() },
+        r = &mut second => match r { Ok(a) => Some(a), Err(_) => packet.await.ok() },
+    }
+}
+
+/// The largest answer whoever asked can take in one packet: what the extension says that most programs add.
+fn room(question: &[u8], end: usize) -> usize {
+    match question.get(end..end + 5) {
+        Some([0, 0, 41, a, b]) => u16::from_be_bytes([*a, *b]) as usize,
+        _ => 512,
+    }
+}
+
+/// The addresses of a server on the internet, for our own downloads from inside the machine on a Mac. Empty: unknown.
+/// They need this right after the start, when only TCP is answered.
+pub fn look_up(name: &str) -> Vec<Ipv4Addr> {
+    static KNOWN: Mutex<Vec<(String, Vec<Ipv4Addr>, std::time::Instant)>> = Mutex::new(vec![]);
+    if let Some(k) = KNOWN.lock().unwrap().iter().find(|k| k.0 == name && k.2.elapsed() < Duration::from_secs(60)) {
+        return k.1.clone();
+    }
+    let ask = |server: IpAddr| -> std::io::Result<Vec<u8>> {
+        use std::io::{Read, Write};
+        let wait = Duration::from_secs(2);
+        let mut s = std::net::TcpStream::connect_timeout(&SocketAddr::new(server, 53), wait)?;
+        s.set_read_timeout(Some(wait))?;
+        let mut q = vec![0xc8, 0x08, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        for part in name.split('.').filter(|p| !p.is_empty() && p.len() < 64) {
+            q.push(part.len() as u8);
+            q.extend(part.as_bytes());
+        }
+        q.extend([0, 0, 1, 0, 1]);
+        s.write_all(&[&(q.len() as u16).to_be_bytes()[..], &q].concat())?;
+        let mut len = [0; 2];
+        s.read_exact(&mut len)?;
+        let mut a = vec![0; u16::from_be_bytes(len) as usize];
+        s.read_exact(&mut a)?;
+        Ok(a)
+    };
+    let found = resolvers().0.into_iter().find_map(|s| Some(addresses_in(&ask(s).ok()?)).filter(|a| !a.is_empty())).unwrap_or_default();
+    if !found.is_empty() {
+        let mut known = KNOWN.lock().unwrap();
+        known.retain(|k| k.0 != name && k.2.elapsed() < Duration::from_secs(60));
+        known.push((name.into(), found.clone(), std::time::Instant::now()));
+    }
+    found
+}
+
+/// Every IPv4 address in an answer.
+fn addresses_in(a: &[u8]) -> Vec<Ipv4Addr> {
+    /// Where the name that starts here ends.
+    fn skip(a: &[u8], mut i: usize) -> Option<usize> {
+        loop {
+            match *a.get(i)? as usize {
+                0 => return Some(i + 1),
+                n if n >= 0xc0 => return Some(i + 2), // the rest is somewhere else
+                n => i += n + 1,
+            }
+        }
+    }
+    let mut out = vec![];
+    let mut read = || -> Option<()> {
+        let number = |i: usize| Some(u16::from_be_bytes([*a.get(i)?, *a.get(i + 1)?]) as usize);
+        let mut i = 12;
+        for _ in 0..number(4)? {
+            i = skip(a, i)? + 4;
+        }
+        for _ in 0..number(6)? {
+            i = skip(a, i)?;
+            let (kind, len) = (number(i)?, number(i + 8)?);
+            if let (1, Some(&[w, x, y, z])) = (kind, a.get(i + 10..i + 10 + len)) {
+                out.push(Ipv4Addr::new(w, x, y, z));
+            }
+            i += 10 + len;
+        }
+        Some(())
+    };
+    let _ = read();
+    out
 }
 
 async fn ask(server: SocketAddr, question: &[u8], stream: bool) -> std::io::Result<Vec<u8>> {
@@ -871,6 +976,11 @@ mod tests {
             assert!(question_of(&q[..cut]).is_none(), "{cut}");
         }
         assert!(question_of(&a).is_none(), "an answer is not a question");
+        assert_eq!((room(&q, end), room(&q[..end], end)), (1232, 512));
+        assert_eq!(addresses_in(&a), [Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 0, 0, 3)]);
+        for cut in 0..a.len() {
+            addresses_in(&a[..cut]); // must not panic
+        }
     }
 
     #[test]

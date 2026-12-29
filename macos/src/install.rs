@@ -1,8 +1,9 @@
 //! `cr8 install` and `cr8 uninstall`. There is no service to set up on macOS: `cr8` starts its own when it is needed.
-use crate::{Res, download::fetch, flag, install_dir, load_config, machine, me, platform, settings};
+use crate::{Res, flag, install_dir, load_config, machine, me, platform, settings};
 
 pub async fn install(args: &[String]) -> Res<()> {
-    tools()?;
+    // Programs of Docker's, which earlier versions downloaded.
+    let _ = std::fs::remove_dir_all(install_dir().join("engine"));
     link()?;
     for (name, flag_name) in [("storage", "--data"), ("temp", "--temp")] {
         if let Some(v) = flag(args, flag_name) {
@@ -10,6 +11,7 @@ pub async fn install(args: &[String]) -> Res<()> {
             settings::cli(&[name, v]).await?;
         }
     }
+    println!("\nOpen the window with: cr8\nChoose where things are kept with: cr8 settings");
     Ok(())
 }
 
@@ -32,24 +34,13 @@ fn link() -> Res<()> {
     Ok(())
 }
 
-/// Only the command line tools, for those who do not have them.
-fn tools() -> Res<()> {
-    let tools = install_dir().join("engine");
-    std::fs::create_dir_all(&tools)?;
-    for d in platform::DOWNLOADS {
-        fetch(d, &tools).map_err(|e| format!("{}: {e}", d.0))?;
-    }
-    println!("\nOpen the window with: cr8\nChoose where things are kept with: cr8 settings");
-    Ok(())
-}
-
 /// Ends the service and removes what Cr8 put on this Mac. Images and volumes only when asked for.
 pub async fn uninstall(args: &[String]) -> Res<()> {
     let data = args.iter().any(|a| a == "--data");
     let (cfg, dir) = (load_config(&[]), install_dir());
     let disk = cfg.data_root.join(machine::DISK);
     let gb = |n: u64| format!("{:.1} GB", n as f64 / 1e9);
-    println!("This stops all containers and deletes:\n  {}  (settings, logs and command line programs)", dir.display());
+    println!("This stops all containers and deletes:\n  {}  (settings and logs)", dir.display());
     match (disk.exists(), data) {
         (true, true) => println!("  {}  (ALL images, containers and volumes, {})", disk.display(), gb(machine::taken(&disk))),
         (true, false) => println!("\nThis stays, unless you add --data:\n  {}  (all images, containers and volumes, {})", disk.display(), gb(machine::taken(&disk))),

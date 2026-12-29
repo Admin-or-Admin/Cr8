@@ -52,7 +52,7 @@ pub struct Config {
 const USAGE: &str = "Cr8
 
   cr8                     open the window
-  cr8 ps, cr8 run, ...    every docker command works, including cr8 compose up
+  cr8 ps, cr8 run, ...    the commands you know from docker, also cr8 compose up; each has --help
   cr8 why CONTAINER       show where its startup time goes
   cr8 clean               preview what can be deleted, then ask (--volumes, --all-images, --yes);
                           --unused-for 30d takes only what nothing used for that long
@@ -75,6 +75,11 @@ pub fn main() -> ExitCode {
     }
     let result = if args[0] == "daemon" { platform::run_daemon(load_config(&args[1..])) } else { runtime().block_on(run(&args)) };
     let code = result.unwrap_or_else(|e| {
+        let e = e.to_string();
+        if e.starts_with(crate::cli::HELP) {
+            println!("{e}");
+            return 0;
+        }
         eprintln!("cr8: {e}");
         1
     });
@@ -162,39 +167,9 @@ pub fn sock() -> String {
     std::env::var("CR8_SOCKET").unwrap_or_else(|_| platform::default_sock())
 }
 
+#[allow(dead_code)] // not needed on macOS
 pub fn tool_name(name: &str) -> String {
     format!("{name}{}", std::env::consts::EXE_SUFFIX)
-}
-
-/// Builds the standard docker command for everything we do not handle ourselves, pointed at Cr8.
-pub fn docker_command(args: &[String]) -> tokio::process::Command {
-    let ours = |name: &str| Some(install_dir().join("engine").join(tool_name(name))).filter(|p| p.exists());
-    let mut cmd = match args.first().map_or("", String::as_str) {
-        "compose" if ours("docker-compose").is_some() => {
-            let mut c = tokio::process::Command::new(ours("docker-compose").unwrap());
-            c.args(&args[1..]);
-            c
-        }
-        _ => {
-            let mut c = tokio::process::Command::new(ours("docker").unwrap_or_else(|| "docker".into()));
-            c.args(args);
-            c
-        }
-    };
-    cmd = platform::finish_command(cmd, args);
-    cmd.env("DOCKER_HOST", platform::docker_host(&sock())).env_remove("DOCKER_CONTEXT");
-    cmd
-}
-
-/// Runs a docker command for the user and waits for it.
-pub async fn docker(mut command: tokio::process::Command) -> Res<u8> {
-    let mut child = command.spawn().map_err(|e| format!("the docker command line tool could not start: {e}. Run: cr8 install"))?;
-    loop {
-        tokio::select! {
-            status = child.wait() => return Ok(status?.code().unwrap_or(1) as u8),
-            _ = tokio::signal::ctrl_c() => {} // Ctrl+C belongs to the docker command
-        }
-    }
 }
 
 async fn volume_export(name: &str, file: &str) -> Res<()> {
@@ -248,7 +223,7 @@ async fn doctor() -> Res<()> {
         println!("No problems found.");
         return Ok(());
     }
-    Err(problems.join("\nbd: ").into())
+    Err(problems.join("\ncr8: ").into())
 }
 
 pub async fn port_report(port: &str) -> Res<String> {

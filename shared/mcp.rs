@@ -20,7 +20,7 @@ fn tools() -> Value {
         tool("logs", "Newest log lines of a container, optionally only lines containing some text.", json!({ "container": id, "lines": { "type": "integer", "description": "Default 50" }, "contains": { "type": "string", "description": "Case-insensitive filter over the last 5000 lines" } }), json!(["container"]), true),
         tool("why_slow", "Explains where a container's startup time went and what to change.", json!({ "container": id }), json!(["container"]), true),
         tool("start_and_wait", "Starts (or restarts) a container and returns once it is healthy, or with the log if it fails. Use this instead of polling.", json!({ "container": id, "restart": { "type": "boolean" }, "timeout_seconds": { "type": "integer", "description": "Default 60" } }), json!(["container"]), false),
-        tool("docker", "Runs any docker command and returns its output, e.g. [\"compose\",\"up\",\"-d\"]. No shell, no interactive commands.", json!({ "args": { "type": "array", "items": { "type": "string" } }, "directory": { "type": "string", "description": "Working folder, for compose and build" }, "timeout_seconds": { "type": "integer", "description": "Default 300" } }), json!(["args"]), false),
+        tool("cr8", "Runs any cr8 command, which are the same as docker's, and returns its output, e.g. [\"compose\",\"up\",\"-d\"]. No shell, no interactive commands.", json!({ "args": { "type": "array", "items": { "type": "string" } }, "directory": { "type": "string", "description": "Working folder, for compose and build" }, "timeout_seconds": { "type": "integer", "description": "Default 300" } }), json!(["args"]), false),
         tool("disk", "Lists what can be deleted to free space. Deletes nothing.", json!({}), json!([]), true),
         tool("port", "Says what is using or blocking a TCP port on this computer.", json!({ "port": { "type": "integer" } }), json!(["port"]), true),
     ])
@@ -93,9 +93,10 @@ async fn run(tool: &str, a: &Value) -> Res<String> {
         }
         "why_slow" => Ok(insight::why(a["container"].as_str().ok_or("container is missing")?).await?.text()),
         "start_and_wait" => start_and_wait(&container()?, a["restart"] == true, a["timeout_seconds"].as_u64().unwrap_or(60)).await,
-        "docker" => {
+        "cr8" => {
             let args: Vec<String> = serde_json::from_value(a["args"].clone()).map_err(|_| "args must be a list of strings")?;
-            let mut cmd = crate::docker_command(&args);
+            let mut cmd = tokio::process::Command::new(crate::me()?);
+            cmd.args(&args);
             if let Some(dir) = a["directory"].as_str() {
                 cmd.current_dir(dir);
             }
@@ -110,7 +111,7 @@ async fn run(tool: &str, a: &Value) -> Res<String> {
                 false => Err(format!("{text}\n{}", out.status).into()),
             }
         }
-        "disk" => Ok(format!("{}\nTo delete, use the docker tool, e.g. [\"rm\",NAME] or [\"rmi\",NAME]. Volumes hold user data: ask first.", insight::junk_text(&insight::find_junk(true, true).await?))),
+        "disk" => Ok(format!("{}\nTo delete, use the cr8 tool, e.g. [\"rm\",NAME] or [\"rmi\",NAME]. Volumes hold user data: ask first.", insight::junk_text(&insight::find_junk(true, true).await?))),
         "port" => crate::port_report(&a["port"].to_string()).await,
         _ => Err(format!("unknown tool {tool:?}").into()),
     }

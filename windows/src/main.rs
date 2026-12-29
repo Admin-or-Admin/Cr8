@@ -3,10 +3,12 @@
 #![recursion_limit = "256"] // for one large json!
 #[path = "../../shared/app.rs"]
 mod app;
-#[path = "../../shared/download.rs"]
-mod download;
 #[path = "../../shared/backend.rs"]
 mod backend;
+#[path = "../../shared/cli/mod.rs"]
+mod cli;
+#[path = "../../shared/detour.rs"]
+mod detour;
 #[path = "../../shared/http.rs"]
 mod http;
 #[path = "../../shared/insight.rs"]
@@ -34,7 +36,7 @@ fn main() -> ExitCode {
     code
 }
 
-/// Every command that is Docker's and not ours.
+/// Every command that is not about Cr8 itself.
 async fn command(args: &[String]) -> Res<u8> {
-    docker(docker_command(args)).await
+    cli::main(args).await
 }

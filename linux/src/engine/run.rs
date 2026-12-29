@@ -116,6 +116,13 @@ fn groups() -> Res<&'static PathBuf> {
         at(std::fs::create_dir_all(d), format_args!("{} (containers need root)", d.display()))?;
     }
     at(std::fs::write(service.join("cgroup.procs"), std::process::id().to_string()), "moving the service to its own control group")?;
+    // Inside the machine on a Mac: files that the engine downloads and unpacks may only fill this much memory. macOS never
+    // takes back what Linux has used once, so a large image would otherwise cost its size in memory until the machine stops.
+    if crate::guest::is_guest()
+        && let Err(e) = std::fs::write(base.join("cgroup.subtree_control"), "+memory").and_then(|()| std::fs::write(service.join("memory.high"), "384M"))
+    {
+        eprintln!("the engine's file cache has no limit: {e}");
+    }
     for d in [&base, &containers] {
         for c in std::fs::read_to_string(d.join("cgroup.controllers"))?.split_whitespace() {
             if let Err(e) = std::fs::write(d.join("cgroup.subtree_control"), format!("+{c}")) {
@@ -136,13 +143,15 @@ pub fn prepare() -> Res<()> {
 
 fn end_group(dir: &Path) {
     let _ = std::fs::write(dir.join("cgroup.kill"), "1");
-    // The kernel needs a moment to take the processes apart.
-    for _ in 0..200 {
+    // The kernel needs a moment to take the processes apart, usually far less than a millisecond.
+    let (begin, mut wait) = (std::time::Instant::now(), Duration::from_micros(100));
+    while begin.elapsed() < Duration::from_secs(1) {
         remove_groups(dir);
         if !dir.exists() {
             return;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(wait);
+        wait = (wait * 2).min(Duration::from_millis(5));
     }
 }
 

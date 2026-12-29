@@ -21,7 +21,7 @@ use tokio::{
 
 type Done = extern "C" fn(*mut c_void, c_int, *const c_char);
 unsafe extern "C" {
-    fn cr8_vm_start(kernel: *const c_char, initrd: *const c_char, data: *const c_char, temp: *const c_char, log: *const c_char, cpus: c_uint, memory: u64, folders: *const *const c_char, names: *const *const c_char, count: usize, done: Done, context: *mut c_void) -> *mut c_void;
+    fn cr8_vm_start(kernel: *const c_char, initrd: *const c_char, root: *const c_char, data: *const c_char, temp: *const c_char, log: *const c_char, cpus: c_uint, memory: u64, folders: *const *const c_char, names: *const *const c_char, count: usize, done: Done, context: *mut c_void) -> *mut c_void;
     fn cr8_vm_connect(vm: *mut c_void, port: u32, done: Done, context: *mut c_void);
     fn cr8_vm_running(vm: *mut c_void) -> c_int;
     fn cr8_vm_memory(vm: *mut c_void, bytes: u64);
@@ -189,8 +189,8 @@ impl Machine {
     pub async fn start(cfg: &Config) -> Res<Arc<Machine>> {
         let me = crate::me()?;
         let files = me.parent().ok_or("bad program path")?.join("vm");
-        let (kernel, initrd) = (files.join("kernel"), files.join("initrd"));
-        if !kernel.exists() || !initrd.exists() {
+        let (kernel, initrd, root) = (files.join("kernel"), files.join("initrd"), files.join("root"));
+        if ![&kernel, &initrd, &root].iter().all(|f| f.exists()) {
             return Err(format!("Cr8's Linux machine is missing from {}. Build it with vm/build.sh", files.display()).into());
         }
         fit(&cfg.data_root)?;
@@ -224,7 +224,7 @@ impl Machine {
         std::fs::create_dir_all(install_dir())?;
         std::fs::write(log_file(), "")?;
         let c = |p: &Path| CString::new(p.as_os_str().as_encoded_bytes());
-        let (kernel, initrd, data, log) = (c(&kernel)?, c(&initrd)?, c(&data)?, c(&log_file())?);
+        let (kernel, initrd, root, data, log) = (c(&kernel)?, c(&initrd)?, c(&root)?, c(&data)?, c(&log_file())?);
         let extra = temp.as_deref().map(c).transpose()?;
         let shared: Vec<String> = folders(cfg).into_iter().filter(|f| Path::new(f).is_dir()).collect();
         let texts = shared.iter().map(|f| CString::new(f.as_str())).collect::<Result<Vec<_>, _>>()?;
@@ -234,7 +234,7 @@ impl Machine {
             let (paths, names): (Vec<_>, Vec<_>) = (texts.iter().map(|t| t.as_ptr()).collect(), names.iter().map(|t| t.as_ptr()).collect());
             let (context, rx) = asking();
             // SAFETY: all texts and lists outlive the call, which copies them; `context` goes to `answered` once.
-            let vm = unsafe { cr8_vm_start(kernel.as_ptr(), initrd.as_ptr(), data.as_ptr(), extra.as_ref().map_or(std::ptr::null(), |t| t.as_ptr()), log.as_ptr(), cpus(cfg), memory(cfg), paths.as_ptr(), names.as_ptr(), paths.len(), answered, context) };
+            let vm = unsafe { cr8_vm_start(kernel.as_ptr(), initrd.as_ptr(), root.as_ptr(), data.as_ptr(), extra.as_ref().map_or(std::ptr::null(), |t| t.as_ptr()), log.as_ptr(), cpus(cfg), memory(cfg), paths.as_ptr(), names.as_ptr(), paths.len(), answered, context) };
             (rx, (!vm.is_null()).then(|| Vm(vm)))
         };
         rx.await?.map_err(|e| format!("the Linux machine could not start: {e}"))?;
@@ -250,7 +250,7 @@ impl Machine {
             if begin.elapsed() > Duration::from_secs(60) || !m.running() {
                 return Err(format!("the Linux machine does not answer. See {}", log_file().display()).into());
             }
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         m.tick().await?;
         m.publish().await?;
@@ -413,12 +413,13 @@ fn open(m: Weak<Machine>, (kind, ip, port): &Port) -> Res<AbortHandle> {
         let mut open = tokio::task::JoinSet::new();
         loop {
             while open.try_join_next().is_some() {}
-            let Ok((mut visitor, _)) = l.accept().await else {
+            let Ok((visitor, from)) = l.accept().await else {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             };
             let Some(m) = m.upgrade() else { return };
             open.spawn(async move {
+                let Some(mut visitor) = crate::detour::lead(visitor, from, port).await else { return };
                 let _ = visitor.set_nodelay(true);
                 let Ok(mut io) = m.connect(PORTS).await else { return };
                 drop(m);
@@ -620,7 +621,7 @@ fn forgotten(images: &serde_json::Value, since: i64) -> Vec<String> {
 
 /// After how many minutes without containers and visitors the machine stops. 0: never.
 pub fn sleep_after(cfg: &Config) -> u32 {
-    cfg.sleep.unwrap_or(5)
+    cfg.sleep.unwrap_or(1)
 }
 
 pub fn tidy_days(cfg: &Config) -> u32 {
