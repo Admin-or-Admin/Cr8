@@ -7,7 +7,7 @@ For anything larger than a small fix, open an issue first, so we can agree on it
 
 Each system is a complete project of its own. Open only the folder you need:
 
-| Folder | What it is | A change there checks and releases |
+| Folder | What it is | A change there checks |
 |---|---|---|
 | `linux/` | the Linux engine and everything else that is only for Linux | Linux and macOS |
 | `windows/` | the Windows engine and everything else that is only for Windows | Windows |
@@ -67,12 +67,12 @@ keep the style of the code around your change, so that the diff shows only what 
 3. The checks run on their own, only for the systems you changed. On your first pull request a maintainer has to start them.
 4. A maintainer reviews it and merges it into `dev`. Only the maintainers, @creatorkostas and @JimNikou, can merge.
 5. When everything in `dev` works together, a maintainer opens a pull request from `dev` to `main` and merges it with a merge commit.
-   Then a new version of every system that changed is built and published.
+   Then a new version is built for all systems and published as one release.
 
 So `main` is always the newest release, and `dev` is what comes next. Nobody pushes to either of them directly.
 
-Versions count up by themselves: `linux-v0.1.0`, `linux-v0.1.1` and so on, separately for each system.
-For a bigger step, change `version` in that system's `Cargo.toml`, for example to `0.2.0`.
+Versions count up by themselves: `v0.1.4`, `v0.1.5` and so on, the same for all systems. If one system does not build, nothing is published.
+For a bigger step, change `version` in the `Cargo.toml` files, for example to `0.2.0`.
 Changes to `.md` files alone release nothing.
 
 By contributing you agree that your work is under the [Apache License 2.0](LICENSE), like the rest of the project.

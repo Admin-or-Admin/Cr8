@@ -42,7 +42,7 @@ What it cannot do yet is listed as openly: [command line](#command-line-limits),
 
 ## Install
 
-Download the newest version for [Linux](https://github.com/Admin-or-Admin/Cr8/releases?q=linux-v), [Windows](https://github.com/Admin-or-Admin/Cr8/releases?q=windows-v) or [macOS](https://github.com/Admin-or-Admin/Cr8/releases?q=macos-v) and unpack it.
+Download the file for your system from the [newest release](https://github.com/Admin-or-Admin/Cr8/releases/latest) and unpack it.
 
 | System | Then | It needs |
 |---|---|---|
