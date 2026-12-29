@@ -3,12 +3,14 @@
 mod args;
 mod build;
 pub mod containers;
+mod detect;
 mod format;
 mod github;
 mod images;
 mod login;
 mod progress;
 mod secrets;
+mod snapshots;
 mod system;
 mod terminal;
 pub mod compose;
@@ -83,6 +85,8 @@ pub async fn main(args: &[String]) -> Res<u8> {
         "version" | "--version" | "-v" => system::version(rest).await,
         "events" => system::events(rest).await,
         "github" => github::main(rest).await,
+        "init" => detect::init(rest).await,
+        "snapshot" | "snapshots" => snapshots::main(rest).await,
         "login" => login::login(rest).await,
         "logout" => login::logout(rest).await,
         "swarm" | "service" | "stack" | "node" | "secret" | "config" => Err("Cr8 has no Swarm. For several containers together there is: cr8 compose up".into()),

@@ -271,6 +271,11 @@ impl Native {
             ("GET", ["images", name @ .., "get"]) => self.save_archive(vec![name.join("/")]),
             ("POST", ["images", "load"]) => self.load(req).await,
             ("POST", ["images", name @ .., "push"]) => self.push(&name.join("/"), &q("tag"), login_in(&req)?),
+            ("GET", ["_cr8", "snapshots"]) => Ok(reply(&json!(self.snapshots()))),
+            ("POST", ["_cr8", "snapshots"]) => Ok(created(&self.save_snapshot(&q("volume"), &q("name")).await?)),
+            ("POST", ["_cr8", "snapshots", volume, "rename"]) => self.move_snapshots(volume, &q("to")).await.map(|()| reply(&json!("ok"))),
+            ("POST", ["_cr8", "snapshots", volume, id, "restore"]) => Ok(reply(&self.restore_snapshot(volume, id).await?)),
+            ("DELETE", ["_cr8", "snapshots", volume, id]) => self.remove_snapshot(volume, id).await.map(|()| reply(&json!("ok"))),
             ("POST", ["_cr8", "build-gift"]) => {
                 let gift = serde_json::from_value(json_in(req).await?)?;
                 Ok(reply(&json!({ "token": self.cache.accept(gift)? })))
@@ -743,7 +748,7 @@ pub fn login(v: &Value) -> Api<String> {
     Ok(if user.is_empty() { String::new() } else { registry::base64_encode(format!("{user}:{password}").as_bytes()) })
 }
 
-fn seconds(t: &str, c: &Container) -> u64 {
+pub(super) fn seconds(t: &str, c: &Container) -> u64 {
     t.parse::<i64>().ok().map(|t| if t < 0 { 86_400 } else { t as u64 }).unwrap_or_else(|| c.stop_time())
 }
 

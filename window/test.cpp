@@ -26,6 +26,7 @@ public:
     bool stopped = false;
     QByteArray sent; // the body of the last request
     QJsonDocument edited, changed;
+    QStringList snapped{""};
     FakeService() {
         listen(QString("cr8-window-test-%1").arg(QCoreApplication::applicationPid()));
         connect(this, &QLocalServer::newConnection, this, [this] {
@@ -68,6 +69,8 @@ private:
             stopped = true;
             return QTimer::singleShot(400, s, [=] { say(QJsonDocument(QJsonObject())); });
         }
+        if (path.startsWith("/_cr8/snapshots") && method != "GET") return snapped << method + " " + path, object({{"Id", "1"}});
+        if (path == "/_cr8/snapshots") return list({QJsonObject{{"Id", "20261229140000"}, {"Name", "before the migration"}, {"Volume", "shop_pgdata"}, {"Created", QDateTime::currentSecsSinceEpoch() * 1e9 - 7200e9}, {"Size", 612e6}, {"New", 9.4e6}}, QJsonObject{{"Id", "20261228090000"}, {"Name", ""}, {"Volume", "shop_pgdata"}, {"Created", QDateTime::currentSecsSinceEpoch() * 1e9 - 100000e9}, {"Size", 598e6}, {"New", 598e6}}});
         if (path == "/_cr8/settings" && method == "POST") return changed = QJsonDocument::fromJson(sent), object({});
         if (path == "/_cr8/settings") return object({{"storage", "/Volumes/SSD/Cr8"}, {"temp", QJsonValue()}, {"folders", QJsonArray{"/Users", "/Volumes"}}, {"memory", 4294967296.0}, {"macMemory", 17179869184.0}, {"cpus", 6}, {"macCpus", 8}, {"used", 21.4e9}, {"free", 310e9}});
         if (path.endsWith("/edit")) return edited = QJsonDocument::fromJson(sent), object({});
@@ -157,11 +160,12 @@ int main(int argc, char **argv) {
             ran << all;
             if (all.contains("folder")) github["folder"] = args[2];
             if (all.contains("logout")) github["user"] = QJsonValue();
-            const auto repo = [](const char *name, const char *about, const char *language, const char *kind, int days, bool closed) { return QJsonObject{{"Name", name}, {"About", about}, {"Language", language}, {"Kind", kind}, {"Pushed", QDateTime::currentSecsSinceEpoch() - days * 86400}, {"Private", closed}}; };
-            const QJsonArray list{repo("me/shop", "The shop, with its database", "TypeScript", "compose", 1, true), repo("me/site", "My home page", "Go", "dockerfile", 9, false), repo("team/notes", "", "", "", 40, true), repo("team/api", "Orders and payments", "Rust", "compose", 80, true)};
+            const auto repo = [](const char *name, const char *about, const char *language, const char *kind, int days, bool closed, const char *with = "") { return QJsonObject{{"Name", name}, {"With", with}, {"About", about}, {"Language", language}, {"Kind", kind}, {"Pushed", QDateTime::currentSecsSinceEpoch() - days * 86400}, {"Private", closed}}; };
+            const QJsonArray list{repo("me/shop", "The shop, with its database", "TypeScript", "compose", 1, true), repo("me/site", "My home page", "Go", "dockerfile", 9, false), repo("team/notes", "", "", "", 40, true), repo("team/api", "Orders and payments", "Rust", "compose", 80, true), repo("me/blog", "", "JavaScript", "guess", 90, false, "Node.js in server"), repo("me/notepad", "", "JavaScript", "", 95, false, "a desktop program (Electron)")};
             return QTimer::singleShot(20, &w, [=, &github] { done(true, all.contains("repos") ? QJsonDocument(list).toJson() : QJsonDocument(github).toJson()); });
         }
         if (!all.contains("--status")) ran << all;
+        if (args[0] == "init") return QTimer::singleShot(20, &w, [=] { done(true, all.contains("--print") ? "Found Node.js in server.\n\n---- server/Dockerfile ----\nFROM node:22\n" : "Wrote server/Dockerfile, compose.yaml\n"); });
         if (all.contains(" -d ")) reload = {{"Project", "shop"}, {"On", true}, {"Every", args[args.indexOf("--every") + 1].chopped(1).toDouble()}, {"Last", "web is new in 380 ms"}, {"At", 1798452000}, {"Error", ""}, {"Page", QJsonArray{"3000"}}, {"Pages", QJsonArray{"http://localhost:13000"}}, {"Services", QJsonArray{"web"}}};
         if (all.contains("--stop")) reload["On"] = false;
         QTimer::singleShot(50, &w, [=, &reload] { done(true, QJsonDocument(reload.isEmpty() ? QJsonArray() : QJsonArray{reload}).toJson()); });
@@ -310,6 +314,17 @@ int main(int argc, char **argv) {
     w.go(Window::Volumes);
     check(waitFor([&] { return w.volumes->topLevelItemCount(); }), "lists volumes");
     shot("volumes");
+    if (!real) {
+        check(waitFor([&] { return find(w.volumes, "shop_pgdata")->data(0, List::Sub).toString().startsWith("2 snapshots, the last 2 hours"); }) && find(w.volumes, "grafana")->data(2, List::Buttons).toStringList().contains("camera|Save a snapshot"), "shows which volumes have snapshots");
+        w.volumes->hit(static_cast<Row *>(find(w.volumes, "grafana")), "camera");
+        check(waitFor([&] { return service.snapped.contains("POST /_cr8/snapshots"); }), "saves one with one click");
+        w.volumes->hit(static_cast<Row *>(find(w.volumes, "shop_pgdata")), "back");
+        auto *d = w.findChild<QDialog *>("snapshots");
+        auto *all = static_cast<List *>(d->findChild<QTreeWidget *>());
+        d->grab().save(out.filePath("snapshots.png"));
+        all->hit(static_cast<Row *>(all->topLevelItem(0)), "link Go back");
+        check(waitFor([&] { return service.snapped.last().startsWith("POST /_cr8/snapshots/shop_pgdata/20261229"); }) && service.snapped.last().endsWith("/restore"), "goes back to the newest, which is at the top");
+    }
     w.go(Window::Clean);
     check(waitFor([&] { return w.junk->topLevelItemCount(); }), "lists what can be deleted");
     bool ticked = false;
@@ -335,6 +350,7 @@ int main(int argc, char **argv) {
         end(true, "{}");
         const auto row = [&](const char *name) { return find(w.repos, name); };
         check(waitFor([&] { return row("me/site"); }) && row("me/shop")->data(2, List::Links).toStringList() == QStringList{"Build and run"} && row("team/notes")->data(2, List::Links).toStringList().isEmpty(), "lists the repositories, and which can run");
+        check(row("me/blog")->data(2, List::Links).toStringList() == QStringList{"Build and run"} && row("me/blog")->data(1, List::Sub) == "Cr8 sees Node.js in server" && row("me/notepad")->data(2, List::Links).toStringList().isEmpty() && row("me/notepad")->data(1, List::Sub) == "Is a desktop program (Electron)", "says what one without a Dockerfile is");
         waitFor([t = QDeadlineTimer(5000)] { return t.hasExpired(); }); // the message goes away
         shot("github");
         // The button with words, at the left of its column.
@@ -354,12 +370,17 @@ int main(int argc, char **argv) {
         end(false, "web | Step 3/6 : RUN npm ci\ncr8: service web: the command 'npm ci' returned a non-zero code: 1\n");
         check(waitFor([&] { return row("me/shop")->text(1) == "Failed"; }) && row("me/shop")->data(1, List::Sub).toString().contains("returned a non-zero code") && row("me/shop")->data(2, List::Links).toStringList() == QStringList{"Try again"}, "says why a build failed");
         shot("github-failed");
-        github["places"] = QJsonObject{{"me/shop", "/home/me/code/shop"}};
+        github["places"] = QJsonObject{{"me/shop", "/home/me/code/shop"}, {"me/blog", "/home/me/code/blog"}};
         waitFor([t = QDeadlineTimer(300)] { return t.hasExpired(); });
         press("me/shop");
         end(true, "me/shop runs: http://localhost:3000\n");
         check(waitFor([&] { return row("me/shop")->text(1) == "Running"; }) && row("me/shop")->data(2, List::Links).toStringList() == QStringList{"3000", "5432", "8080"}, "links to what runs");
         shot("github-running");
+        w.repos->hit(static_cast<Row *>(row("me/blog")), "file");
+        check(waitFor([&] { return w.findChild<QDialog *>("text"); }) && ran.last() == "init --print /home/me/code/blog" && w.findChild<QDialog *>("text")->findChild<QPlainTextEdit *>()->toPlainText().contains("FROM node:22"), "shows what Cr8 wrote to build it");
+        w.findChild<QDialog *>("text")->grab().save(out.filePath("github-written.png"));
+        for (auto *b : w.findChild<QDialog *>("text")->findChildren<QPushButton *>()) b->click();
+        check(waitFor([&] { return ran.contains("init --yes /home/me/code/blog"); }), "and puts it into the project");
         for (auto *b : w.findChildren<QPushButton *>()) if (b->text() == "Disconnect") b->click();
         check(waitFor([&] { return link->isVisible(); }), "disconnects");
         for (auto *b : w.findChildren<QPushButton *>()) if (b->text() == "Use an access token") b->click();

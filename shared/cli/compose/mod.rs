@@ -10,6 +10,7 @@ mod watch;
 mod yaml;
 
 pub use file::duration;
+pub use yaml::read as parsed;
 
 use super::{args::{self, Args}, containers::{self, Exec}, format, images, terminal::{self, say, show}, *};
 use crate::{Res, http::*};

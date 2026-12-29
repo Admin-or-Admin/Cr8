@@ -118,6 +118,8 @@ impl Engine {
             let _ = self.remove_volume(&to).await;
             return Err(format!("nothing was changed: {e}").into());
         }
+        // Not every engine has snapshots.
+        let _ = self.call(Method::POST, &format!("/_cr8/snapshots/{}/rename?to={}", enc(&from), enc(&to)), Value::Null).await;
         self.remove_volume(&from).await.map_err(|e| format!("the data is now in {to}, but the volume {from} could not be removed: {e}").into())
     }
 }

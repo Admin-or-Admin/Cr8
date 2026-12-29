@@ -12,13 +12,13 @@ if [ -z "${CR8_INSIDE:-}" ]; then
   [ -n "${CR8_BIN:-}" ] || (cd "$src" && cargo build --release -q)
   cp --remove-destination "${CR8_BIN:-$src/target/release/cr8}" home/cr8
   set +e; pids=()
-  for part in ${@:-core run net files build compose watch github}; do
+  for part in ${@:-core run net files build compose watch github snapshot}; do
     mkdir -p "$work/$part"
     CR8_INSIDE=$part systemd-run --user --scope -q -p Delegate=yes \
       unshare --user --map-root-user --map-auto --mount --cgroup timeout -k 5 "${LIMIT:-150}" bash "$(realpath "$src/tests/e2e.sh")" "$work" >"$work/$part.log" 2>&1 & pids+=($!)
   done
   failed=0; for p in "${pids[@]}"; do wait $p || failed=1; done
-  for part in ${@:-core run net files build compose watch github}; do sed "s/^/[$part] /" "$work/$part.log"; done
+  for part in ${@:-core run net files build compose watch github snapshot}; do sed "s/^/[$part] /" "$work/$part.log"; done
   exit $failed
 fi
 
@@ -467,6 +467,30 @@ Y
   $c up --watch >up.txt 2>&1 & up=$!; until_ok sees FOUR; echo five >web/page; until_ok sees FIVE; kill -INT $up; wait $up; same "up --watch, and Ctrl+C" "$? $($c ps -q | wc -l | tr -d ' ')" "130 0"; $c down >/dev/null 2>&1; cd ..
 }
 
+snapshot() {
+  $cr8 run -d --name db -p 7600:80 -v pg:/d test:1 sh -c '[ -f /d/v ] || echo one >/d/v; [ -f /d/big ] || head -c 5000000 /dev/urandom >/d/big; echo start >>/d/log; exec sleep 1000' >/dev/null; until_ok $cr8 exec db test -f /d/log
+  in_db() { $cr8 exec db sh -c "$1"; }
+  in_db 'mkdir -m 700 /d/sub; chown 5:6 /d/sub; ln -s v /d/l; ln /d/v /d/twin'
+  refuse "nothing to go back to" $cr8 snapshot restore pg -y; has "a volume that is not there" "$($cr8 snapshot save nope 2>&1)" 'no volume and no container called nope'
+  has "save" "$($cr8 snapshot save pg before the change)" 'Saved pg as [0-9]{14}'; same "it runs on" "$($cr8 inspect -f '{{.State.Status}}' db)" running
+  in_db 'echo two >/d/v; rm /d/l; echo x >/d/new; chmod 755 /d/sub'
+  has "by the container's name, and only what is new" "$($cr8 snapshot save db)" 'Saved pg as .* are new'; same "unchanged files are kept once" "$($cr8 snapshot ls pg --format '{{.New}}' | head -1 | awk '{print ($1 < 100)}')" 1
+  same "the list" "$($cr8 snapshot ls pg --format '{{.Name}}' | tr '\n' ',')" ',before the change,'
+  refuse "asks first" $cr8 snapshot restore pg </dev/null; same "and changes nothing" "$(in_db 'cat /d/v')" two
+  has "go back" "$($cr8 snapshot restore pg -y before the change)" 'pg is as it was on .*To undo this'
+  same "everything is as before" "$(in_db 'cat /d/v /d/l /d/twin; ls /d/new 2>/dev/null; stat -c "%a %u:%g" /d/sub; stat -c %h /d/v; wc -l </d/log' | tr '\n' ' ')" "one one one 700 5:6 2 2 "
+  same "what was there is kept" "$($cr8 snapshot ls pg --format '{{.Name}}' | head -1)" "Before going back"; $cr8 snapshot restore pg "Before going back" -y >/dev/null; same "and can be had again" "$(in_db 'cat /d/v /d/new' | tr '\n' ' ')" "two x "
+  in_db 'echo three >/d/v'; $cr8 snapshot restore pg "before the change" -y >/dev/null; same "changes do not reach into a snapshot" "$(in_db 'cat /d/v')" one
+  for i in 1 2 3; do $cr8 snapshot restore pg -y >/dev/null; done; same "only the last three of its own stay" "$($cr8 snapshot ls pg --format '{{.Own}}' | grep -c true)" 3
+  $cr8 pause db >/dev/null; $cr8 snapshot save pg paused >/dev/null; same "a paused one stays paused" "$($cr8 inspect -f '{{.State.Status}}' db)" paused; $cr8 unpause db >/dev/null
+  $cr8 run -d --rm --name gone -v pg:/d test:1 >/dev/null; has "never deletes a container with --rm" "$($cr8 snapshot restore pg -y 2>&1)" 'started with --rm'; same "which runs on" "$($cr8 ps -q --filter name=gone --filter name=db | wc -l | tr -d ' ')" 2
+  $cr8 rm -f db gone >/dev/null; $cr8 volume rename pg data; same "snapshots go along with a new name" "$($cr8 snapshot ls data -q | wc -l | tr -d ' ') $($cr8 snapshot ls -q | wc -l | tr -d ' ')" "6 6"
+  $cr8 volume rm data >/dev/null; has "clean knows snapshots without a volume" "$(echo n | $cr8 clean --volumes 2>&1)" 'snapshot .*data, 20'
+  $cr8 snapshot restore data "before the change" -y >/dev/null; same "a deleted volume comes back" "$($cr8 run --rm -v data:/d test:1 cat /d/v)" one
+  has "delete" "$($cr8 snapshot rm data paused)" '^[0-9]{14}$'; refuse "it is gone" $cr8 snapshot restore data paused -y; $cr8 snapshot rm data $($cr8 snapshot ls data -q) >/dev/null; same "nothing is left" "$(ls -A data/snapshots | wc -l)" 0
+  $cr8 volume rm data >/dev/null
+}
+
 github() {
   export CR8_GITHUB=http://localhost:7500 GIT_CONFIG_GLOBAL=$dir/gitconfig; printf '[user]\nname=t\nemail=t@t\n[init]\ndefaultBranch=main\n[safe]\ndirectory=*\n' >gitconfig; rm -rf hub mine code .cr8
   serve='CMD ["sh","-c","while :; do { printf \"HTTP/1.0 200 OK\\r\\n\\r\\n\"; cat /page; } | nc -l -p 80 >/dev/null; done"]'
@@ -474,21 +498,29 @@ github() {
   printf 'FROM test:1\nCOPY page /page\nEXPOSE 80\n%s\n' "$serve" | tee mine/site/Dockerfile >mine/shop/Dockerfile; echo ONE >mine/site/page; echo SHOP >mine/shop/page; echo hi >mine/notes/README
   printf 'services: {web: {build: ., ports: ["${PORT}:80"]}}\n' >mine/shop/compose.yaml; echo PORT=7501 >mine/shop/.env.example
   publish() { (cd "mine/$1" && { [ -d .git ] || git init -q; } && git add -A && git commit -qm x && { [ -d "$dir/hub/$2/$1.git" ] || git init -q --bare "$dir/hub/$2/$1.git"; } && git push -q "$dir/hub/$2/$1.git" main && git -C "$dir/hub/$2/$1.git" update-server-info); }
-  publish site me; publish notes me; publish shop team
+  mkdir -p mine/parts/web mine/parts/docs mine/desk mine/hello; cp mine/site/* mine/parts/web/; echo PART >mine/parts/web/page; echo '{"devDependencies":{"electron":"1"}}' >mine/desk/package.json; echo HELLO >mine/hello/index.html; echo PASS=1 >mine/hello/.env
+  publish site me; publish notes me; publish parts me; publish desk me; publish hello me; publish shop team
+  # A stand-in for nginx, whose name the Dockerfile for a web page says.
+  mkdir -p nginx; printf 'FROM test:1\n%s\n' "$serve" | sed 's|/page;|/usr/share/nginx/html/index.html;|' >nginx/Dockerfile; $cr8 build -q -t nginx:alpine nginx >/dev/null
   python3 "$src/tests/github.py" 7500 "$dir/hub" & hub=$!; until_ok curl -s http://127.0.0.1:7500/
   page() { local p; for _ in $(seq 20); do p=$(curl -s -m 2 "http://127.0.0.1:$1/") && [ -n "$p" ] && break; sleep .1; done; echo "$p"; }
   refuse "no list without a login" $cr8 github repos
   same "a wrong token" "$(echo bad | $cr8 github login --token-stdin 2>&1)" 'cr8: GitHub does not accept this login, or no longer. Run: cr8 github login'
   has "signing in with the browser" "$(CR8_GITHUB_APP=app $cr8 github login --browser 2>&1)" 'type this code: ABCD-1234'; $cr8 github logout >/dev/null
   has "signing in with a token" "$(echo good | $cr8 github login --token-stdin)" 'Connected to GitHub as me'; same "only you can read it" "$(stat -c %a .cr8/github.json)" 600
-  same "the list, and what can run" "$($cr8 github repos --format '{{.Name}} {{.Kind}}' | sort | tr '\n' ',')" 'me/notes ,me/site dockerfile,team/shop compose,'
+  same "the list, and what can run" "$($cr8 github repos --format '{{.Name}} {{.Kind}}' | sort | tr '\n' ',')" 'me/desk ,me/hello guess,me/notes ,me/parts guess,me/site dockerfile,team/shop compose,'
   has "asks for a folder first" "$($cr8 github run site 2>&1 </dev/null)" 'choose a folder'; $cr8 github folder code >/dev/null
   has "clone, build and run with one command" "$($cr8 github run site 2>&1)" 'me/site runs: http://localhost:8080'; same "and it answers" "$(page 8080)" ONE
   same "the login is not in the clone" "$(grep -rc good code/site/.git/config)" 0
   echo TWO >mine/site/page; publish site me; $cr8 github run me/site >out.txt 2>&1; same "again gets what is new, at the same address" "$(page 8080)" TWO
   echo MINE >code/site/page; echo THREE >mine/site/page; publish site me; has "your own changes stay" "$($cr8 github run me/site 2>&1)" 'it stays as it is'; same "and run" "$(page 8080)" MINE
   has "a compose file, by its address" "$($cr8 github run "$CR8_GITHUB/team/shop.git" 2>&1)" 'team/shop runs: http://localhost:7501'; same "with the sample settings" "$(page 7501)" SHOP
-  has "nothing to build" "$($cr8 github run notes 2>&1)" 'no compose file and no Dockerfile'
+  same "what the others are" "$($cr8 github repos --format '{{.Name}} {{.With}}' | grep -E 'desk|hello|parts' | sort | tr '\n' ',')" 'me/desk a desktop program (Electron),me/hello a web page,me/parts a Dockerfile in web,'
+  has "nothing to build" "$($cr8 github run notes 2>&1)" 'no compose file and no Dockerfile'; has "a desktop program" "$($cr8 github run desk 2>&1)" 'cannot run in a container'
+  has "a program in a folder" "$($cr8 github run parts 2>&1)" 'me/parts runs: http://localhost:8081'; same "answers" "$(page 8081)" PART
+  has "without a Dockerfile" "$($cr8 github run hello 2>&1)" 'me/hello runs: http://localhost:8082'; same "answers too" "$(page 8082)" HELLO; same "nothing is written into the clone" "$(git -C code/hello status --short)" ""
+  same "secrets stay out of a web page" "$($cr8 exec hello-app-1 ls -A /usr/share/nginx/html)" index.html
+  has "init shows first" "$($cr8 init --print code/hello)" 'FROM nginx:alpine'; refuse "and asks" $cr8 init code/hello </dev/null; has "init writes" "$($cr8 init --yes code/hello)" 'Wrote Dockerfile, .dockerignore, compose.yaml'; refuse "init never writes over a file" $cr8 init --yes code/hello
   mkdir -p other/shop; echo x >other/shop/f; has "never into a folder with something else" "$($cr8 github run team/shop --to other 2>&1)" 'already something else'; same "which stays" "$(ls -A other/shop)" f
   has "never over another project's containers" "$($cr8 github run team/shop --to third 2>&1)" 'already a project called shop'; same "which run on" "$(page 7501)" SHOP
   $cr8 github logout >/dev/null; same "signing out forgets the token" "$(grep -c token .cr8/github.json)" 0; refuse "and the list" $cr8 github repos; kill $hub; $cr8 rm -f $($cr8 ps -aq) >/dev/null
