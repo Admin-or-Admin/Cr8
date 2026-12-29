@@ -34,7 +34,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     },
     time::{Duration, Instant},
@@ -83,6 +83,15 @@ fn missing(e: impl ToString) -> Fail {
 }
 fn conflict(e: impl ToString) -> Fail {
     Fail(StatusCode::CONFLICT, e.to_string())
+}
+
+/// A layer that one download works on, until this is dropped.
+struct Claim<'a>(&'a Native, &'a String);
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.0.arriving.lock().unwrap().remove(self.1);
+        self.0.arrived.notify_all();
+    }
 }
 
 /// Runs a slow system call without holding up everything else.
@@ -231,7 +240,11 @@ pub struct Native {
     execs: Mutex<HashMap<String, Arc<Exec>>>,
     past: Mutex<VecDeque<Value>>,
     events: broadcast::Sender<Value>,
-    pulling: tokio::sync::Mutex<()>,
+    /// Downloads share this. Whoever deletes layers, or makes some that nothing refers to yet, has it alone.
+    pulling: tokio::sync::RwLock<()>,
+    /// Layers that are being downloaded, so that two images with the same one do not both write it.
+    arriving: Mutex<HashSet<String>>,
+    arrived: Condvar,
     /// Set while the engine shuts down, so nothing is restarted.
     closing: AtomicBool,
     nets: net::Nets,
@@ -291,7 +304,7 @@ impl Native {
         }
         containers.sort_by_key(|c| c.meta.lock().unwrap().created);
         let nets = net::Nets::open(&root)?;
-        let n = Arc::new(Native { nets, cache: build::Cache::open(&root), root, temp, containers: Mutex::new(containers), images: Mutex::new(images), execs: Default::default(), past: Default::default(), events: broadcast::channel(256).0, pulling: Default::default(), closing: AtomicBool::new(false) });
+        let n = Arc::new(Native { nets, cache: build::Cache::open(&root), root, temp, containers: Mutex::new(containers), images: Mutex::new(images), execs: Default::default(), past: Default::default(), events: broadcast::channel(256).0, pulling: Default::default(), arriving: Default::default(), arrived: Default::default(), closing: AtomicBool::new(false) });
         if n.root.join("images.json").exists() {
             n.forget_strays();
         }
@@ -415,7 +428,7 @@ impl Native {
 
     /// Downloads an image. Everything reported to `say` is shown by the docker CLI and the window.
     async fn pull(self: &Arc<Self>, name: Ref, login: String, arch: Option<&'static str>, say: mpsc::Sender<Bytes>) -> Res<()> {
-        let _one = self.pulling.lock().await;
+        let _shared = self.pulling.read().await;
         let n = self.clone();
         blocking(move || n.pull_now(&name, login, arch, &say)).await
     }
@@ -457,12 +470,12 @@ impl Native {
         let short = |l: &Value| l["digest"].as_str().unwrap_or("").trim_start_matches("sha256:").get(..12).unwrap_or("").to_owned();
         let stop = AtomicBool::new(false);
         let complete = chains.iter().all(&have) && self.images.lock().unwrap().iter().any(|i| i.id == id);
-        let download = |i: usize| -> Res<std::fs::File> {
+        let download = |i: usize, f: &mut std::fs::File, more: &layer::Arriving| -> Res<()> {
             let (l, label) = (&layers[i], short(&layers[i]));
             let total = l["size"].as_u64().unwrap_or(0);
-            let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(self.temp.join(&chains[i]))?;
             let mut last = Instant::now();
-            reg.clone().layer(l, &mut f, |done| {
+            reg.clone().layer(l, f, |done| {
+                more.came(done);
                 if last.elapsed() < Duration::from_millis(100) && done != total {
                     return !stop.load(SeqCst);
                 }
@@ -470,25 +483,53 @@ impl Native {
                 tell(json!({ "status": "Downloading", "progressDetail": { "current": done, "total": total }, "progress": bar(done, total), "id": label })) && !stop.load(SeqCst)
             })?;
             tell(json!({ "status": "Download complete", "progressDetail": {}, "id": label }));
-            Ok(f)
+            Ok(())
         };
-        let unpack = |i: usize, file: std::fs::File| -> Res<()> {
+        let unpack = |i: usize, file: std::fs::File, more: &layer::Arriving| -> Res<u64> {
             let (label, dir) = (short(&layers[i]), self.layer_dir(&chains[i]));
-            let total = file.metadata()?.len();
+            let total = layers[i]["size"].as_u64().unwrap_or(0);
             layer::remove_tree(&dir)?; // a half-finished one from an interrupted download
             let mut last = Instant::now();
-            let size = layer::import(file, &dir, &self.layer_dirs(&chains[..i]), &diffs[i], |done| {
-                if last.elapsed() < Duration::from_millis(100) {
+            layer::import(file, Some(more), &dir, &self.layer_dirs(&chains[..i]), &diffs[i], |done| {
+                // As long as it is downloading, that is what people want to see.
+                if last.elapsed() < Duration::from_millis(100) || !more.over() {
                     return !stop.load(SeqCst);
                 }
                 last = Instant::now();
                 tell(json!({ "status": "Extracting", "progressDetail": { "current": done, "total": total }, "progress": bar(done, total), "id": label })) && !stop.load(SeqCst)
-            });
-            let _ = std::fs::remove_file(self.temp.join(&chains[i]));
-            if size.is_err() {
-                let _ = layer::remove_tree(&dir);
+            })
+        };
+        // A layer is unpacked while it is still arriving. It only counts once both are done and both checksums are right.
+        let fetch = |i: usize| -> Res<()> {
+            let (label, chain) = (short(&layers[i]), &chains[i]);
+            let _mine = {
+                let mut others = self.arriving.lock().unwrap();
+                // Not too many at once either, for all images together.
+                while others.contains(chain) || others.len() >= 8 {
+                    if stop.load(SeqCst) || !tell(json!({ "status": "Waiting", "progressDetail": {}, "id": label })) {
+                        return Err("cancelled".into());
+                    }
+                    others = self.arrived.wait_timeout(others, Duration::from_millis(500)).unwrap().0;
+                }
+                others.insert(chain.clone());
+                Claim(self, chain)
+            };
+            if have(chain) {
+                tell(json!({ "status": "Already exists", "progressDetail": {}, "id": label })); // came with another image meanwhile
+                return Ok(());
             }
-            save(&self.root.join("layers").join(format!("{}.json", chains[i])), &json!({ "size": size? }))?;
+            let path = self.temp.join(chain);
+            let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path)?;
+            let (file, more) = (f.try_clone()?, layer::Arriving::default());
+            let (came, size) = std::thread::scope(|s| {
+                let unpacking = s.spawn(|| unpack(i, file, &more));
+                let came = download(i, &mut f, &more);
+                more.end(came.is_ok());
+                (came, unpacking.join().unwrap_or_else(|_| Err("unpacking ended unexpectedly".into())))
+            });
+            let _ = std::fs::remove_file(path);
+            let size = came.and(size).inspect_err(|_| drop(layer::remove_tree(&self.layer_dir(chain))))?;
+            save(&self.root.join("layers").join(format!("{chain}.json")), &json!({ "size": size }))?;
             tell(json!({ "status": "Pull complete", "progressDetail": {}, "id": label }));
             Ok(())
         };
@@ -504,11 +545,10 @@ impl Native {
         let (tx, finished) = std::sync::mpsc::channel();
         let result = std::thread::scope(|scope| -> Res<()> {
             for _ in 0..missing.len().min(4) {
-                let (next, missing, download, unpack, tx) = (&next, &missing, &download, &unpack, tx.clone());
+                let (next, missing, fetch, tx) = (&next, &missing, &fetch, tx.clone());
                 scope.spawn(move || {
                     while let Some(&i) = missing.get(next.fetch_add(1, SeqCst)) {
-                        // Layers do not depend on each other, so each is unpacked as soon as it is here.
-                        let done = download(i).and_then(|f| unpack(i, f));
+                        let done = fetch(i); // layers do not depend on each other
                         if tx.send(done.map_err(|e| format!("layer {}: {e}", short(&layers[i])))).is_err() {
                             return;
                         }
@@ -592,7 +632,7 @@ impl Native {
     }
 
     async fn remove_image(self: &Arc<Self>, key: &str, force: bool) -> Api<Vec<Value>> {
-        let _one = self.pulling.lock().await; // a download may be counting on these layers
+        let _one = self.pulling.write().await; // a download may be counting on these layers
         let image = self.image(key)?;
         let named = Ref::parse(key).ok().map(|r| r.full()).filter(|n| image.tags.contains(n) || image.digests.contains(n));
         let mut out = Vec::new();
@@ -881,12 +921,12 @@ impl Native {
                 packets.push(s);
             }
         }
-        let (disk, parents, id) = (c.disk(), self.layer_dirs(&m.layers), c.id.clone());
+        let (disk, parents, id, brief) = (c.disk(), self.layer_dirs(&m.layers), c.id.clone(), m.host["AutoRemove"] == true);
         // The disk and the network do not depend on each other, so they are prepared side by side.
         let (volume, address) = tokio::join!(
             blocking({
                 let disk = disk.clone();
-                move || layer::mount(&disk, &parents)
+                move || layer::mount(&disk, &parents, brief)
             }),
             blocking({
                 {

@@ -21,6 +21,19 @@ pub fn is_guest() -> bool {
     std::env::var_os("CR8_GUEST").is_some()
 }
 
+/// The machine gets its address while the engine already starts. What needs the network waits here, which it does only once.
+pub fn network_ready() {
+    static READY: std::sync::Once = std::sync::Once::new();
+    if is_guest() {
+        READY.call_once(|| {
+            let begin = std::time::Instant::now();
+            while !std::path::Path::new("/run/network").exists() && begin.elapsed().as_secs() < 25 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        });
+    }
+}
+
 pub fn listen(engine: &Arc<Engine>) -> Res<()> {
     let (api, ports) = (accept(API)?, accept(PORTS)?);
     let e = engine.clone();

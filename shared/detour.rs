@@ -114,7 +114,14 @@ mod tests {
             assert_eq!(read(io).await, "container");
             page.abort();
             let _ = page.await;
-            assert_eq!(visit().await, "container"); // hot reload crashed
+            // Hot reload crashed. A program that another test starts right now can hold the page's port open for a moment longer.
+            for _ in 0..100 {
+                if visit().await == "container" {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("visitors do not come back to the container");
         });
     }
 }
