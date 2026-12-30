@@ -67,7 +67,7 @@ keep the style of the code around your change, so that the diff shows only what 
 1. Fork the repository and make a branch from `dev`.
 2. Open the pull request to `dev`, which GitHub suggests by itself. One to `main` does not pass the checks. Keep to one topic.
 3. The checks run on their own, only for the systems you changed. On your first pull request a maintainer has to start them.
-4. A maintainer reviews it and merges it into `dev`. Only the maintainers, @creatorkostas and @JimNikou, can merge.
+4. A maintainer reviews it and merges it into `dev`. Only the maintainers, @creatorkostas, @JimNikou and @BillisC, can merge.
 5. When everything in `dev` works together, a maintainer opens a pull request from `dev` to `main` and merges it with a merge commit.
    Then a new version is built for all systems and published as one release.
 

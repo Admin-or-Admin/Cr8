@@ -3,19 +3,24 @@
 # Run it once, as an admin, signed in with gh: .github/go-public.sh
 set -euo pipefail
 repo=Admin-or-Admin/Cr8
-read -rp "Everyone will be able to read $repo and its whole history. Type 'public' to go on: " answer
-[ "$answer" = public ] || exit 1
+[ "$(gh api "repos/$repo" -q .permissions.admin)" = true ] || { echo "Only an admin of $repo can do this." >&2; exit 1; }
+if [ "$(gh api "repos/$repo" -q .visibility)" != public ]; then
+  read -rp "Everyone will be able to read $repo and its whole history. Type 'public' to go on: " answer
+  [ "$answer" = public ] || exit 1
+  gh repo edit "$repo" --visibility public --accept-visibility-change-consequences
+fi
 
-gh repo edit "$repo" --visibility public --accept-visibility-change-consequences
-
-# Nobody pushes to main or dev; both change through pull requests with passed checks. Only admins (role 5) can merge, and
-# they may do so without an approval. main takes merges from dev only, which the check "passed" looks after.
+# Nobody pushes to main or dev; both change through pull requests with passed checks. Only maintainers can merge: the
+# roles Maintain (2) and Admin (5). They may do so without an approval or passed checks, but not push directly. main takes merges from dev only, which the check "passed" looks after.
 protect() { # branch, ways to merge
   local rules id
   rules='{
     "name": "'$1'", "target": "branch", "enforcement": "active",
     "conditions": { "ref_name": { "include": ["refs/heads/'$1'"], "exclude": [] } },
-    "bypass_actors": [{ "actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "pull_request" }],
+    "bypass_actors": [
+      { "actor_id": 2, "actor_type": "RepositoryRole", "bypass_mode": "pull_request" },
+      { "actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "pull_request" }
+    ],
     "rules": [
       { "type": "deletion" },
       { "type": "non_fast_forward" },
