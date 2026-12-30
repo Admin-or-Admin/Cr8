@@ -265,6 +265,9 @@ fn new_id() -> Res<String> {
 
 impl Native {
     pub fn open(root: PathBuf, temp: Option<PathBuf>) -> Res<Arc<Self>> {
+        if crate::guest::is_leaving() {
+            return Err("the engine is stopping".into());
+        }
         setup::prepare(&root)?;
         // Loading these first gives a readable error instead of a crash on the first call.
         for d in ["layers", "containers", "volumes", "downloads", "snapshots", "devices"] {

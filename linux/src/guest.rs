@@ -70,6 +70,14 @@ impl AsyncWrite for Line {
 pub const API: u32 = 1;
 pub const PORTS: u32 = 2;
 
+/// The machine is being switched off. A request that still comes in must not start the engine again: its containers would run for a
+/// moment and then be cut off.
+static LEAVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn is_leaving() -> bool {
+    LEAVING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 pub fn is_guest() -> bool {
     std::env::var_os("CR8_GUEST").is_some()
 }
@@ -278,6 +286,7 @@ pub async fn handle(engine: &Arc<Engine>, req: Request<Incoming>) -> Response<Bo
             reply(&json!("ok"))
         }
         "/_vm/off" => {
+            LEAVING.store(true, std::sync::atomic::Ordering::SeqCst);
             engine.stop().await;
             // What was deleted a moment ago gives its space back before the machine is gone.
             let _ = tokio::time::timeout(std::time::Duration::from_secs(5), trim()).await;
