@@ -1,0 +1,2 @@
+# These run in Linux, also when they are built on Windows.
+**/vm/** text eol=lf

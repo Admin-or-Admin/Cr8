@@ -42,7 +42,9 @@ On a Mac there is also the Linux machine. Cr8 builds it itself, with a version t
 
     CR8=cr8 macos/vm/build.sh     # into macos/target/release/vm
 
-Without one, take the `machine` file from a run of the checks on GitHub, and put `kernel`, `initrd` and `root` into that folder.
+The one for Windows Home is made on Linux with an Intel or AMD processor: `SYSTEM=windows macos/vm/build.sh`, into `windows/target/release/vm`.
+
+Without one, take the `machine` file (`machine-windows` of a release for Windows) from a run of the checks on GitHub, and put `kernel`, `initrd` and `root` into that folder.
 Do the same after a change to the Linux engine that you want to try on a Mac.
 
 On Linux and Windows, `cr8 install` sets up the background service, with the version you just built. Run it again after a change.

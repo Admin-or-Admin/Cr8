@@ -35,6 +35,11 @@ pub async fn install(args: &[String]) -> Res<()> {
     if me != to {
         let _ = std::fs::remove_file(&to); // Linux cannot overwrite a program that is running
         std::fs::copy(&me, &to).map_err(|e| format!("{}: {e}", me.display()))?;
+        let machine = me.with_file_name("vm"); // only on Windows, for its Home edition
+        if machine.exists() {
+            let _ = std::fs::remove_dir_all(dir.join("vm"));
+            copy_dir(&machine, &dir.join("vm")).map_err(|e| format!("could not copy the Linux machine: {e}"))?;
+        }
         let window = me.with_file_name("window");
         if window.exists() {
             let _ = std::fs::remove_dir_all(dir.join("window"));

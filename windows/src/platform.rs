@@ -212,11 +212,12 @@ pub fn stop_service() -> Res<()> {
 }
 
 pub fn install(dir: &Path) -> Res<()> {
-    println!("Turning on the Windows Containers feature...");
-    let dism = Command::new(r"C:\Windows\System32\dism.exe").args(["/online", "/enable-feature", "/featurename:Containers", "/all", "/norestart", "/quiet"]).status()?;
+    let feature = if is_home() { "VirtualMachinePlatform" } else { "Containers" };
+    println!("Turning on the Windows feature {feature}...");
+    let dism = Command::new(r"C:\Windows\System32\dism.exe").args(["/online", "/enable-feature", &format!("/featurename:{feature}"), "/all", "/norestart", "/quiet"]).status()?;
     let restart = dism.code() == Some(3010);
     if !dism.success() && !restart {
-        return Err(format!("could not turn on Containers ({dism}). Details are in C:\\Windows\\Logs\\DISM\\dism.log").into());
+        return Err(format!("could not turn on {feature} ({dism}). Details are in C:\\Windows\\Logs\\DISM\\dism.log").into());
     }
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
     let access = ServiceAccess::START | ServiceAccess::CHANGE_CONFIG;
@@ -241,7 +242,7 @@ pub fn install(dir: &Path) -> Res<()> {
     let script = "$l=(New-Object -ComObject WScript.Shell).CreateShortcut($env:CR8_LNK); $l.TargetPath=$env:CR8_EXE; $l.Save()";
     powershell(script).env("CR8_LNK", SHORTCUT).env("CR8_EXE", crate::window(dir)).status()?;
     if restart {
-        println!("\nInstalled. Restart Windows once to finish turning on Containers. Cr8 starts by itself after that.");
+        println!("\nInstalled. Restart Windows once to finish turning on {feature}. Cr8 starts by itself after that.");
         return Ok(());
     }
     service.start::<&str>(&[])?;
@@ -256,12 +257,14 @@ pub fn uninstall(dir: &Path) -> Res<()> {
         s.delete()?;
     }
     if system_library_exists("computenetwork.dll") {
-        crate::engine::remove_network();
+        crate::windows_engine::remove_network();
     }
     let _ = std::fs::remove_file(SHORTCUT);
     edit_path(dir, false)?;
     let _ = std::fs::remove_dir_all(dir.join("engine"));
     let _ = std::fs::remove_dir_all(dir.join("window"));
+    let _ = std::fs::remove_dir_all(dir.join("vm"));
+    let _ = std::fs::remove_file(dir.join("machine.log"));
     // A program cannot delete itself while it runs, so Windows removes what is left at the next restart.
     for p in [dir.join("config.json"), dir.join("Cr8.exe"), dir.join("cr8.exe"), dir.to_path_buf()] {
         if std::fs::remove_file(&p).is_err() {
@@ -297,6 +300,12 @@ fn powershell(script: &str) -> Command {
 /// Whether a file that only comes with a Windows feature is there.
 pub fn system_library_exists(name: &str) -> bool {
     Path::new(r"C:\Windows\System32").join(name).exists()
+}
+
+/// Windows Home, which does not allow containers of its own.
+pub fn is_home() -> bool {
+    let key = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
+    key.and_then(|k| k.get_value::<String, _>("EditionID")).is_ok_and(|e| e.starts_with("Core"))
 }
 
 pub fn build_number() -> u32 {
@@ -353,15 +362,16 @@ fn reserved_range(netsh: &str, port: u16) -> Option<(u16, u16)> {
 
 /// The feature is on, but Windows puts its files in place only at the next restart.
 pub fn restart_needed() -> bool {
-    !system_library_exists(r"containers\wsc.def") && RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending").is_ok()
+    !system_library_exists(if is_home() { "vmcompute.dll" } else { r"containers\wsc.def" }) && RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending").is_ok()
 }
 
 pub fn checks() -> Vec<String> {
     // InstallState 1 means enabled.
-    let out = powershell("(Get-CimInstance Win32_OptionalFeature -Filter \"Name='Containers'\").InstallState").output();
+    let feature = if is_home() { "VirtualMachinePlatform" } else { "Containers" };
+    let out = powershell(&format!("(Get-CimInstance Win32_OptionalFeature -Filter \"Name='{feature}'\").InstallState")).output();
     match out {
-        Ok(o) if String::from_utf8_lossy(&o.stdout).trim() == "1" => if restart_needed() { vec!["Restart Windows once to finish turning on its Containers feature.".into()] } else { vec![] },
-        _ => vec!["Windows' Containers feature is off. Run cr8 install, then restart Windows.".into()],
+        Ok(o) if String::from_utf8_lossy(&o.stdout).trim() == "1" => if restart_needed() { vec![format!("Restart Windows once to finish turning on its feature {feature}.")] } else { vec![] },
+        _ => vec![format!("Windows' feature {feature} is off. Run cr8 install, then restart Windows.")],
     }
 }
 
@@ -372,15 +382,23 @@ pub async fn wake() -> Res<()> {
 
 pub fn on_request() {}
 
-pub fn serving(_: &Arc<Engine>) -> Res<()> {
+pub fn serving(engine: &Arc<Engine>) -> Res<()> {
+    if is_home() {
+        tokio::spawn(crate::engine::doze(engine.clone()));
+    }
     Ok(())
 }
-pub async fn before(_: &Arc<Engine>, req: Request<Incoming>) -> Result<Response<Body>, Box<Request<Incoming>>> {
-    Err(req.into())
+/// The service in the machine is next to the data, so on Windows Home it answers all but what starts and stops it.
+pub async fn before(engine: &Arc<Engine>, req: Request<Incoming>) -> Result<Response<Body>, Box<Request<Incoming>>> {
+    if !is_home() || !engine.cfg.attach.is_empty() || req.uri().path().starts_with("/_cr8/engine/") {
+        return Err(req.into());
+    }
+    Ok(match crate::engine::machine(engine).await {
+        Ok(m) => m.handle(req).await,
+        Err(e) => crate::http::fail(hyper::StatusCode::BAD_GATEWAY, e),
+    })
 }
-pub async fn visit(talk: impl Future<Output = ()>) {
-    talk.await;
-}
+pub use crate::engine::visit;
 pub fn closing() {}
 
 #[cfg(test)]
