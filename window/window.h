@@ -880,7 +880,7 @@ private:
         QProcess p;
 #ifdef Q_OS_WIN
         p.setProgram(cr8);
-        p.setArguments({"exec", "-it", id, "cmd"});
+        p.setArguments({"shell", id});
         p.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *a) {
             a->flags |= CREATE_NEW_CONSOLE;
             a->startupInfo->dwFlags &= ~STARTF_USESTDHANDLES;
@@ -888,7 +888,7 @@ private:
         if (!p.startDetached()) warn("The shell could not open: " + p.errorString());
 #elif defined(Q_OS_MACOS)
         p.setProgram("osascript");
-        p.setArguments({"-e", "on run argv", "-e", "tell application \"Terminal\"", "-e", "activate", "-e", "do script (quoted form of item 1 of argv) & \" exec -it \" & (quoted form of item 2 of argv) & \" sh\"", "-e", "end tell", "-e", "end run", cr8, id});
+        p.setArguments({"-e", "on run argv", "-e", "tell application \"Terminal\"", "-e", "activate", "-e", "do script (quoted form of item 1 of argv) & \" shell \" & (quoted form of item 2 of argv)", "-e", "end tell", "-e", "end run", cr8, id});
         if (!p.startDetached()) warn("The shell could not open: " + p.errorString());
 #else
         const QList<QStringList> terminals{{"xdg-terminal-exec"}, {"konsole", "-e"}, {"ptyxis", "--"}, {"gnome-terminal", "--"}, {"alacritty", "-e"}, {"kitty"}, {"foot"}, {"ghostty", "-e"}, {"xfce4-terminal", "-x"}, {"xterm", "-e"}};
@@ -897,7 +897,7 @@ private:
             names << t.first();
             if (QStandardPaths::findExecutable(t.first()).isEmpty()) continue;
             p.setProgram(t.first());
-            p.setArguments(t.mid(1) + QStringList{cr8, "exec", "-it", id, "sh"});
+            p.setArguments(t.mid(1) + QStringList{cr8, "shell", id});
             if (p.startDetached()) return;
         }
         warn("None of these terminals is installed: " + names.join(", "));

@@ -1399,7 +1399,9 @@ fn strings(v: &Value) -> Vec<String> {
 }
 
 fn arguments(config: &Value) -> Vec<String> {
-    [strings(&config["Entrypoint"]), strings(&config["Cmd"])].concat()
+    // --entrypoint "" arrives as one empty word, and means: none, not even the image's.
+    let first = strings(&config["Entrypoint"]);
+    [if first == [""] { vec![] } else { first }, strings(&config["Cmd"])].concat()
 }
 
 /// Quotes one argument so that Windows programs read it back unchanged.

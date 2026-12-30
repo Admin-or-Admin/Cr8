@@ -43,6 +43,7 @@ These are problems people often report with Docker and Docker Desktop, and what 
 | Volumes cannot be renamed | `cr8 volume rename A B`, instantly |
 | Updating an image means making the container again, and there is no way back from a bad update | `cr8 upgrade NAME` keeps everything else, and goes back by itself when the new image does not run well. [How it works](#updates) |
 | Volumes have no backups of their own, and people put together scripts | `cr8 backup on FOLDER` saves them every day, deletes the oldest, and [puts one back](#backups) with one command |
+| Small images have [no shell to look around with](https://edu.chainguard.dev/chainguard/containers/videos/debugging_distroless/) | `cr8 shell NAME` opens one [beside the container](#a-shell-for-every-container), with tools |
 | A container starts slowly, and you cannot see why | `cr8 why NAME` shows where the time goes |
 | Accounts, and paid plans for larger companies | None. Cr8 is free and open source, for everyone |
 
@@ -88,6 +89,7 @@ Each has `--help`; [what they do not do](#command-line-limits) is listed below.
 | `cr8 names on` | opens containers [by name](#names-in-the-browser) in the browser, without publishing ports |
 | `cr8 logs --clear NAME` | deletes what a container has written so far; `cr8 compose logs --clear` does it for a whole project |
 | `cr8 snapshot save NAME` | keeps how a database or other volume is, to [go back to it](#snapshots) later |
+| `cr8 shell NAME` | opens a container's shell, or one [beside it](#a-shell-for-every-container) when its image has none |
 | `cr8 backup on FOLDER` | saves every volume there each day, and deletes the [oldest backups](#backups) |
 | `cr8 upgrade` | shows which containers have a newer image; `cr8 upgrade NAME` [changes over to it](#updates), and `--undo` goes back |
 | `cr8 github run REPO` | clones a repository of yours, builds it and starts it, [all at once](#your-github-repositories) |
@@ -267,6 +269,20 @@ In a terminal, with the name of a volume or of the container that uses it:
   `cr8 snapshot rm`, or "Free up space", which lists snapshots without a volume.
 - A snapshot is on the same disk as the volume, so it is no backup. For that there is `cr8 volume export`.
 - It works with Cr8's own engine on Linux and macOS, not on Windows yet. A container started with `--rm` has to be stopped by you before going back.
+
+## A shell for every container
+
+Small images often have no shell and no tools, so `cr8 exec` finds nothing to run. `cr8 shell NAME`, and the Shell button in the window, then
+open one in a second container beside it:
+
+    cr8 debug web                               # a shell with the tools of Alpine
+    cr8 debug --image nicolaka/netshoot web     # or with those of any other image
+    cr8 debug web ps                            # or one command
+
+It sees the container's processes and network, and starts in `/proc/1/root`, which is the container's own `/`. In Alpine, `apk add` gets more tools,
+if the container can reach the internet. When you leave, nothing stays behind. What you change below `/proc/1/root` is really changed.
+
+The container has to run for this. Windows containers have no such shell. `cr8 run --pid container:NAME` works too, as with Docker.
 
 ## Backups
 

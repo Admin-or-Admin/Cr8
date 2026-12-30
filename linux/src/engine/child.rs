@@ -54,6 +54,9 @@ fn work(job: RawFd, control: RawFd) -> Res<Infallible> {
         if let Some(net) = s.network {
             at(setns(net, libc::CLONE_NEWNET), "joining the container's network")?;
         }
+        if let Some(other) = s.processes {
+            at(setns(other, libc::CLONE_NEWPID), "joining the processes of the other container")?;
+        }
     }
     // It is born in its control group. Moving there afterwards makes the kernel wait for all processors.
     let mut args = [0u64; 11];

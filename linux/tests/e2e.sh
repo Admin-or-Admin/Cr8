@@ -150,6 +150,10 @@ P
   $cr8 stop aa >/dev/null; same "stop sends TERM" "$($cr8 logs aa 2>/dev/null | tr '\n' ' ')$($cr8 inspect -f '{{.State.ExitCode}}' aa)" "out bye 5"
   $cr8 start aa >/dev/null; timeout 5 $cr8 logs -f aa >follow.txt 2>/dev/null & sleep .5; $cr8 logs --clear aa; same "cleared log" "$($cr8 logs aa 2>&1 | wc -c)" 0; $cr8 stop aa >/dev/null; wait $!
   has "whoever follows it goes on" "$(tail -1 follow.txt)" bye; $cr8 start aa >/dev/null; sleep .3; $cr8 stop aa >/dev/null
+  printf 'FROM scratch\nCOPY --from=test:1 /bin/busybox /busybox\nCOPY --from=test:1 /lib/ /lib/\nCOPY --from=test:1 /etc/hostname /secret\nENTRYPOINT ["/busybox"]\nCMD ["sleep", "1000"]\n' | $cr8 build -q -t bare - >/dev/null; $cr8 run -d --name bare -u 1234 -v bare:/data bare >/dev/null; refuse "an image without a shell" $cr8 exec bare sh -c :
+  same "debug sees its processes, files and network" "$($cr8 debug --image test:1 bare sh -c 'tr "\0" " " </proc/1/cmdline; ls /proc/1/root/busybox; hostname; echo new >/proc/1/root/data/f' | tr '\n' ' ')$($cr8 run --rm -v bare:/d test:1 cat /d/f)" "/busybox sleep 1000 /proc/1/root/busybox $($cr8 inspect -f '{{.Id}}' bare | cut -c1-12) new"
+  same "and nothing stays of it" "$($cr8 ps -aq --filter label=cr8.debug=true | wc -l)" 0; same "--pid container:" "$($cr8 run --rm --pid container:bare test:1 sh -c 'ps | grep -c "[b]usybox sleep"')" 1
+  $cr8 stop -t 0 bare >/dev/null; refuse "debug needs it to run" $cr8 debug --image test:1 bare true; has "says what else there is" "$(cat out.txt)" 'cr8 logs bare'; $cr8 rm bare >/dev/null; $cr8 volume rm bare >/dev/null
   same "separate error output" "$($cr8 logs aa 2>&1 >/dev/null)" err
   $cr8 start aa >/dev/null; $cr8 kill -s KILL aa >/dev/null; $cr8 wait aa >out.txt; same "kill" "$(cat out.txt)" 137
   check "rm" $cr8 rm -f aa

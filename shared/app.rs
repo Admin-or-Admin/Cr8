@@ -63,6 +63,7 @@ const USAGE: &str = "Cr8
                           give a network another range of addresses, for example when a VPN uses the same
   cr8 names on            open containers by name: http://web.shop.localhost, without publishing ports
   cr8 snapshot            save how a volume is, like a database, and go back to it later
+  cr8 shell CONTAINER     open its shell, or one with tools beside it when it has none; cr8 debug has more options
   cr8 backup on FOLDER    save every volume there each day, and delete the oldest
   cr8 upgrade [NAME]      show which containers have a newer image, or change over to it; --undo goes back
   cr8 github              connect GitHub; `cr8 github run REPO` clones, builds and starts a repository

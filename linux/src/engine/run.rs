@@ -56,6 +56,8 @@ pub struct Setup {
     /// The namespaces to create, as clone flags.
     pub namespaces: i32,
     pub network: Option<RawFd>,
+    /// A process of another container, to be among its processes.
+    pub processes: Option<RawFd>,
     pub hostname: String,
     pub mounts: Vec<Mount>,
     /// Path here, path in the container.
@@ -96,6 +98,7 @@ pub struct Plan {
     pub setup: Setup,
     /// Kept open for as long as the container runs. None: this computer's own network.
     pub network: Option<Arc<OwnedFd>>,
+    pub processes: Option<Arc<OwnedFd>>,
     /// Control group files and what to write to them.
     pub limits: Vec<(&'static str, String)>,
 }
@@ -301,6 +304,10 @@ impl System {
         if let (Some(s), Some(net)) = (&mut setup, &self.plan.network) {
             s.network = Some(net.as_raw_fd());
             keep.push(net.as_raw_fd());
+        }
+        if let (Some(s), Some(p)) = (&mut setup, &self.plan.processes) {
+            s.processes = Some(p.as_raw_fd());
+            keep.push(p.as_raw_fd());
         }
         let copy = Spec { command_line: spec.command_line.clone(), user: spec.user.clone(), dir: spec.dir.clone(), env: spec.env.clone(), ..*spec };
         let job = Job { cgroup: self.group.clone(), sandbox: self.plan.sandbox.clone(), process: copy, setup, join: main.as_ref().map(|m| m.as_raw_fd()) };

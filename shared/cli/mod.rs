@@ -4,6 +4,7 @@ mod args;
 mod backup;
 pub mod build;
 pub mod containers;
+mod debug;
 mod detect;
 mod format;
 mod github;
@@ -90,6 +91,8 @@ pub async fn main(args: &[String]) -> Res<u8> {
         "github" => github::main(rest).await,
         "init" => detect::init(rest).await,
         "snapshot" | "snapshots" => snapshots::main(rest).await,
+        "debug" => debug::debug(rest).await,
+        "shell" => debug::shell(rest).await,
         "backup" | "backups" => backup::main(rest).await,
         "upgrade" | "upgrades" => upgrade::main(rest).await,
         "names" => system::names(rest).await,
