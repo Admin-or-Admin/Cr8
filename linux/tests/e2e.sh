@@ -148,6 +148,8 @@ P
   has "stats" "$($cr8 stats --no-stream --format '{{.MemUsage}} {{.PIDs}}' aa)" '[1-9].*iB / .* [2-9]'
   check "pause" $cr8 pause aa; refuse "exec while paused" $cr8 exec aa true; check "unpause" $cr8 unpause aa
   $cr8 stop aa >/dev/null; same "stop sends TERM" "$($cr8 logs aa 2>/dev/null | tr '\n' ' ')$($cr8 inspect -f '{{.State.ExitCode}}' aa)" "out bye 5"
+  $cr8 start aa >/dev/null; timeout 5 $cr8 logs -f aa >follow.txt 2>/dev/null & sleep .5; $cr8 logs --clear aa; same "cleared log" "$($cr8 logs aa 2>&1 | wc -c)" 0; $cr8 stop aa >/dev/null; wait $!
+  has "whoever follows it goes on" "$(tail -1 follow.txt)" bye; $cr8 start aa >/dev/null; sleep .3; $cr8 stop aa >/dev/null
   same "separate error output" "$($cr8 logs aa 2>&1 >/dev/null)" err
   $cr8 start aa >/dev/null; $cr8 kill -s KILL aa >/dev/null; $cr8 wait aa >out.txt; same "kill" "$(cat out.txt)" 137
   check "rm" $cr8 rm -f aa
@@ -402,6 +404,7 @@ Y
   refuse "networks are apart" $c exec -T own ping -c 1 -W 1 db
   same "ports" "$($c port web 80) $($c port web 82)" "0.0.0.0:7200 0.0.0.0:7202"
   has "logs" "$($c logs --no-color web)" '^web-1  \| hello world /root'
+  $c logs --clear web; same "logs of one service cleared" "$($c logs web | wc -l) $([ "$($c logs | wc -l)" -gt 0 ] && echo others)" "0 others"
   same "ls" "$($cr8 compose ls -q)" shop
   $c exec -T db sh -c 'echo stays >/nameless/f'; ids() { $c ps -q "$@" | sort | tr '\n' ' '; }
   before=$(ids); check "up again" $c up -d; same "nothing changes without a reason" "$(ids)" "$before"

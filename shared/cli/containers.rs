@@ -855,10 +855,17 @@ pub fn moment(s: &str) -> Res<String> {
 }
 
 pub async fn logs(args: &[String]) -> Res<u8> {
-    let a = args::read("logs", args, &["f,follow", "t,timestamps", "n,tail=", ",since=", ",until=", ",details"], true)?;
+    let a = args::read("logs", args, &["f,follow", "t,timestamps", "n,tail=", ",since=", ",until=", ",details", ",clear"], true)?;
     let [id] = &a.rest[..] else { return Err("which container?".into()) };
+    if a.on("clear") {
+        return clear_logs(id).await.map(|()| 0);
+    }
     let query = format!("follow={}&timestamps={}&tail={}&since={}&until={}", a.on("follow") as u8, a.on("timestamps") as u8, enc(a.get("tail").unwrap_or("all")), moment(&a.text("since"))?, moment(&a.text("until"))?);
     read_logs(id, &query, show).await.map(|()| 0)
+}
+
+pub async fn clear_logs(id: &str) -> Res<()> {
+    call(Method::DELETE, &format!("/containers/{}/logs", enc(id)), empty()).await.map(drop)
 }
 
 /// Passes a container's output on, piece by piece.

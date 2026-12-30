@@ -82,9 +82,6 @@ public:
     }
     void look(View v) {
         view = v;
-        segments[v]->setChecked(true);
-        views->setCurrentIndex(v);
-        logTools->setVisible(v == Log);
         showDetails(true);
     }
 
@@ -196,6 +193,10 @@ private:
     ShareBar *shares;
     QAction *startAction, *stopAction, *restartAction, *deleteAction, *shellAction, *browseAction, *editAction, *reloadAction;
     QPointer<QNetworkReply> events, logStream;
+    QHash<QString, QPointer<QNetworkReply>> logStreams; // for a whole project, by container
+    LogMerge logMerge;
+    QTimer logTimer;
+    QSet<QString> logQuiet; // those that have not answered yet
     QHash<QString, QJsonObject> known; // containers by id
     QHash<QString, QString> busy;      // what is being done to a container
     QHash<QString, QVariantList> history; // recent processor use, for the little graphs
@@ -265,7 +266,7 @@ private:
         req.setAttribute(QNetworkRequest::FullLocalServerNameAttribute, qEnvironmentVariable("CR8_SOCKET", fallback));
         req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
         QHttp1Configuration many; // the log and the events each hold a connection for as long as they are open
-        many.setNumberOfConnectionsPerHost(32);
+        many.setNumberOfConnectionsPerHost(100);
         req.setHttp1Configuration(many);
         auto *r = net.sendCustomRequest(req, method, body);
         connect(r, &QNetworkReply::finished, r, &QObject::deleteLater);
@@ -1224,7 +1225,7 @@ private:
         const auto n = up.size() + down.size();
         editAction->setEnabled(ownEngine && n == 1);
         const auto items = containers->selectedItems();
-        bulk->setVisible(n > 1 || (n == 1 && items.first()->childCount()));
+        bulk->setVisible(items.size() > 1); // for one, the panel below has the same
         countContainers();
     }
 
@@ -1403,6 +1404,11 @@ private:
             good("Copied the log");
         });
         tools->addWidget(copy);
+        auto *clear = new Button(Button::Ghost, "trash", {}, "Clear log…");
+        connect(clear, &QPushButton::clicked, this, [this] { clearLog(); });
+        tools->addWidget(clear);
+        logTimer.setSingleShot(true);
+        connect(&logTimer, &QTimer::timeout, this, [this] { writeMerged(); });
         tabs->addWidget(logTools);
         all->addWidget(bar);
 
@@ -1468,14 +1474,27 @@ private:
     void showDetails(bool reload = false) {
         const auto items = containers->selectedItems();
         QString id = items.size() == 1 ? static_cast<Row *>(items.first())->id() : QString();
-        if (!known.contains(id)) id.clear();
+        const QString project = items.size() == 1 && items.first()->childCount() ? items.first()->text(0) : QString();
+        if (!project.isEmpty()) id = "project " + project;
+        else if (!known.contains(id)) id.clear();
+        if (id == shown && !reload && !project.isEmpty()) return followProject();
         if (id == shown && !reload && (logStream || id.isEmpty() || view != Log)) return;
         if (id == shown && !reload && !isUp(known[id])) return; // a stopped container's log has ended
         if (id != shown) finder->clear();
         shown = id;
         details->setVisible(!id.isEmpty());
-        showLog(view == Log ? id : QString());
+        // A project only has a log: the ones of its containers together.
+        const View now = project.isEmpty() ? view : Log;
+        for (int i : {Startup, Settings}) segments[i]->setVisible(project.isEmpty());
+        segments[now]->setChecked(true);
+        views->setCurrentIndex(now);
+        logTools->setVisible(now == Log);
+        showLog(now == Log && project.isEmpty() ? id : QString());
         if (id.isEmpty()) return;
+        if (!project.isEmpty()) {
+            log->setPlaceholderText("These containers have not written anything yet.");
+            return followProject();
+        }
         dressDetails();
         containers->scrollToItem(rows[id]);
         const auto place = [=, this](QWidget *where, QWidget *what) {
@@ -1490,13 +1509,115 @@ private:
         }
     }
 
-    void showLog(const QString &id) {
-        if (logStream) {
-            logStream->disconnect(this);
-            logStream->abort();
+    // The containers the open log is about: one, or all of a project.
+    QList<QJsonObject> shownContainers() const {
+        QList<QJsonObject> out;
+        for (const auto &c : std::as_const(known)) if (c["Id"] == shown || (!projectOf(c).isEmpty() && "project " + projectOf(c) == shown)) out << c;
+        return out;
+    }
+
+    void closeLog() {
+        for (const auto &r : QList<QPointer<QNetworkReply>>{logStream} + logStreams.values()) {
+            if (!r) continue;
+            r->disconnect(this);
+            r->abort();
         }
         logStream = nullptr;
+        logStreams.clear();
+        logMerge.clear();
+        logQuiet.clear();
+        logColors->names = 0;
+        logTimer.stop();
         log->clear();
+    }
+
+    void addToLog(const std::function<void(QTextCursor &)> &write) {
+        auto *bar = log->verticalScrollBar();
+        const bool atEnd = bar->value() == bar->maximum();
+        QTextCursor end(log->document());
+        end.movePosition(QTextCursor::End);
+        end.beginEditBlock();
+        write(end);
+        end.endEditBlock();
+        if (atEnd) bar->setValue(bar->maximum());
+    }
+
+    // Reads the logs of the containers that are not read yet: at first all of them, later those that came or started again.
+    void followProject() {
+        const auto list = shownContainers();
+        if (list.isEmpty() || asleep) return;
+        const auto up = std::count_if(list.begin(), list.end(), [](const auto &c) { return isUp(c); });
+        detailName->setText(projectOf(list.first()));
+        detailState->setText(QString("%1 of %2 running").arg(up).arg(list.size()));
+        detailState->setStyleSheet("color: " + Colors::now().of(!up ? Tone::Plain : up == list.size() ? Tone::Good : Tone::Wait).name());
+        detailState->setToolTip({});
+        for (const auto &c : list) {
+            const QString id = c["Id"].toString();
+            if (logStreams.contains(id) && (logStreams[id] || !isUp(c))) continue;
+            const QString last = logMerge.last(id);
+            logMerge.again(id);
+            // Whole seconds are enough: the lines that were already there are left out.
+            const QString from = last.isEmpty() ? "tail=500" : "since=" + QString::number(QDateTime::fromString(last.first(19) + 'Z', Qt::ISODate).toSecsSinceEpoch());
+            auto *r = send("GET", "/containers/" + id + "/logs?stdout=1&stderr=1&follow=1&timestamps=1&" + from);
+            logStreams[id] = r;
+            auto reader = std::make_shared<std::optional<LogReader>>();
+            const auto read = [=, this] {
+                // Without a terminal, the engine marks which output a line came from.
+                if (!*reader) reader->emplace(!r->header(QNetworkRequest::ContentTypeHeader).toString().contains("multiplexed"));
+                logMerge.add(id, (*reader)->read(r->readAll()));
+                if (!logTimer.isActive()) logTimer.start(150);
+            };
+            connect(r, &QNetworkReply::readyRead, this, read);
+            // Older lines of one that answers late would end up below newer ones, so the first time all are waited for.
+            logQuiet << id;
+            logTimer.start(1500);
+            const auto answered = [=, this] { if (logQuiet.remove(id) && logQuiet.isEmpty()) logTimer.start(150); };
+            connect(r, &QNetworkReply::metaDataChanged, this, answered);
+            connect(r, &QNetworkReply::finished, this, answered);
+        }
+    }
+
+    // Lines are collected for a moment, so those of different containers can be put in order.
+    void writeMerged() {
+        QHash<QString, std::pair<QString, QColor>> names;
+        qsizetype wide = 0;
+        QMap<QString, QString> sorted; // so every container keeps its colour
+        for (const auto &c : shownContainers()) {
+            const QString service = c["Labels"]["com.docker.compose.service"].toString(), number = c["Labels"]["com.docker.compose.container-number"].toString();
+            const QString name = service.isEmpty() ? nameOf(c) : number.isEmpty() || number == "1" ? service : service + ' ' + number;
+            sorted[name + c["Id"].toString()] = c["Id"].toString();
+            names[c["Id"].toString()].first = name;
+            wide = qMax(wide, name.size());
+        }
+        const bool dark = Colors::now().surface.lightness() < 128;
+        int n = 0;
+        for (const auto &id : std::as_const(sorted)) names[id].second = QColor::fromHsv((200 + 67 * n++) % 360, dark ? 110 : 220, dark ? 235 : 140);
+        const auto lines = logMerge.take();
+        logColors->names = int(wide) + 2;
+        addToLog([&](QTextCursor &to) {
+            for (const auto &l : lines) {
+                const auto [name, color] = names.value(l.from);
+                QTextCharFormat colored;
+                colored.setForeground(color);
+                to.insertText(name.leftJustified(wide + 2), colored);
+                to.insertText(l.text + '\n', QTextCharFormat());
+            }
+        });
+    }
+
+    void clearLog() {
+        const auto list = shownContainers();
+        if (list.isEmpty()) return;
+        const QString who = shown.startsWith("project ") ? "all containers of " + projectOf(list.first()) : nameOf(list.first());
+        if (!sure("Clear the log?", "What " + who + (shown.startsWith("project ") ? " have" : " has") + " written so far is deleted for good. New lines appear as usual.", "Clear log")) return;
+        QList<Call> calls;
+        for (const auto &c : list) calls << Call{"DELETE", "/containers/" + c["Id"].toString() + "/logs", {}};
+        act(calls, "Cleared the log");
+        log->clear();
+    }
+
+    void showLog(const QString &id) {
+        closeLog();
         if (id.isEmpty()) return;
         log->setPlaceholderText("This container has not written anything yet.");
         get("/containers/" + id + "/json", [=, this](const QJsonDocument &d) {
@@ -1504,12 +1625,8 @@ private:
             auto reader = std::make_shared<LogReader>(d["Config"]["Tty"].toBool());
             logStream = send("GET", "/containers/" + id + "/logs?stdout=1&stderr=1&follow=1&tail=1000");
             connect(logStream, &QNetworkReply::readyRead, this, [=, this] {
-                auto *bar = log->verticalScrollBar();
-                const bool atEnd = bar->value() == bar->maximum();
-                QTextCursor end(log->document());
-                end.movePosition(QTextCursor::End);
-                end.insertText(reader->read(logStream->readAll()));
-                if (atEnd) bar->setValue(bar->maximum());
+                const QString more = reader->read(logStream->readAll());
+                addToLog([&](QTextCursor &to) { to.insertText(more); });
             });
         }, [this](const QString &e, int) { log->setPlaceholderText(e); });
     }

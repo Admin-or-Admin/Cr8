@@ -216,6 +216,46 @@ private:
     QStringDecoder decode{QStringDecoder::Utf8};
 };
 
+// The logs of several containers as one. Every line comes with its time in front, always equally long.
+class LogMerge {
+public:
+    struct Line {
+        QString time, from, text;
+    };
+    void add(const QString &from, const QString &more) {
+        auto &s = sources[from];
+        s.part += more;
+        for (qsizetype end; (end = s.part.indexOf('\n')) >= 0; s.part.remove(0, end + 1)) {
+            const auto line = QStringView(s.part).first(end);
+            const auto gap = line.indexOf(' ');
+            const QString time = line.first(qMax<qsizetype>(gap, 0)).toString();
+            // After a restart the log is asked for again, from about where it ended.
+            if (time <= s.old) continue;
+            s.last = qMax(s.last, time);
+            waiting << Line{time, from, line.sliced(gap + 1).toString()};
+        }
+    }
+    // The connection ended. What was already seen does not come again with the next one.
+    void again(const QString &from) {
+        auto &s = sources[from];
+        s.part.clear();
+        s.old = s.last;
+    }
+    QString last(const QString &from) const { return sources.value(from).last; }
+    QList<Line> take() {
+        std::stable_sort(waiting.begin(), waiting.end(), [](const Line &a, const Line &b) { return a.time < b.time; });
+        return std::exchange(waiting, {});
+    }
+    void clear() { sources.clear(), waiting.clear(); }
+
+private:
+    struct Source {
+        QString part, last, old;
+    };
+    QHash<QString, Source> sources;
+    QList<Line> waiting;
+};
+
 // Processor use in percent, where 100 is one full processor.
 inline double cpuPercent(const QJsonObject &s) {
     const auto now = s["cpu_stats"], before = s["precpu_stats"];

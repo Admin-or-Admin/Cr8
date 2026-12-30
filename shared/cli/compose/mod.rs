@@ -26,7 +26,7 @@ const USAGE: &str = "Usage: cr8 compose [-f FILE] [-p NAME] [--profile NAME] [--
 
   up [-d] [--build]       make and start everything the file describes
   down [-v]               stop and delete it again; -v also deletes its volumes
-  ps, logs [-f], top, stats, port, images, volumes, config, ls, version
+  ps, logs [-f] [--clear], top, stats, port, images, volumes, config, ls, version
   watch [-d] [--every 2s] hot reload: when a file changes, build and swap in the background
   build, pull, push       images only
   create, start, stop, restart, kill, pause, unpause, rm, scale, wait
@@ -566,9 +566,15 @@ async fn ps(wish: &Wish, args: &[String]) -> Res<u8> {
 }
 
 async fn logs(wish: &Wish, args: &[String]) -> Res<u8> {
-    let a = args::read("compose logs", args, &["f,follow", "n,tail=", "t,timestamps", ",since=", ",until=", ",no-color", ",no-log-prefix", ",index="], true)?;
+    let a = args::read("compose logs", args, &["f,follow", "n,tail=", "t,timestamps", ",since=", ",until=", ",no-color", ",no-log-prefix", ",index=", ",clear"], true)?;
     let p = load(wish, false)?;
     let list: Vec<Value> = some(&p, &a.rest, false).await?.into_iter().filter(|c| a.get("index").is_none_or(|i| label(c, NUMBER) == i)).collect();
+    if a.on("clear") {
+        for c in &list {
+            containers::clear_logs(&text(&c["Id"])).await?;
+        }
+        return Ok(0);
+    }
     let names: Vec<String> = list.iter().map(|c| short_name(&p.name, &name_of(c))).collect();
     let look = Look { color: !a.on("no-color") && std::io::stdout().is_terminal(), prefix: !a.on("no-log-prefix"), wide: names.iter().map(String::len).max().unwrap_or(0) };
     let query = format!("follow={}&timestamps={}&tail={}&since={}&until={}", a.on("follow") as u8, a.on("timestamps") as u8, enc(a.get("tail").unwrap_or("all")), containers::moment(&a.text("since"))?, containers::moment(&a.text("until"))?);

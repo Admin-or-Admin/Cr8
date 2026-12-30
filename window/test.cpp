@@ -28,6 +28,7 @@ public:
     QJsonDocument edited, changed;
     QStringList snapped{""};
     QStringList asked; // what was done to networks
+    QStringList cleared; // logs
     QString named; // how names were turned on
     double said = 0; // what went between the containers
     FakeService() {
@@ -92,6 +93,7 @@ private:
             return object({{"On", on}, {"Port", 8000}, {"Problem", ""}, {"Containers", QJsonArray{one("1", "shop-web", {"web.shop.localhost", "shop-web.localhost"}, 3000), one("2", "grafana", {"grafana.localhost"}, 3000), one("3", "worker", {"worker.localhost"}, 0)}}});
         }
         if (path.endsWith("/edit")) return edited = QJsonDocument::fromJson(sent), object({});
+        if (method == "DELETE" && path.endsWith("/logs")) return cleared << path, object({});
         if (method != "GET") return object({{"message", "the sample service cannot do that"}}, 500);
         if (path == "/containers/json") return list({container("shop-web", "shop/frontend:2.4", "running", "Up 2 hours (healthy)", 3000, "shop"), container("shop-api", "shop/api:2.4", "running", "Up 2 hours (unhealthy)", 8080, "shop"),
             container("shop-db", "postgres:17-alpine", "running", "Up 2 hours (healthy)", 5432, "shop", "shop_pgdata"), container("shop-worker", "shop/api:2.4", "exited", "Exited (1) 4 minutes ago", 0, "shop"),
@@ -147,6 +149,15 @@ int main(int argc, char **argv) {
     check(ways("Active Routes:\r\nNetwork Destination        Netmask          Gateway       Interface  Metric\r\n          0.0.0.0          0.0.0.0      192.168.1.1     192.168.1.20     25\r\n       172.31.0.0      255.255.0.0         On-link       172.31.0.9    281\r\n") == "172.31.0.0/16 172.31.0.9", "routes of Windows");
     check(freeRange({range("10.210.0.0/23")}) == "10.210.2.0/24" && freeRange({range("10.0.0.0/8")}) == "172.31.0.0/24" && freeRange({range("0.0.0.0/0")}).isEmpty(), "the first free range");
     check(listenersIn("  sl  local_address rem_address   st\n   0: 0100007F:0BB8 00000000:0000 0A 0\n   1: 00000000:1F90 00000000:0000 0A 0\n   2: 0B00007F:9C40 00000000:0000 0A 0\n   3: 0200D20A:0050 0300D20A:9C41 01 0\n   0: 00000000000000000000000001000000:1538 00000000000000000000000000000000:0000 0A 0\n   1: 00000000000000000000000000000000:0050 00000000000000000000000000000000:0000 0A 0\n   2: 0000000000000000FFFF00000100007F:0051 00000000000000000000000000000000:0000 0A 0\n") == QMap<int, bool>{{3000, false}, {8080, true}, {5432, false}, {80, true}, {81, false}}, "what listens in a container, and for whom");
+    LogMerge merge;
+    merge.add("a", "2026-01-01T00:00:01Z one\n2026-01-01T00:00:03Z thr");
+    merge.add("b", "2026-01-01T00:00:02Z two\n");
+    merge.add("a", "ee\n");
+    const auto told = [&] { QString all; for (const auto &l : merge.take()) all += l.from + ':' + l.text + ' '; return all; };
+    check(told() == "a:one b:two a:three ", "puts the lines of several logs in order");
+    merge.again("a");
+    merge.add("a", "2026-01-01T00:00:03Z three\n2026-01-01T00:00:04Z four\n");
+    check(told() == "a:four ", "shows no line twice after a restart");
     LogReader log(false);
     const QByteArray raw("\x01\0\0\0\0\0\0\x03h\xc3\xa9\x02\0\0\0\0\0\0\x07\x1b[1mok\n", 26);
     QString text;
@@ -248,6 +259,22 @@ int main(int argc, char **argv) {
     check(waitFor([&] { return w.log->toPlainText().contains(real ? "hello from web" : "listening on 3000"); }), "shows the log");
     check(waitFor([&] { auto *i = find(w.containers, "web"); return i && i->text(5).endsWith("B"); }), "shows memory use");
     shot("containers");
+    if (!real) {
+        w.containers->clearSelection();
+        find(w.containers, "shop")->setSelected(true);
+        check(waitFor([&] { return w.log->toPlainText().count("listening on 3000") == 4; }), "shows the logs of a whole project");
+        const QStringList lines = w.log->toPlainText().split('\n', Qt::SkipEmptyParts);
+        bool sorted = lines.size() == 16;
+        for (int i = 0; i < 16 && sorted; i++) sorted = lines[i].contains(QStringList{"starting", "WARN", "listening", "ERROR"}[i / 4]);
+        check(sorted && w.log->toPlainText().contains("api     starting") && w.log->toPlainText().contains("worker  ERROR"), "in the order things happened, each with its container");
+        shot("project-log");
+        confirm("Clear log");
+        for (auto *b : w.findChildren<QPushButton *>()) if (b->toolTip() == "Clear log…") b->click();
+        check(waitFor([&] { return service.cleared.size() == 4; }) && w.log->toPlainText().isEmpty(), "clears a log after asking");
+        w.containers->clearSelection();
+        find(w.containers, "web")->setSelected(true);
+        check(waitFor([&] { return w.log->toPlainText().startsWith("2026-12-28T10:02:11Z starting"); }), "goes back to the log of one container");
+    }
     w.look(Window::Startup);
     check(waitFor([&] { return says(w.startup, "started"); }), "explains the start");
     shot("startup");

@@ -27,6 +27,7 @@ These are problems people often report with Docker and Docker Desktop, and what 
 | [The disk fills up](https://forums.docker.com/t/docker-eating-up-space-like-crazy/145537), and it is hard to find out what may go | `cr8 clean`, or "Free up space" in the window, shows everything with its size and when it was last used, and asks before it deletes. It never picks volumes by itself |
 | On a Mac, [deleting images does not make the disk file smaller](https://dev.to/nixeton/docker-ate-your-disk-reclaiming-20-50gb-on-macos-4k86) | Space goes back to the Mac after you delete something. A new disk takes 10 MB, not 2.1 GB |
 | Leftovers of builds and endless logs pile up | Build leftovers go after a week without use. Hot reload deletes the version before. Logs stop at about 20 MB per container |
+| [Logs cannot be cleared](https://github.com/moby/moby/issues/27414) without looking for a file as root | `cr8 logs --clear NAME`, or the bin beside the log in the window |
 | Everything sits on the system drive | You choose where images, volumes and temporary files go, [also later on a Mac](#where-things-are-kept-macos) |
 | It needs a lot of memory, even when idle | The idle engine takes 3 MB on Linux. On a Mac, the Linux machine stops after a minute with nothing to do, and then about 10 MB are left |
 | It starts slowly | On a Mac the engine is ready in 0.37 s instead of 12.4 s, and a container runs in 15 ms instead of 140 ms. On Linux a container starts in 38 ms instead of 333 ms |
@@ -83,6 +84,7 @@ Each has `--help`; [what they do not do](#command-line-limits) is listed below.
 | `cr8 volume rename A B` | renames a volume, instantly |
 | `cr8 network move NAME` | gives a network [other addresses](#networks), for example when a VPN uses the same |
 | `cr8 names on` | opens containers [by name](#names-in-the-browser) in the browser, without publishing ports |
+| `cr8 logs --clear NAME` | deletes what a container has written so far; `cr8 compose logs --clear` does it for a whole project |
 | `cr8 snapshot save NAME` | keeps how a database or other volume is, to [go back to it](#snapshots) later |
 | `cr8 github run REPO` | clones a repository of yours, builds it and starts it, [all at once](#your-github-repositories) |
 | `cr8 init` | writes a Dockerfile and a compose file for a project that has [none](#without-a-dockerfile) |
@@ -91,6 +93,9 @@ Each has `--help`; [what they do not do](#command-line-limits) is listed below.
 
 When you run an image from the window, **Parameters** takes the same options as `cr8 run`, such as `-it --memory 512m`, and the button beside it
 explains them all. **Command** is what the container runs when it starts, instead of the image's own command.
+
+Select a project in the window to read the logs of all its containers as one, in the order things happened. The search field finds a word in all
+of them, and the bin beside it clears the log.
 
 To see what is in a volume, open Volumes in the window and press the folder in its row. You can look at text files there, and save a copy of any file.
 Nothing can be changed there. When Cr8 controls another engine on a Mac, a large folder takes a while, because that engine hands out all of it.

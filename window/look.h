@@ -869,14 +869,16 @@ public:
         wanted = text;
         rehighlight();
     }
+    int names = 0; // how much of every line is the container's name, which has a colour of its own
 
 protected:
     void highlightBlock(const QString &line) override {
         static const QRegularExpression time(R"(^\[?\d{4}[-/]\d\d[-/]\d\d[T ]\d\d:\d\d:\d\d\S*)"), bad(R"(\b(error|fatal|panic|exception|critical|emerg)\b)", QRegularExpression::CaseInsensitiveOption), warn(R"(\b(warn|warning)\b)", QRegularExpression::CaseInsensitiveOption);
         const auto c = Colors::now();
-        if (line.contains(bad)) setFormat(0, line.size(), c.red);
-        else if (line.contains(warn)) setFormat(0, line.size(), c.amber);
-        setFormat(0, time.match(line).capturedLength(), c.dim);
+        const QString said = line.mid(names);
+        if (said.contains(bad)) setFormat(names, said.size(), c.red);
+        else if (said.contains(warn)) setFormat(names, said.size(), c.amber);
+        setFormat(names, time.match(said).capturedLength(), c.dim);
         if (wanted.isEmpty()) return;
         QTextCharFormat mark;
         mark.setBackground(QColor(0xffd75e));

@@ -360,6 +360,7 @@ impl Native {
         }
         match (req.method().as_str(), rest) {
             ("POST", ["start"]) => self.start(&c).await.and_then(|()| done()),
+            ("DELETE", ["logs"]) => blocking(move || c.log.clear()).await.map_err(Into::into).and_then(|()| done()),
             ("POST", ["stop"]) => {
                 let t = seconds(&q("t"), &c);
                 self.stop(&c, t).await.and_then(|()| done())
