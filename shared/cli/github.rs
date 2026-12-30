@@ -14,6 +14,7 @@ const USAGE: &str = "Usage: cr8 github COMMAND
                           If you have it already, get what is new and start it again
   clone REPO [--to DIR]   only clone it
   folder [DIR]            show or choose the folder that repositories are cloned into
+  report                  open an issue about Cr8 itself; reads its title, body and labels as JSON from the input
   status, logout
 
   Without a compose file or a Dockerfile, Cr8 looks at the code and writes what is missing, but not into the repository.
@@ -34,6 +35,7 @@ pub async fn main(args: &[String]) -> Res<u8> {
         "clone" => get_it(rest, false).await,
         "run" => get_it(rest, true).await,
         "folder" => folder(rest),
+        "report" => report(rest),
         _ => {
             say(USAGE);
             Ok(if ["help", "-h", "--help"].contains(&name) { 0 } else { 1 })
@@ -114,7 +116,7 @@ fn curl(url: &str, headers: &[String], body: &str) -> Res<Value> {
     let (body, code) = all.rsplit_once('\n').unwrap_or(("", &all));
     let answer: Value = serde_json::from_str(body).unwrap_or_default();
     match code {
-        "200" => Ok(answer),
+        "200" | "201" => Ok(answer),
         "401" => Err("GitHub does not accept this login, or no longer. Run: cr8 github login".into()),
         _ => Err(format!("GitHub answered {code}: {}", answer["message"].as_str().unwrap_or("no reason given")).into()),
     }
@@ -248,13 +250,29 @@ fn status(args: &[String]) -> Res<u8> {
     if a.get("format") == Some("json") {
         // What the window needs to know before it asks how to connect.
         let places: serde_json::Map<String, Value> = v["places"].as_object().into_iter().flatten().filter(|p| is_there(p.1)).map(|(k, p)| (k.clone(), p.clone())).collect();
-        say(&json!({ "user": user, "folder": v["folder"], "places": places, "browser": !app().is_empty(), "gh": user.is_none() && gh().is_some(), "newToken": new_token() }).to_string());
+        say(&json!({ "user": user, "folder": v["folder"], "places": places, "browser": !app().is_empty(), "gh": user.is_none() && gh().is_some(), "newToken": new_token(), "version": env!("CARGO_PKG_VERSION") }).to_string());
         return Ok(0);
     }
     say(&match user {
         Some(u) => format!("Connected to GitHub as {u}.\nRepositories go into: {}", v["folder"].as_str().unwrap_or("not chosen yet")),
         None => "GitHub is not connected. Run: cr8 github login".into(),
     });
+    Ok(0)
+}
+
+/// Opens an issue about Cr8 in the user's own name, and prints its address.
+fn report(args: &[String]) -> Res<u8> {
+    no_more(&args::read("github report", args, &[], true)?, 0)?;
+    if site() != "https://github.com" {
+        return Err("Cr8 is on github.com, and you are connected to another GitHub".into());
+    }
+    let token = token()?;
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input)?;
+    let v: Value = serde_json::from_str(&input)?;
+    let issue = json!({ "title": v["title"], "body": v["body"], "labels": v["labels"] });
+    let made = curl("https://api.github.com/repos/Admin-or-Admin/Cr8/issues", &["Content-Type: application/json".into(), format!("Authorization: Bearer {token}")], &issue.to_string())?;
+    say(made["html_url"].as_str().ok_or("GitHub's answer cannot be read")?);
     Ok(0)
 }
 

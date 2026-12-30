@@ -1,0 +1,15 @@
+name: Feedback
+description: What you think of Cr8, good or bad
+labels: [feedback]
+body:
+  - type: textarea
+    id: text
+    attributes:
+      label: What do you want to tell us?
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Versions
+      description: Of your system, and of Cr8

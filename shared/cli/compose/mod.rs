@@ -424,23 +424,31 @@ async fn start(wish: &Wish, args: &[String]) -> Res<u8> {
         return Err("there are no containers yet. Make them with: cr8 compose up -d".into());
     }
     let screen = Shown::new();
-    for level in levels(all) {
-        for c in &level {
-            // Only what is part of this start has to be waited for.
+    // Each as soon as what it needs is ready. In a circle, nobody waits for those that come with or after them.
+    let all: Vec<(usize, Value, tokio::sync::watch::Sender<bool>)> = levels(all).into_iter().enumerate().flat_map(|(n, l)| l.into_iter().map(move |c| (n, c, tokio::sync::watch::channel(false).0))).collect();
+    let (p, screen, everyone) = (&p, &screen, &all);
+    for r in together(everyone.iter().map(|(level, c, done)| async move {
+        let work = async {
             for need in label(c, NEEDS).split(',') {
                 let mut parts = need.split(':');
                 if let (Some(n), Some(condition)) = (parts.next().filter(|n| !n.is_empty()), parts.next()) {
-                    wait_for(&p.name, n, condition, Some(&screen)).await?;
+                    for (_, _, other) in everyone.iter().filter(|o| o.0 < *level && label(&o.1, SERVICE) == n) {
+                        let _ = other.subscribe().wait_for(|d| *d).await;
+                    }
+                    wait_for(&p.name, n, condition, Some(screen)).await?;
                 }
             }
-        }
-        for r in together(level.iter().filter(|c| c["State"] != "running").map(|c| async {
-            post(&format!("/containers/{}/start", text(&c["Id"])), Value::Null).await?;
-            screen.set(&format!("Container {}", name_of(c)), "Started");
+            if c["State"] != "running" {
+                post(&format!("/containers/{}/start", text(&c["Id"])), Value::Null).await?;
+                screen.set(&format!("Container {}", name_of(c)), "Started");
+            }
             Res::Ok(())
-        })).await {
-            r?;
-        }
+        };
+        let result = work.await;
+        done.send_replace(true);
+        result
+    })).await {
+        r?;
     }
     if a.on("wait") {
         let names: Vec<String> = some(&p, &a.rest, false).await?.iter().map(|c| label(c, SERVICE)).collect();

@@ -157,7 +157,10 @@ pub async fn handle(engine: &Arc<Engine>, req: Request<Incoming>) -> Response<Bo
             let _ = req.into_body().collect().await;
             let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
             let field = |name: &str| text.lines().find_map(|l| l.strip_prefix(name)?.split_whitespace().nth(1)?.parse::<u64>().ok()).unwrap_or(0) * 1024;
-            reply(&json!({ "total": field("MemTotal"), "available": field("MemAvailable") }))
+            // Files that are in use count as used, or programs would have to read themselves from the disk again and again.
+            let available = field("MemAvailable").saturating_sub(field("Active(file)"));
+            let reread = std::fs::read_to_string("/proc/vmstat").unwrap_or_default().lines().find_map(|l| l.strip_prefix("workingset_refault_file ")?.parse::<u64>().ok()).unwrap_or(0);
+            reply(&json!({ "total": field("MemTotal"), "available": available, "reread": reread * 4096 }))
         }
         // Gives deleted data back to the Mac.
         "/_vm/trim" => match {

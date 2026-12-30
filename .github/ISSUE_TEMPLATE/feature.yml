@@ -16,7 +16,6 @@ body:
     id: system
     attributes:
       label: For which systems?
-      multiple: true
-      options: [Linux, Windows, macOS]
+      options: [All, Linux, Windows, macOS]
     validations:
       required: true

@@ -1,7 +1,7 @@
 // The Cr8 window. It talks to the Cr8 service over its local socket or pipe.
 // Names and logs come from containers we do not trust, so they are only ever shown as plain text.
 #pragma once
-#include "look.h"
+#include "map.h"
 #include <QtNetwork>
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
@@ -11,7 +11,7 @@ inline QString enc(const QString &s) { return QString::fromLatin1(QUrl::toPercen
 
 class Window : public QMainWindow {
 public:
-    enum Page { Containers, Reload, Images, Volumes, Clean, GitHub, Offline };
+    enum Page { Containers, Reload, Images, Volumes, Clean, GitHub, Community, Offline };
     enum View { Log, Startup, Settings };
 
     Window() {
@@ -32,6 +32,7 @@ public:
         pages->addWidget(volumesPage());
         pages->addWidget(cleanPage());
         pages->addWidget(gitPage());
+        pages->addWidget(communityPage());
         auto *wake = new Button(Button::Primary, "play", "Start the engine");
         connect(wake, &QPushButton::clicked, this, [this] {
             toast->say("Starting the engine", Tone::Plain, 0);
@@ -50,6 +51,7 @@ public:
         shortcuts();
         dress();
 
+        showMap(QSettings().value("mapped").toString());
         soon.setSingleShot(true);
         connect(&soon, &QTimer::timeout, this, [this] { refresh(); });
         again.setSingleShot(true);
@@ -74,7 +76,7 @@ public:
         if (pages->currentIndex() != Offline) pages->setCurrentIndex(p);
         if (p == Clean) refresh();
         if (p == Reload) askReload();
-        if (p == GitHub) askGit();
+        if (p == GitHub || p == Community) askGit();
     }
     void look(View v) {
         view = v;
@@ -92,6 +94,7 @@ public:
     // The same for what takes long: gives it an input, hears every line at once, and returns how to stop it.
     using Line = std::function<void(const QString &)>;
     std::function<std::function<void()>(const QStringList &, const QByteArray &, Line, Ran)> streamer = [this](const QStringList &args, const QByteArray &input, Line line, Ran done) { return stream(args, input, line, done); };
+    std::function<void(const QUrl &)> openLink = [](const QUrl &link) { QDesktopServices::openUrl(link); };
     std::function<QString()> pickFolder = [this] { return QFileDialog::getExistingDirectory(this, "Choose the folder that your repositories go into", QDir::homePath()); };
 
 protected:
@@ -149,13 +152,38 @@ private:
     };
 
     QNetworkAccessManager net;
-    QTimer soon, again, usageTimer;
+    QTimer soon, again, usageTimer, trafficTimer;
+    Map *map;
+    Button *mapButton;
+    QString mapped; // the project whose map is there instead of the list
+
+    // What people can tell us. Each kind has the questions of its template in .github/ISSUE_TEMPLATE.
+    struct Answer {
+        QString id, question;
+        bool needed;
+        QWidget *field;
+        QString text() const {
+            if (auto *c = qobject_cast<QComboBox *>(field)) return c->currentText();
+            if (auto *l = qobject_cast<QLineEdit *>(field)) return l->text().trimmed();
+            return static_cast<QPlainTextEdit *>(field)->toPlainText().trimmed();
+        }
+    };
+    struct Letter {
+        QString file, label;
+        QLineEdit *title;
+        QList<Answer> answers;
+    };
+    QList<Letter> letters;
+    QStackedWidget *letterPages;
+    Button *letterSend, *letterSeen;
+    QLabel *letterHow;
+    QString letterUrl;
     Toast *toast;
-    QStackedWidget *pages, *views, *shelves[6]; // each page shows its list, or a word about why it is empty
+    QStackedWidget *pages, *views, *shelves[7]; // each page shows its list, or a word about why it is empty
     Empty *offline, *noMatch, *gitLink, *gitWait;
-    Button *nav[6], *gitToken, *gitCancel, *gitFolder, *segments[3], *cleanButton, *newest, *detailStart, *detailStop;
-    QLabel *subtitle[6], *engine, *detailName, *detailState, *found;
-    QLineEdit *filters[6] = {}, *finder;
+    Button *nav[7], *gitToken, *gitCancel, *gitFolder, *segments[3], *cleanButton, *newest, *detailStart, *detailStop;
+    QLabel *subtitle[7], *engine, *detailName, *detailState, *found;
+    QLineEdit *filters[7] = {}, *finder;
     QWidget *details, *bulk, *logTools, *gitTools;
     QSplitter *split;
     LogColors *logColors;
@@ -187,7 +215,7 @@ private:
     QWidget *ages;
     Page page = Containers;
     View view = Log;
-    bool asleep = false, versionKnown = false;
+    bool trafficAsked = false, asleep = false, versionKnown = false;
     int usagePending = 0;
 
     // ---- talking to the service ----
@@ -337,8 +365,16 @@ private:
                 row->setData(4, List::Spark, points);
                 row->number(4, QString::number(cpu, 'f', 1) + " %", cpu);
                 row->number(5, sizeText(memory), memory);
+                if (!usagePending) map->changed();
             }, [this](auto &, int) { usagePending--; });
         }
+    }
+
+    // What flows between containers, while someone looks at the map.
+    void traffic() {
+        if (asleep || trafficAsked || !map->isVisible() || std::none_of(known.cbegin(), known.cend(), isUp)) return;
+        trafficAsked = true;
+        call("GET", "/_cr8/traffic", {}, [this](const QJsonDocument &d) { trafficAsked = false; map->traffic(d.array()); }, [this](const QString &, int code) { trafficAsked = false; map->silent(code == 404 || code == 501); });
     }
 
     // ---- frame ----
@@ -362,6 +398,8 @@ private:
         setStyleSheet(bars + QString(R"(
             QLineEdit { background: %1; border: 1px solid %2; border-radius: 7px; padding: 6px 8px; selection-background-color: %3; }
             QLineEdit:focus { border-color: %3; }
+            #letters QPlainTextEdit { border: 1px solid %2; border-radius: 7px; padding: 4px; }
+            #letters QPlainTextEdit:focus { border-color: %3; }
             QHeaderView { background: %1; border: 0; }
             #pages, #pages QAbstractScrollArea, #pages QScrollArea > QWidget > QWidget { background: %1; }
             QSplitter::handle { background: %1; border-top: 1px solid %2; }
@@ -400,6 +438,7 @@ private:
         for (int i = 0; i < GitHub; i++) entry(i, items[i].first, items[i].second);
         l->addStretch();
         entry(GitHub, "github", "GitHub");
+        entry(Community, "heart", "Community");
 #ifdef Q_OS_MACOS
         // Also there when the engine does not start, because a missing drive is put right here.
         auto *prefs = new Button(Button::Nav, "settings", "Settings", keyName(QKeySequence::Preferences));
@@ -528,7 +567,9 @@ private:
             visible++;
             if (row->parent()) row->parent()->setHidden(false);
         }
-        shelves[Containers]->setCurrentIndex(known.isEmpty() ? 1 : visible ? 0 : 2);
+        shelves[Containers]->setCurrentIndex(known.isEmpty() ? 1 : visible ? projects.contains(mapped) ? 3 : 0 : 2);
+        mapButton->setVisible(shelves[Containers]->currentIndex() == 3);
+        map->changed();
         noMatch->text->setText("Nothing here is called " + want + ", and no image or project is either.");
         for (auto [p, list] : {std::pair(Images, images), std::pair(Volumes, volumes), std::pair(GitHub, repos)}) {
             for (int i = 0; i < list->topLevelItemCount(); i++) list->topLevelItem(i)->setHidden(!list->topLevelItem(i)->text(0).contains(filters[p]->text().trimmed(), Qt::CaseInsensitive));
@@ -560,7 +601,8 @@ private:
             const auto sort = [&](const QString &id) { if (known.contains(id)) (isUp(known[id]) ? up : down) << known[id]; };
             sort(row->id());
             for (int i = 0; i < row->childCount(); i++) sort(static_cast<Row *>(row->child(i))->id());
-            if (what == "play") command(down, "start");
+            if (what == "map") showMap(row->text(0));
+            else if (what == "play") command(down, "start");
             else if (what == "stop") command(up, "stop");
             else if (what == "trash") remove(down);
             else if (what == "bolt") showReload(row->text(0));
@@ -582,6 +624,12 @@ private:
         empty->code->setText("cr8 run -d -p 8080:80 nginx");
         empty->code->show();
         shelve(Containers, containers, empty)->addWidget(noMatch);
+        shelves[Containers]->addWidget(map = new Map(containers, rows));
+        mapButton = new Button(Button::Plain, "back", "All containers");
+        mapButton->hide();
+        connect(mapButton, &QPushButton::clicked, this, [this] { showMap({}); });
+        connect(&trafficTimer, &QTimer::timeout, this, [this] { traffic(); });
+        trafficTimer.start(2000);
         split = new QSplitter(Qt::Vertical);
         split->setHandleWidth(7);
         split->addWidget(shelves[Containers]);
@@ -589,9 +637,19 @@ private:
         split->setSizes({360, 320});
         split->setStretchFactor(0, 1);
         split->setChildrenCollapsible(false);
-        auto *page = stack({header(Containers, "Containers", {bulk, search(Containers, "Find a container"), runButton()}), split});
+        auto *page = stack({header(Containers, "Containers", {bulk, mapButton, search(Containers, "Find a container"), runButton()}), split});
         enableActions();
         return page;
+    }
+
+    // How the containers of one project are connected and what flows between them. Without a name, the list again.
+    void showMap(const QString &project) {
+        if (mapped != project) containers->clearSelection();
+        mapped = project;
+        QSettings().setValue("mapped", project);
+        map->only(project);
+        applyFilter();
+        traffic();
     }
 
     // The selected containers; choosing a project means all of its containers.
@@ -617,13 +675,27 @@ private:
         if (list.isEmpty()) return;
         const QString doing = verb == "start" ? "Starting" : verb == "stop" ? "Stopping" : "Restarting";
         QList<Call> calls;
+        QStringList services;
+        const QString project = projectOf(list.first()), said = (verb == "start" ? "Started " : verb == "stop" ? "Stopped " : "Restarted ") + called(list);
+        bool same = !project.isEmpty();
         for (const auto &c : list) {
             const QString id = c["Id"].toString();
             busy[id] = doing;
             dressRow(id);
+            services << c["Labels"]["com.docker.compose.service"].toString();
+            same &= projectOf(c) == project;
             calls << Call{"POST", "/containers/" + id + '/' + verb, id};
         }
-        act(calls, (verb == "start" ? "Started " : verb == "stop" ? "Stopped " : "Restarted ") + called(list));
+        // In the order of the compose file, or those that come too early crash and are held back before the next try.
+        const QString file = list.first()["Labels"]["com.docker.compose.project.config_files"].toString().section(',', 0, 0);
+        if (verb == "start" && same && list.size() > 1 && QFileInfo::exists(file)) {
+            return compose(project, QStringList{"start"} + services, [=, this](bool ok, const QByteArray &out) {
+                for (const auto &c : list) busy.remove(c["Id"].toString());
+                ok ? good(said) : warn(lastWords(out));
+                refresh();
+            });
+        }
+        act(calls, said);
     }
 
     void remove(const QList<QJsonObject> &list) {
@@ -1158,7 +1230,11 @@ private:
     void showContainers(const QJsonDocument &d) {
         const QString before = known.value(shown)["State"].toString();
         known.clear();
-        for (const QJsonValue v : d.array()) known[v["Id"].toString()] = v.toObject();
+        for (const QJsonValue v : d.array()) {
+            const QString id = v["Id"].toString();
+            known[id] = v.toObject();
+            if (busy.value(id) == "Starting" && isUp(known[id])) busy.remove(id);
+        }
         containers->setSortingEnabled(false); // rows must not move while they are being filled in
         for (const auto &id : rows.keys()) {
             if (!known.contains(id)) delete rows.take(id), history.remove(id);
@@ -1188,11 +1264,19 @@ private:
             }
             const int up = nameProject(name);
             QStringList can;
+            can << "map|Map";
             if (up < p->childCount()) can << "play|Start all";
             if (up) can << "bolt|Hot reload" << "stop|Stop all";
             p->setData(6, List::Buttons, can);
         }
         containers->setSortingEnabled(true);
+        QList<std::pair<QString, QString>> needs; // what the compose file says
+        for (const auto &c : std::as_const(known)) {
+            for (const QString &d : c["Labels"]["com.docker.compose.depends_on"].toString().split(',', Qt::SkipEmptyParts)) {
+                for (const auto &o : std::as_const(known)) if (!projectOf(c).isEmpty() && projectOf(o) == projectOf(c) && o["Labels"]["com.docker.compose.service"] == d.section(':', 0, 0)) needs << std::pair(c["Id"].toString(), o["Id"].toString());
+            }
+        }
+        map->know(needs);
         for (int i = 0; i < repos->topLevelItemCount(); i++) dressRepo(static_cast<Row *>(repos->topLevelItem(i)));
         applyFilter();
         enableActions();
@@ -1812,6 +1896,170 @@ private:
         }, [this](const QString &e, int) { warn(e); refresh(); });
     }
 
+    // ---- community ----
+
+    QWidget *communityPage() {
+        auto *side = new QWidget;
+        auto *l = new QVBoxLayout(side);
+        l->setContentsMargins(20, 4, 20, 20);
+        l->setSpacing(12);
+        auto *kinds = new QHBoxLayout;
+        kinds->setSpacing(2);
+        l->addLayout(kinds);
+        letterPages = new QStackedWidget;
+        letterPages->setObjectName("letters");
+        l->addWidget(letterPages, 1);
+        const QString system =
+#ifdef Q_OS_WIN
+            "Windows";
+#elif defined(Q_OS_MACOS)
+            "macOS";
+#else
+            "Linux";
+#endif
+        const auto kind = [&](const char *glyph, const char *name, const char *file, const char *tag, const char *hint) {
+            const int n = int(letters.size());
+            auto *b = new Button(Button::Segment, glyph, name);
+            b->setChecked(!n);
+            connect(b, &QPushButton::clicked, this, [=, this] { letterPages->setCurrentIndex(n); });
+            kinds->addWidget(b);
+            auto *w = new QWidget;
+            auto *form = new QVBoxLayout(w);
+            form->setContentsMargins(0, 0, 0, 0);
+            form->setSpacing(6);
+            auto *title = new QLineEdit;
+            title->setPlaceholderText(hint);
+            title->setMaxLength(200);
+            title->setAccessibleName("Title");
+            form->addWidget(label("Title", 1, QFont::Medium));
+            form->addWidget(title);
+            letterPages->addWidget(w);
+            letters << Letter{file, tag, title, {}};
+        };
+        const auto ask = [&](const char *id, const char *question, bool needed, QWidget *field) {
+            auto *form = static_cast<QVBoxLayout *>(letterPages->widget(letterPages->count() - 1)->layout());
+            form->addSpacing(6);
+            form->addWidget(label(QString(question) + (needed ? "" : "  (optional)"), 1, QFont::Medium));
+            const bool large = qobject_cast<QPlainTextEdit *>(field);
+            if (large) static_cast<QPlainTextEdit *>(field)->setTabChangesFocus(true), field->setFixedHeight(84);
+            field->setAccessibleName(question);
+            form->addWidget(field, 0, large || qobject_cast<QLineEdit *>(field) ? Qt::Alignment() : Qt::AlignLeft);
+            letters.last().answers << Answer{id, question, needed, field};
+        };
+        const auto choice = [&](const QStringList &all) {
+            auto *c = new QComboBox;
+            c->addItems(all);
+            c->setCurrentText(system);
+            return c;
+        };
+        const auto text = [] { return new QPlainTextEdit; };
+        const auto version = [] { return new QLineEdit(QSysInfo::prettyProductName()); };
+        kind("warning", "Report a bug", "bug.yml", "bug", "What does not work, in a few words");
+        ask("system", "System", true, choice({"Linux", "Windows", "macOS"}));
+        ask("version", "Versions", true, version());
+        ask("steps", "What did you do?", true, text());
+        ask("result", "What happened, and what did you expect?", true, text());
+        ask("logs", "Log of the service", false, text());
+        kind("plus", "Suggest a feature", "feature.yml", "enhancement", "Your idea, in a few words");
+        ask("problem", "What do you want to do, and what is in the way?", true, text());
+        ask("idea", "How could it work?", false, text());
+        ask("system", "For which systems?", true, choice({"All", "Linux", "Windows", "macOS"}));
+        static_cast<QComboBox *>(letters.last().answers.last().field)->setCurrentIndex(0);
+        kind("heart", "Give feedback", "feedback.yml", "feedback", "What it is about");
+        ask("text", "What do you want to tell us?", true, text());
+        ask("version", "Versions", false, version());
+        kind("rename", "Complain", "complaint.yml", "complaint", "What it is about");
+        ask("text", "What bothers you?", true, text());
+        ask("better", "What would make it right?", false, text());
+        ask("version", "Versions", false, version());
+        kinds->addStretch();
+        for (int i = 0; i < letterPages->count(); i++) static_cast<QVBoxLayout *>(letterPages->widget(i)->layout())->addStretch();
+
+        auto *end = new QHBoxLayout;
+        end->addWidget(letterHow = words({}, true), 1);
+        letterSeen = new Button(Button::Plain, "github", "See it on GitHub");
+        letterSeen->hide();
+        connect(letterSeen, &QPushButton::clicked, this, [this] { QDesktopServices::openUrl(QUrl(letterUrl)); });
+        end->addWidget(letterSeen);
+        letterSend = new Button(Button::Primary, "github", "Send");
+        letterSend->setObjectName("send");
+        connect(letterSend, &QPushButton::clicked, this, [this] { sendLetter(); });
+        end->addWidget(letterSend);
+        l->addLayout(end);
+        auto *area = new QScrollArea;
+        area->setFrameShape(QFrame::NoFrame);
+        area->setWidgetResizable(true);
+        area->setWidget(side);
+        auto *page = stack({header(Community, "Community", {}), area});
+        subtitle[Community]->setText("Tell us what is broken, what is missing and what you think. We read all of it.");
+        dressLetter();
+        return page;
+    }
+
+    void dressLetter() {
+        const QString user = git["user"].toString(), version = git["version"].toString();
+        letterSend->setText(user.isEmpty() ? "Continue on GitHub" : "Send");
+        letterSend->updateGeometry();
+        letterHow->setText((user.isEmpty() ? "GitHub opens in your browser with everything filled in. You only press the button there." : "This becomes an issue on GitHub, in the name of " + user + ".") + QString(" Everyone can read it, so take out passwords first."));
+        if (version.isEmpty()) return;
+        for (const auto &one : std::as_const(letters)) for (const auto &a : one.answers) {
+            auto *line = qobject_cast<QLineEdit *>(a.field);
+            if (line && line->text() == QSysInfo::prettyProductName()) line->setText(line->text() + ", Cr8 " + version);
+        }
+    }
+
+    // The same issue as a link that fills in GitHub's own form. A link has to be short, so long answers are cut.
+    QUrl letterLink(const Letter &one, bool *cut) const {
+        for (int most = 100000;; most /= 2) {
+            QString link = "https://github.com/Admin-or-Admin/Cr8/issues/new?template=" + one.file + "&title=" + enc(one.title->text().trimmed());
+            *cut = false;
+            for (const auto &a : one.answers) {
+                const QString said = a.text();
+                *cut |= said.size() > most;
+                if (!said.isEmpty()) link += '&' + a.id + '=' + enc(said.left(most));
+            }
+            if (link.size() < 7000 || most < 50) return QUrl::fromEncoded(link.toLatin1());
+        }
+    }
+
+    void sendLetter() {
+        const int n = letterPages->currentIndex();
+        const auto one = letters[n];
+        const auto missing = [this](QWidget *field, const QString &what) {
+            field->setFocus(Qt::OtherFocusReason);
+            warn("Please fill in: " + what);
+        };
+        if (one.title->text().trimmed().isEmpty()) return missing(one.title, "Title");
+        for (const auto &a : one.answers) if (a.needed && a.text().isEmpty()) return missing(a.field, a.question);
+        // Looks like what GitHub makes of its form.
+        QStringList body;
+        for (const auto &a : one.answers) {
+            const QString said = a.text();
+            body << "### " + a.question + "\n\n" + (said.isEmpty() ? "_No response_" : a.id == "logs" ? "```text\n" + said + "\n```" : said);
+        }
+        const QString all = body.join("\n\n");
+        const auto open = [=, this](const QString &why) {
+            bool cut = false;
+            const QUrl link = letterLink(one, &cut);
+            if (cut) QGuiApplication::clipboard()->setText(all);
+            openLink(link);
+            toast->say(why + (cut ? "It is too long for a link, so some of it was cut. All of it is in your clipboard." : "GitHub opens in your browser with everything filled in."), Tone::Plain, 8000);
+        };
+        if (git["user"].toString().isEmpty()) return open({});
+        letterSend->setEnabled(false);
+        letterSeen->hide();
+        const QJsonObject issue{{"title", one.title->text().trimmed()}, {"body", all}, {"labels", QJsonArray{one.label}}};
+        streamer({"github", "report"}, QJsonDocument(issue).toJson(QJsonDocument::Compact), [](auto &) {}, [=, this](bool ok, const QByteArray &out) {
+            letterSend->setEnabled(true);
+            if (!ok) return open(lastWords(out) + '\n');
+            letterUrl = QString::fromUtf8(out).trimmed();
+            letterSeen->setVisible(letterUrl.startsWith("https://github.com/"));
+            one.title->clear();
+            for (const auto &a : one.answers) if (auto *t = qobject_cast<QPlainTextEdit *>(a.field)) t->clear();
+            good("Sent. Thank you!");
+        });
+    }
+
     // ---- GitHub ----
 
     // `cr8 github` does the work: it signs in, lists the repositories, and clones, builds and starts one.
@@ -1884,7 +2132,8 @@ private:
             git = QJsonDocument::fromJson(out).object();
             dressGit();
             showRepos();
-            if (!git["user"].toString().isEmpty() && repoList.isEmpty()) askRepos();
+            dressLetter();
+            if (page == GitHub && !git["user"].toString().isEmpty() && repoList.isEmpty()) askRepos();
             if (then) then();
         });
     }
