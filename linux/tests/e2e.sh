@@ -12,13 +12,13 @@ if [ -z "${CR8_INSIDE:-}" ]; then
   [ -n "${CR8_BIN:-}" ] || (cd "$src" && cargo build --release -q)
   cp --remove-destination "${CR8_BIN:-$src/target/release/cr8}" home/cr8
   set +e; pids=()
-  for part in ${@:-core run net files build compose watch github snapshot}; do
+  for part in ${@:-core run net files build compose watch github snapshot device}; do
     mkdir -p "$work/$part"
     CR8_INSIDE=$part systemd-run --user --scope -q -p Delegate=yes \
       unshare --user --map-root-user --map-auto --mount --cgroup timeout -k 5 "${LIMIT:-150}" bash "$(realpath "$src/tests/e2e.sh")" "$work" >"$work/$part.log" 2>&1 & pids+=($!)
   done
   failed=0; for p in "${pids[@]}"; do wait $p || failed=1; done
-  for part in ${@:-core run net files build compose watch github snapshot}; do sed "s/^/[$part] /" "$work/$part.log"; done
+  for part in ${@:-core run net files build compose watch github snapshot device}; do sed "s/^/[$part] /" "$work/$part.log"; done
   exit $failed
 fi
 
@@ -148,6 +148,12 @@ P
   has "stats" "$($cr8 stats --no-stream --format '{{.MemUsage}} {{.PIDs}}' aa)" '[1-9].*iB / .* [2-9]'
   check "pause" $cr8 pause aa; refuse "exec while paused" $cr8 exec aa true; check "unpause" $cr8 unpause aa
   $cr8 stop aa >/dev/null; same "stop sends TERM" "$($cr8 logs aa 2>/dev/null | tr '\n' ' ')$($cr8 inspect -f '{{.State.ExitCode}}' aa)" "out bye 5"
+  $cr8 start aa >/dev/null; timeout 5 $cr8 logs -f aa >follow.txt 2>/dev/null & sleep .5; $cr8 logs --clear aa; same "cleared log" "$($cr8 logs aa 2>&1 | wc -c)" 0; $cr8 stop aa >/dev/null; wait $!
+  has "whoever follows it goes on" "$(tail -1 follow.txt)" bye; $cr8 start aa >/dev/null; sleep .3; $cr8 stop aa >/dev/null
+  printf 'FROM scratch\nCOPY --from=test:1 /bin/busybox /busybox\nCOPY --from=test:1 /lib/ /lib/\nCOPY --from=test:1 /etc/hostname /secret\nENTRYPOINT ["/busybox"]\nCMD ["sleep", "1000"]\n' | $cr8 build -q -t bare - >/dev/null; $cr8 run -d --name bare -u 1234 -v bare:/data bare >/dev/null; refuse "an image without a shell" $cr8 exec bare sh -c :
+  same "debug sees its processes, files and network" "$($cr8 debug --image test:1 bare sh -c 'tr "\0" " " </proc/1/cmdline; ls /proc/1/root/busybox; hostname; echo new >/proc/1/root/data/f' | tr '\n' ' ')$($cr8 run --rm -v bare:/d test:1 cat /d/f)" "/busybox sleep 1000 /proc/1/root/busybox $($cr8 inspect -f '{{.Id}}' bare | cut -c1-12) new"
+  same "and nothing stays of it" "$($cr8 ps -aq --filter label=cr8.debug=true | wc -l)" 0; same "--pid container:" "$($cr8 run --rm --pid container:bare test:1 sh -c 'ps | grep -c "[b]usybox sleep"')" 1
+  $cr8 stop -t 0 bare >/dev/null; refuse "debug needs it to run" $cr8 debug --image test:1 bare true; has "says what else there is" "$(cat out.txt)" 'cr8 logs bare'; $cr8 rm bare >/dev/null; $cr8 volume rm bare >/dev/null
   same "separate error output" "$($cr8 logs aa 2>&1 >/dev/null)" err
   $cr8 start aa >/dev/null; $cr8 kill -s KILL aa >/dev/null; $cr8 wait aa >out.txt; same "kill" "$(cat out.txt)" 137
   check "rm" $cr8 rm -f aa
@@ -230,6 +236,22 @@ print(hashlib.md5(s.makefile("rb").read()).digest() == hashlib.md5(d).digest())'
   check "network connect" $cr8 network connect two s1; check "both networks" $cr8 exec s1 ping -c 1 -W 2 s2
   check "network disconnect" $cr8 network disconnect two s1; refuse "gone after disconnect" $cr8 exec s1 ping -c 1 -W 1 s2
   refuse "network in use" $cr8 network rm one
+  refuse "a move to a range that is taken" $cr8 network move -f one 10.99.0.0/25; check "changes nothing" $cr8 run --rm --network one test:1 ping -c 1 -W 2 s1
+  refuse "a move with a fixed address in it" $cr8 network move -f two 10.98.0.0/24; refuse "the default network does not move" $cr8 network move -f bridge
+  check "network move" $cr8 network move -f one 10.97.0.0/24; has "new addresses" "$($cr8 exec s1 hostname -i)" '10\.97\.0\.'
+  check "names and aliases stay" $cr8 run --rm --network one test:1 ping -c 1 -W 2 other; same "nothing is left of the move" "$($cr8 network ls -q | wc -l)" 5
+  serve='while :; do printf "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nnamed\n" | nc -l -p 3000 >>/seen; done'
+  $cr8 run -d --name By_Name --network one --label cr8.port=3000 test:1 sh -c "$serve" >/dev/null; $cr8 run -d --name mute --network one test:1 >/dev/null
+  # nc serves one visitor and is gone for a moment before the next, so a 502 is asked again.
+  by() { local r; for _ in 1 2 3 4 5; do r=$(curl -s -m 8 -o body.txt -w '%{http_code}' "$@"); [ "$r" = 502 ] || break; sleep .2; done; printf %s "$r"; }
+  same "names are off at first" "$(by http://127.0.0.1/)" 000; check "names on" $cr8 names on; has "lists them" "$(cat out.txt)" 'http://by-name.localhost +By_Name +3000'
+  same "a container by its name, with no published port" "$(by -H 'Host: by-name.localhost' http://127.0.0.1/) $(cat body.txt)" "200 named"
+  has "the program sees the name" "$($cr8 exec By_Name cat /seen)" 'by-name.localhost'
+  same "no such name, no known port, another site's name" "$(by -H 'Host: nope.localhost' http://127.0.0.1/) $(by -H 'Host: mute.localhost' http://127.0.0.1/) $(by -H 'Host: evil.example' http://127.0.0.1/)" "404 502 421"
+  same "other websites may link to it, but not call it" "$(by -H 'Host: by-name.localhost' -H 'Sec-Fetch-Site: cross-site' -H 'Sec-Fetch-Mode: cors' http://127.0.0.1/) $(by -H 'Host: by-name.localhost' -H 'Sec-Fetch-Site: cross-site' -H 'Sec-Fetch-Mode: navigate' http://127.0.0.1/)" "403 200"
+  refuse "a container that wants the same port" $cr8 run --rm -p 80:80 test:1 true; has "says who has it" "$(cat out.txt)" 'names off'
+  check "another port" $cr8 names on --port 8055; same "leaves the first" "$(by http://127.0.0.1/) $(by -H 'Host: by-name.localhost' http://127.0.0.1:8055/)" "000 200"
+  check "names off" $cr8 names off; same "closed" "$(by http://127.0.0.1:8055/)" 000; $cr8 rm -f By_Name mute >/dev/null
   same "container network" "$($cr8 run --rm --network container:web test:1 hostname -i)" "$($cr8 exec web hostname -i)"
   same "host network" "$($cr8 run --rm --network host test:1 sh -c 'ls /sys/class/net | wc -l')" "$(ip -br link | wc -l)"
   same "no network" "$($cr8 run --rm --network none test:1 ls /sys/class/net)" lo
@@ -280,7 +302,19 @@ files() {
   $cr8 tag mine:1 localhost:5000/team/mine:1; check "push" $cr8 push localhost:5000/team/mine:1; id=$($cr8 images -q --no-trunc localhost:5000/team/mine:1)
   $cr8 rmi localhost:5000/team/mine:1 mine:1 >/dev/null; check "pull" $cr8 pull localhost:5000/team/mine:1
   same "pulled image works" "$($cr8 run --rm localhost:5000/team/mine:1 cat /d/f) $($cr8 images -q --no-trunc localhost:5000/team/mine:1)" "new $id"
-  kill $reg; cd ..; $cr8 rm -f $($cr8 ps -aq) >/dev/null; $cr8 system prune -af --volumes >/dev/null; $cr8 volume rm $($cr8 volume ls -q) >/dev/null
+  new() { printf 'FROM test:1\nENV V=%s\nLABEL org.opencontainers.image.version=%s\nVOLUME /data\nCMD %s\n' "$1" "$1" "$2" | $cr8 build -q -t localhost:5000/app:1 - >/dev/null && $cr8 push -q localhost:5000/app:1 >/dev/null; }
+  new 1 'echo one >>/data/log; sleep 999'; $cr8 rmi localhost:5000/app:1 >/dev/null; $cr8 run -d --name up -e MINE=x -v updata:/data -v "$PWD/host:/h" localhost:5000/app:1 >/dev/null; $cr8 exec up sh -c 'echo inside >/own'; id=$($cr8 inspect -f '{{.Id}}' up)
+  has "nothing newer" "$($cr8 upgrade)" 'up +localhost:5000/app:1 +up to date'; has "one that was built here" "$($cr8 create --name built test:1 >/dev/null; $cr8 upgrade)" 'built +test:1 +made here'
+  new 2 'echo two >>/data/log; sleep 999'; $cr8 rmi localhost:5000/app:1 >/dev/null 2>&1; has "a newer image" "$($cr8 upgrade)" 'up .*has a newer image'
+  same "asking changes nothing" "$($cr8 exec up sh -c 'echo $V')" 1; check "upgrade" $cr8 upgrade up; has "says what is not part of it" "$(cat out.txt)" "Folders of your computer.*$PWD/host"
+  same "the new image, the same container" "$($cr8 exec up sh -c 'echo $V $MINE $(cat /data/log) $(ls /own 2>&1 | grep -c "No such")')$([ "$($cr8 inspect -f '{{.Id}}' up)" = "$id" ] && echo " same")" "2 x one two 1 same"
+  has "can go back" "$($cr8 upgrade)" 'up +localhost:5000/app:1 +up to date; updated .*can go back'; old=$($cr8 images -q --no-trunc -f dangling=true | head -1); refuse "the old image stays while it may be needed" $cr8 rmi -f "$old"; $cr8 image prune -f >/dev/null
+  new 3 'sleep 1; echo broken; exit 3'; refuse "an update that does not run" $cr8 upgrade up; has "says why" "$(cat out.txt)" 'code 3.*old image and volumes again'; has "with its last words" "$(cat out.txt)" broken
+  same "and everything is as before" "$($cr8 exec up sh -c 'echo $V $MINE $(cat /data/log)')" "2 x one two two"
+  new 4 'echo four >>/data/log; sleep 999'; check "upgrade again" $cr8 upgrade --all; $cr8 exec up sh -c 'echo more >>/data/log'; refuse "going back asks first" $cr8 upgrade --undo up
+  check "going back" $cr8 upgrade --undo -y up; same "with files and volumes" "$($cr8 exec up sh -c 'echo $V $(cat /data/log)')" "2 one two two two"; has "how it was is saved" "$($cr8 snapshot ls updata)" 'Before going back'
+  check "once more, for good" $cr8 upgrade up; check "done" $cr8 upgrade --done up; refuse "then there is no way back" $cr8 upgrade --undo -y up; same "nothing is left over" "$(ls ../data/containers/$id | grep -c 'disk\.')$($cr8 exec up sh -c 'echo " $V"')" "0 4"
+  kill $reg; cd ..; $cr8 rm -f $($cr8 ps -aq) >/dev/null; $cr8 snapshot rm updata $($cr8 snapshot ls -q updata) >/dev/null; $cr8 system prune -af --volumes >/dev/null; $cr8 volume rm $($cr8 volume ls -q) >/dev/null
   same "deleting frees the disk" "$(find data/layers data/layers/work -mindepth 1 -maxdepth 1 ! -name "*.json" ! -name base ! -name work | wc -l) $($cr8 images -q | wc -l)" "0 0"
 }
 
@@ -387,6 +421,7 @@ Y
   refuse "networks are apart" $c exec -T own ping -c 1 -W 1 db
   same "ports" "$($c port web 80) $($c port web 82)" "0.0.0.0:7200 0.0.0.0:7202"
   has "logs" "$($c logs --no-color web)" '^web-1  \| hello world /root'
+  $c logs --clear web; same "logs of one service cleared" "$($c logs web | wc -l) $([ "$($c logs | wc -l)" -gt 0 ] && echo others)" "0 others"
   same "ls" "$($cr8 compose ls -q)" shop
   $c exec -T db sh -c 'echo stays >/nameless/f'; ids() { $c ps -q "$@" | sort | tr '\n' ' '; }
   before=$(ids); check "up again" $c up -d; same "nothing changes without a reason" "$(ids)" "$before"
@@ -492,6 +527,62 @@ snapshot() {
   $cr8 snapshot restore data "before the change" -y >/dev/null; same "a deleted volume comes back" "$($cr8 run --rm -v data:/d test:1 cat /d/v)" one
   has "delete" "$($cr8 snapshot rm data paused)" '^[0-9]{14}$'; refuse "it is gone" $cr8 snapshot restore data paused -y; $cr8 snapshot rm data $($cr8 snapshot ls data -q) >/dev/null; same "nothing is left" "$(ls -A data/snapshots | wc -l)" 0
   $cr8 volume rm data >/dev/null
+  has "backups are off at first" "$($cr8 backup)" 'No backups are made'; refuse "a folder that is not there" $cr8 backup on "$dir/nowhere"; refuse "not among the volumes themselves" $cr8 backup on "$dir/data/volumes"
+  mkdir -p saves; check "backups on" $cr8 backup on saves --every 12h --keep 2 --skip unwanted; has "says how" "$(cat out.txt)" "$dir/saves every 12 hours, and the newest 2 stay"
+  $cr8 run -d --name bk -v pg:/d -v unwanted:/u -v /anon test:1 sh -c 'echo one >/d/v; mkdir -m 710 /d/sub; ln -s v /d/l; chown -R 5:6 /d; chmod 700 /d; exec sleep 1000' >/dev/null; until_ok $cr8 exec bk test -h /d/l; sleep .2
+  check "now" $cr8 backup now; has "one of each volume with a name" "$(cat out.txt | tr '\n' ' ')" 'pg +20[0-9: -]+ +1 .*unwanted +never +0'; same "a plain archive" "$(tar -xzOf saves/pg/*.tar.gz v)" one; same "for nobody else to read" "$(stat -c %a saves/pg/*.gz)" 600
+  same "and no snapshot stays behind" "$($cr8 snapshot ls -q pg 2>/dev/null | wc -l)" 0; echo mine >"saves/pg/pg my own.tar.gz"; first=$($cr8 backup ls -q pg)
+  $cr8 exec bk sh -c 'echo two >/d/v; rm /d/l; chmod 755 /d'; sleep 1; $cr8 backup now pg >/dev/null; refuse "putting back asks first" $cr8 backup restore pg
+  check "restore the first" $cr8 backup restore pg -y "$first"; same "everything is as it was, also the top folder" "$($cr8 exec bk sh -c 'cat /d/v /d/l; stat -c "%a %u:%g" /d /d/sub' | tr '\n' ' ')" "one one 700 5:6 710 5:6 "; has "how it was is kept" "$($cr8 snapshot ls pg --format '{{.Name}}' | tr '\n' ',')" '^Before going back,$'
+  sleep 1; $cr8 backup now pg >/dev/null; same "only the newest stay, and files of others" "$($cr8 backup ls -q pg | wc -l) $($cr8 backup ls -q pg | grep -cF "$first") $(ls saves/pg | wc -l)" "2 0 3"
+  mv saves away; mkdir saves; refuse "a drive that is not connected" $cr8 backup now; same "nothing is written in its place" "$(ls -A saves | wc -l)" 0; has "says so" "$($cr8 backup; true)" 'connect it'; rmdir saves; mv away saves
+  $cr8 rm -fv bk >/dev/null; $cr8 volume rm pg >/dev/null; $cr8 backup restore pg -y >/dev/null; same "brings a deleted volume back" "$($cr8 run --rm -v pg:/d test:1 cat /d/v)" one
+  head -c 100 "saves/pg/$($cr8 backup ls -q pg | head -1)" >cut; cat cut >"saves/pg/pg 2030-01-01 00.00.00 UTC.tar.gz"; refuse "a damaged backup" $cr8 backup restore pg -y; same "changes nothing" "$($cr8 run --rm -v pg:/d test:1 cat /d/v)" one
+  check "backups off" $cr8 backup off; has "the backups stay" "$($cr8 backup)" 'pg .* 3 '; $cr8 snapshot rm pg $($cr8 snapshot ls pg -q) >/dev/null; $cr8 volume rm pg unwanted >/dev/null; rm -r saves
+}
+
+device() {
+  $cr8 run -d --name aa test:1 >/dev/null; $cr8 run -d --name bb --user 1000 test:1 >/dev/null
+  check "Cr8 takes a device in" $cr8 device add /dev/full --name full; refuse "but not twice under other names" $cr8 device add /dev/full --name more
+  refuse "nor what is no device" $cr8 device add /dev/none; refuse "nor the memory" $cr8 device add /dev/mem; refuse "nor a strange name" $cr8 device add /dev/zero --name ../x
+  check "two running containers get it" $cr8 device connect full aa bb
+  for c in aa bb; do has "$c has it" "$($cr8 exec $c sh -c 'ls -l /dev/cr8/full; echo x >/dev/cr8/full' 2>&1)" 'No space left'; done
+  has "the list shows both" "$($cr8 device)" 'full .*plugged in .*aa, bb'
+  check "one gives it back" $cr8 device disconnect full aa; refuse "and has it no longer" $cr8 exec aa ls /dev/cr8/full; check "the other keeps it" $cr8 exec bb ls /dev/cr8/full
+  $cr8 restart -t 1 bb >/dev/null; check "still there after a restart" $cr8 exec bb ls /dev/cr8/full
+  $cr8 rename bb cc; $cr8 restart -t 1 cc >/dev/null; check "and after a rename" $cr8 exec cc ls /dev/cr8/full
+  $cr8 create --name early test:1 ls /dev/cr8/full >/dev/null; $cr8 device connect full early >/dev/null; has "there from the first moment" "$($cr8 start -a early 2>&1)" '^/dev/cr8/full'
+  $cr8 rm -f cc >/dev/null; $cr8 run -d --name cc test:1 >/dev/null; check "one that is made again has it" $cr8 exec cc ls /dev/cr8/full
+  refuse "no such container" $cr8 device connect full nobody; refuse "no such device" $cr8 device connect nothing aa
+  stop; start; until_ok $cr8 start aa; $cr8 start cc >/dev/null; check "still there after the engine was restarted" $cr8 exec cc ls /dev/cr8/full
+  check "Cr8 lets go of it" $cr8 device rm full; refuse "and nobody has it" $cr8 exec cc ls /dev/cr8/full
+  if mknod /dev/plug c 1 5 2>/dev/null; then
+    chmod 600 /dev/plug; $cr8 device add /dev/plug >/dev/null; $cr8 device connect dev-plug aa cc >/dev/null; number() { $cr8 exec $1 stat -c %t:%T /dev/cr8/dev-plug 2>&1; }
+    same "a program that is not root may use it" "$($cr8 exec --user 1000 aa head -c 3 /dev/cr8/dev-plug | wc -c)" 3
+    rm /dev/plug; sleep 3; has "gone when unplugged" "$(number aa)" 'No such file'; has "the list says so" "$($cr8 device)" 'dev-plug .*unplugged'
+    mknod /dev/plug c 1 7; sleep 3; same "back when plugged in, with its new number" "$(number aa) $(number cc)" "1:7 1:7"; $cr8 device rm dev-plug >/dev/null; rm /dev/plug
+  else echo "SKIP plugging in (needs full root)"; fi
+  truncate -s 8M disk.img; loop=$(losetup -f --show disk.img 2>/dev/null)
+  if [ -n "$loop" ] && mkfs.ext2 -q "$loop" 2>/dev/null; then
+    $cr8 device add "$loop" --name stick >/dev/null; check "a drive for two containers" $cr8 device connect stick aa cc; $cr8 exec aa sh -c 'echo hi >/media/stick/f'; same "both see its files" "$($cr8 exec cc cat /media/stick/f)" hi
+    $cr8 exec -d cc sh -c 'cd /media/stick; exec sleep 100'; sleep .3; has "not let go while in use" "$($cr8 device rm stick 2>&1)" 'still in use'
+    $cr8 rm -f cc >/dev/null; check "let go" $cr8 device rm stick; has "and unmounted" "$(grep -c "^$loop " /proc/self/mounts)" '^0'; refuse "the folder is gone" $cr8 exec aa ls /media/stick
+  else echo "SKIP a drive (needs full root)"; fi; [ -z "$loop" ] || losetup -d "$loop"
+  has "no graphics card here" "$($cr8 create --gpus 'device=GPU-none' test:1 2>&1)" 'there is no graphics card GPU-none'
+  # A card that only looks like one: what NVIDIA's driver says, and its files.
+  if [ ! -e /dev/nvidia0 ] && mount -t tmpfs none /proc/driver 2>/dev/null && mknod /dev/nvidia0 c 1 5 2>/dev/null; then
+    mkdir -p /proc/driver/nvidia/gpus/0000:01:00.0 /run/opengl-driver/lib; printf 'Model: \t Test Card\nGPU UUID: \t GPU-one\nDevice Minor: \t 0\n' >/proc/driver/nvidia/gpus/0000:01:00.0/information
+    echo library >/run/opengl-driver/lib/libcuda.so.1.0; ln -s libcuda.so.1.0 /run/opengl-driver/lib/libcuda.so.1
+    has "a graphics card is listed" "$($cr8 device)" 'gpu:0000:01:00.0 +Test Card +graphics'
+    same "--gpus all" "$($cr8 run --rm --gpus all test:1 sh -c 'stat -c %t:%T /dev/nvidia0; cat /usr/lib/libcuda.so.1')" "$(printf '1:5\nlibrary')"
+    same "by its own name" "$($cr8 run --rm --gpus '"device=GPU-one"' test:1 cat /usr/lib/libcuda.so.1)" library; has "not more than there are" "$($cr8 create --gpus 2 test:1 2>&1)" 'there is one'
+    refuse "nobody changes the driver's files" $cr8 run --rm --gpus all test:1 sh -c 'echo x >/usr/lib/libcuda.so.1'; same "which are as before" "$(cat /run/opengl-driver/lib/libcuda.so.1)" library
+    $cr8 device add gpu:0000:01:00.0 --name card >/dev/null; $cr8 run -d --name dd test:1 >/dev/null; check "two running containers share it" $cr8 device connect card aa dd
+    same "both have it" "$($cr8 exec aa cat /usr/lib/libcuda.so.1) $($cr8 exec dd head -c 1 /dev/cr8/card | wc -c)" "library 1"; $cr8 device rm card >/dev/null; refuse "and give it back" $cr8 exec aa ls /usr/lib/libcuda.so.1; refuse "all of it" $cr8 exec dd ls /dev/nvidia0
+    mkdir -p gp; printf 'services:\n  ai:\n    image: test:1\n    command: cat /usr/lib/libcuda.so.1\n    deploy: {resources: {reservations: {devices: [{driver: nvidia, count: 1, capabilities: [gpu]}]}}}\n' >gp/compose.yml
+    has "a compose file asks for one" "$($cr8 compose -f gp/compose.yml up 2>&1)" library; $cr8 compose -f gp/compose.yml down >/dev/null 2>&1; umount /proc/driver; rm /dev/nvidia0
+  else echo "SKIP a graphics card (needs full root)"; fi
+  root=$(findmnt -no SOURCE /etc/hosts 2>/dev/null | sed 's/\[.*//'); if [ -b "$root" ]; then $cr8 device add "$root" --name own >/dev/null; has "never a drive of the computer itself" "$($cr8 device connect own aa 2>&1)" 'belongs to this computer itself'; $cr8 device rm own >/dev/null; fi
 }
 
 github() {

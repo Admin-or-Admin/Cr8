@@ -38,10 +38,11 @@ pub fn check(host: &Value) -> Api<()> {
     let text = |k: &str| host[k].as_str().unwrap_or("");
     let filled = |k: &str| host[k].as_array().is_some_and(|a| !a.is_empty());
     let sorry = |what: &str| Err(bad(format!("Cr8's Linux engine does not support {what} yet")));
-    if filled("DeviceRequests") {
-        return sorry("--gpus. For Intel and AMD graphics use --device /dev/dri");
-    }
+    devices::check_gpus(host).map_err(|e| bad(e.to_string()))?;
     for (key, what) in [("PidMode", "--pid"), ("IpcMode", "--ipc"), ("UTSMode", "--uts"), ("UsernsMode", "--userns"), ("CgroupnsMode", "--cgroupns")] {
+        if key == "PidMode" && text(key).starts_with("container:") {
+            continue;
+        }
         if !["", "host", "private", "shareable"].contains(&text(key)) {
             return sorry(&format!("{what} {}", text(key)));
         }
@@ -108,7 +109,7 @@ impl Native {
         let shares = |key: &str| host[key] == "host";
         let mut namespaces = libc::CLONE_NEWNS;
         for (key, flag) in [("PidMode", libc::CLONE_NEWPID), ("IpcMode", libc::CLONE_NEWIPC), ("UTSMode", libc::CLONE_NEWUTS), ("CgroupnsMode", libc::CLONE_NEWCGROUP)] {
-            if !shares(key) {
+            if !shares(key) && !host[key].as_str().is_some_and(|m| m.starts_with("container:")) {
                 namespaces |= flag;
             }
         }
@@ -121,6 +122,14 @@ impl Native {
             }
             None if shares("NetworkMode") || shares("UTSMode") => std::fs::read_to_string("/proc/sys/kernel/hostname")?.trim().to_owned(),
             None => c.id[..12].to_owned(),
+        };
+        let processes = match host["PidMode"].as_str().and_then(|p| p.strip_prefix("container:")) {
+            Some(other) => {
+                let other = self.find(other).map_err(|e| e.1)?;
+                let system = other.run.lock().unwrap().as_ref().map(|r| r.system.clone());
+                Some(system.ok_or(format!("cannot join the processes of container {}: it is not running", other.meta().name))?.main()?.clone())
+            }
+            None => None,
         };
         let sandbox = run::sandbox(host)?;
         let mut mounts = vec![];
@@ -174,8 +183,8 @@ impl Native {
         }
         let settings = host["Sysctls"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_owned())).collect();
         let shm = host["ShmSize"].as_u64().filter(|n| *n > 0).unwrap_or(64 << 20);
-        let setup = Setup { root: root.into(), namespaces, network: None, hostname, mounts, devices, shm, settings, read_only: host["ReadonlyRootfs"] == true, init: host["Init"] == true };
-        Ok(Plan { sandbox, setup, network: address.map(|a| a.space.clone()), limits: run::limits(host) })
+        let setup = Setup { root: root.into(), namespaces, network: None, processes: None, hostname, mounts, devices, gifts: Default::default(), shm, settings, read_only: host["ReadonlyRootfs"] == true, init: host["Init"] == true };
+        Ok(Plan { sandbox, setup, network: address.map(|a| a.space.clone()), processes, limits: run::limits(host) })
     }
 
     /// `docker kill`, which can send any signal and only counts as a stop if it is meant to end the container.

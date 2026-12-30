@@ -108,7 +108,7 @@ fn table(a: &args::Args, rows: &[Value], name: &str, columns: &[(&str, &str)]) -
 // ---- networks ----
 
 pub async fn network(args: &[String]) -> Res<u8> {
-    let (name, rest) = args.split_first().ok_or("cr8 network has: ls, create, rm, inspect, connect, disconnect, prune")?;
+    let (name, rest) = args.split_first().ok_or("cr8 network has: ls, create, rm, inspect, connect, disconnect, move, prune")?;
     match name.as_str() {
         "ls" | "list" => {
             let a = args::read("network ls", rest, &["q,quiet", "f,filter=", ",format=", ",no-trunc"], true)?;
@@ -157,6 +157,18 @@ pub async fn network(args: &[String]) -> Res<u8> {
             let a = args::read("network disconnect", rest, &["f,force"], true)?;
             let [net, c] = &a.rest[..] else { return Err("usage: cr8 network disconnect NETWORK CONTAINER".into()) };
             post(&format!("/networks/{}/disconnect", enc(net)), json!({ "Container": c, "Force": a.on("force") })).await.map(|()| 0)
+        }
+        "move" => {
+            let a = args::read("network move", rest, &["f,force"], true)?;
+            let (net, subnet) = match &a.rest[..] {
+                [net] => (net, ""),
+                [net, subnet] => (net, subnet.as_str()),
+                _ => return Err("usage: cr8 network move NETWORK [SUBNET]. For example: cr8 network move shop 10.50.0.0/24".into()),
+            };
+            if !a.on("force") && !terminal::ask("This stops the containers in this network, gives them new addresses, and starts them again. Go on?") {
+                return Ok(1);
+            }
+            post(&format!("/_cr8/networks/move?name={}&subnet={}", enc(net), enc(subnet)), Value::Null).await.map(|()| 0)
         }
         "prune" => {
             let a = args::read("network prune", rest, &["f,force", ",filter="], true)?;
@@ -302,5 +314,31 @@ pub async fn events(args: &[String]) -> Res<u8> {
         Ok(())
     })
     .await?;
+    Ok(0)
+}
+
+// ---- names for the browser ----
+
+pub async fn names(args: &[String]) -> Res<u8> {
+    let a = args::read("names", args, &["p,port="], true)?;
+    no_more(&a, 1)?;
+    let v = match a.rest.first().map(String::as_str) {
+        None | Some("ls" | "list" | "status") => get("/_cr8/names").await?,
+        Some(word @ ("on" | "off")) => json_body(call(Method::POST, &format!("/_cr8/names?on={}&port={}", (word == "on") as u8, enc(&a.text("port"))), empty()).await?).await?,
+        Some(w) => return Err(format!("cr8 names has: ls, on, off, but not {w}").into()),
+    };
+    if v["On"] != true {
+        say("Names are off. Turn them on with: cr8 names on");
+        return Ok(0);
+    }
+    if let Some(p) = v["Problem"].as_str().filter(|p| !p.is_empty()) {
+        return Err(p.into());
+    }
+    let rows: Vec<Value> = v["Containers"].as_array().into_iter().flatten().map(|c| json!({ "Url": c["Url"], "Container": c["Container"], "Port": c["Port"].as_u64().map_or("unknown, set the label cr8.port".into(), |p| p.to_string()) })).collect();
+    if rows.is_empty() {
+        say("Names are on. No container is running.");
+        return Ok(0);
+    }
+    show(1, format::list(&rows, &[("ADDRESS", "Url"), ("CONTAINER", "Container"), ("PORT", "Port")], None)?.as_bytes());
     Ok(0)
 }

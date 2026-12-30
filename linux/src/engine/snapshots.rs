@@ -159,6 +159,55 @@ impl Native {
         Ok(())
     }
 
+    /// A snapshot as a .tar.gz.
+    pub(super) fn pack_snapshot(&self, volume: &str, id: &str) -> Api<crate::http::Body> {
+        let files = self.snapshot(volume, id)?.0.join("_data");
+        let (tx, body) = http_body_util::channel::Channel::<Bytes, crate::Error>::new(8);
+        let mut out = Out(tx, tokio::runtime::Handle::current());
+        spawn_blocking(move || {
+            let mut zip = flate2::write::GzEncoder::new(&mut out, flate2::Compression::fast());
+            let done = layer::pack(&mut zip, &[(files, PathBuf::from("."))], &layer::How::default()).and_then(|()| Ok(zip.try_finish()?));
+            drop(zip);
+            // Whoever reads it must see that it is not whole.
+            if let Err(e) = done {
+                out.0.abort(e);
+            }
+        });
+        Ok(http_body_util::BodyExt::boxed_unsync(body))
+    }
+
+    /// The other way: such an archive becomes a snapshot, which can then be gone back to. The volume need not exist.
+    pub(super) async fn unpack_snapshot(self: &Arc<Self>, volume: &str, name: &str, req: hyper::Request<hyper::body::Incoming>) -> Api<Value> {
+        if volume.contains('/') || !volume.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+            return Err(bad("this is not a volume's name"));
+        }
+        let upload = self.spool(req).await?;
+        let _one = self.snapping.lock().await;
+        let (base, created) = (self.snapshots_of(volume), now());
+        let time = stamp(created);
+        let mut id: String = time[..19].chars().filter(char::is_ascii_digit).collect();
+        while base.join(&id).exists() {
+            id = (id.parse::<u64>().unwrap_or(0) + 1).to_string();
+        }
+        let labels = self.volume(volume).map(|v| v["Labels"].clone()).unwrap_or_default();
+        let mut note = json!({ "Id": id, "Name": name, "Volume": volume, "Created": created, "CreatedAt": time, "Labels": labels, "Own": true });
+        let (part, to) = (base.join(format!("{id}.part")), base.join(&id));
+        Ok(blocking(move || {
+            let data = part.join("_data");
+            std::fs::create_dir_all(&data)?;
+            let done = layer::unpack_archive(File::open(&upload.0)?, sys::Root::Folder(&data), Path::new("/"), &Default::default()).and_then(|()| {
+                let size = super::api::folder_size(&data);
+                (note["Size"], note["New"]) = (json!(size), json!(size));
+                save(&part.join("snapshot.json"), &note)?;
+                Ok(std::fs::rename(&part, &to)?)
+            });
+            if done.is_err() {
+                let _ = remove_tree(&part);
+            }
+            done.map(|()| note)
+        }).await?)
+    }
+
     /// A volume got another name, and its snapshots go with it.
     pub(super) async fn move_snapshots(self: &Arc<Self>, volume: &str, to: &str) -> Api<()> {
         let _one = self.snapping.lock().await;
@@ -175,6 +224,18 @@ impl Native {
             save(&new.join("snapshot.json"), &s)?;
         }
         let _ = std::fs::remove_dir(self.snapshots_of(volume));
+        Ok(())
+    }
+}
+
+/// Sends what is written to it, from a thread that may wait.
+struct Out(http_body_util::channel::Sender<Bytes, crate::Error>, tokio::runtime::Handle);
+impl Write for Out {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.1.block_on(self.0.send_data(Bytes::copy_from_slice(b))).map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
 }

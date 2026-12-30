@@ -96,7 +96,7 @@ const ABOUT: &[(&str, &[About])] = &[
         ("sysctl", "net.core.somaxconn=1024", "A kernel setting, only for this container", LINUX),
     ]),
     ("Separation and logs", &[
-        ("pid", "host", "Sees the processes of the system", LINUX),
+        ("pid", "host", "Sees the processes of the system, or with container:NAME those of another container", LINUX),
         ("ipc", "host", "Shares memory with the programs of the system", LINUX),
         ("uts", "host", "Uses the system's own computer name", LINUX),
         ("userns", "host", "Which user numbers it uses", NONE),

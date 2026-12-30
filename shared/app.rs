@@ -59,7 +59,14 @@ const USAGE: &str = "Cr8
   cr8 volume rename A B   rename a volume
   cr8 volume export A FILE.tar.gz
   cr8 volume import A FILE.tar.gz
+  cr8 network move A [SUBNET]
+                          give a network another range of addresses, for example when a VPN uses the same
+  cr8 names on            open containers by name: http://web.shop.localhost, without publishing ports
   cr8 snapshot            save how a volume is, like a database, and go back to it later
+  cr8 shell CONTAINER     open its shell, or one with tools beside it when it has none; cr8 debug has more options
+  cr8 device              USB devices and graphics cards: take one in, and connect it to as many containers as you like
+  cr8 backup on FOLDER    save every volume there each day, and delete the oldest
+  cr8 upgrade [NAME]      show which containers have a newer image, or change over to it; --undo goes back
   cr8 github              connect GitHub; `cr8 github run REPO` clones, builds and starts a repository
   cr8 init [DIR]          write a Dockerfile and a compose file for a project that has none
   cr8 doctor [PORT]       find problems, or what is blocking a port
@@ -236,6 +243,9 @@ pub async fn port_report(port: &str) -> Res<String> {
         && let Some(c) = list.as_array().into_iter().flatten().find(|c| c["Ports"].as_array().is_some_and(|p| p.iter().any(|p| p["PublicPort"] == n && p["Type"] == "tcp")))
     {
         return Ok(format!("Port {n} is used by the container {}.", c["Names"][0].as_str().unwrap_or("?").trim_start_matches('/')));
+    }
+    if get("/_cr8/names").await.is_ok_and(|v| v["On"] == true && v["Port"] == n && v["Problem"] == "") {
+        return Ok(crate::names::says(n));
     }
     Ok(platform::port_blocked(n).unwrap_or_else(|| format!("Port {n} is free.")))
 }

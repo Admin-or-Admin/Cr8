@@ -13,12 +13,14 @@ mod web;
 
 mod build;
 mod child;
+pub mod devices;
 mod images;
 mod netlink;
 mod push;
 mod setup;
 mod snapshots;
 mod sys;
+mod upgrade;
 
 pub use run::container_main;
 pub use web::fetch_main;
@@ -153,6 +155,8 @@ struct Meta {
     pid: u32,
     /// Its folders were changed, so new volumes get the image's files at the next start.
     fill: bool,
+    /// What it was before its image was updated.
+    before: Option<Box<upgrade::Before>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -249,6 +253,7 @@ pub struct Native {
     /// Set while the engine shuts down, so nothing is restarted.
     closing: AtomicBool,
     nets: net::Nets,
+    devices: devices::Devices,
     cache: build::Cache,
     /// One snapshot at a time.
     snapping: tokio::sync::Mutex<()>,
@@ -260,9 +265,12 @@ fn new_id() -> Res<String> {
 
 impl Native {
     pub fn open(root: PathBuf, temp: Option<PathBuf>) -> Res<Arc<Self>> {
+        if crate::guest::is_leaving() {
+            return Err("the engine is stopping".into());
+        }
         setup::prepare(&root)?;
         // Loading these first gives a readable error instead of a crash on the first call.
-        for d in ["layers", "containers", "volumes", "downloads", "snapshots"] {
+        for d in ["layers", "containers", "volumes", "downloads", "snapshots", "devices"] {
             std::fs::create_dir_all(root.join(d))?;
         }
         snapshots::tidy(&root);
@@ -299,7 +307,12 @@ impl Native {
             // Whatever a crash left behind is released before anything starts.
             layer::unmount(&dir.join("disk"));
             match read(dir.join("container.json")).and_then(|b| serde_json::from_slice::<Meta>(&b).ok()) {
-                Some(meta) => containers.push(Container::new(id, dir, meta)),
+                Some(mut meta) => {
+                    if let Err(e) = upgrade::mend(&dir, &mut meta) {
+                        eprintln!("an update of {} that was cut off: {e}", meta.name);
+                    }
+                    containers.push(Container::new(id, dir, meta));
+                }
                 None => {
                     let _ = layer::remove_tree(&dir.join("disk"));
                     let _ = std::fs::remove_dir_all(&dir);
@@ -308,10 +321,11 @@ impl Native {
         }
         containers.sort_by_key(|c| c.meta.lock().unwrap().created);
         let nets = net::Nets::open(&root)?;
-        let n = Arc::new(Native { nets, cache: build::Cache::open(&root), root, temp, containers: Mutex::new(containers), images: Mutex::new(images), execs: Default::default(), past: Default::default(), events: broadcast::channel(256).0, pulling: Default::default(), arriving: Default::default(), arrived: Default::default(), closing: AtomicBool::new(false), snapping: Default::default() });
+        let n = Arc::new(Native { nets, devices: devices::Devices::open(&root), cache: build::Cache::open(&root), root, temp, containers: Mutex::new(containers), images: Mutex::new(images), execs: Default::default(), past: Default::default(), events: broadcast::channel(256).0, pulling: Default::default(), arriving: Default::default(), arrived: Default::default(), closing: AtomicBool::new(false), snapping: Default::default() });
         if n.root.join("images.json").exists() {
             n.forget_strays();
         }
+        n.watch_devices();
         for c in n.list() {
             let was_running = c.running();
             if was_running {
@@ -347,6 +361,7 @@ impl Native {
             all.spawn(async move { n.halt(&c, 10).await });
         }
         while all.join_next().await.is_some() {}
+        self.close_devices();
         self.nets.clear();
     }
 
@@ -624,7 +639,7 @@ impl Native {
     /// Deletes layers that belong to nothing: from a download that was cut off, or a deletion that was.
     fn forget_strays(&self) {
         let mut used = self.layers_in_use();
-        used.extend(self.list().iter().flat_map(|c| c.meta().layers));
+        used.extend(self.list().iter().map(|c| c.meta()).flat_map(|m| m.before.map_or(vec![], |b| b.layers).into_iter().chain(m.layers)));
         for f in std::fs::read_dir(self.root.join("layers")).into_iter().flatten().flatten() {
             let (path, name) = (f.path(), f.file_name().to_string_lossy().into_owned());
             let chain = name.strip_suffix(".json").unwrap_or(&name);
@@ -648,7 +663,10 @@ impl Native {
             return Ok(vec![json!({ "Untagged": n })]);
         }
         let short = &image.id["sha256:".len()..][..12];
-        if let Some(c) = self.list().iter().find(|c| c.meta.lock().unwrap().image_id == image.id) {
+        if let Some(c) = self.list().iter().find(|c| c.meta.lock().unwrap().needs(&image.id)) {
+            if c.meta.lock().unwrap().image_id != image.id {
+                return Err(conflict(format!("{} was updated and can go back to this image. When the update is good: cr8 upgrade --done {0}", c.meta().name)));
+            }
             return Err(conflict(format!("conflict: unable to delete {key} (must be forced) - container {} is using its image {short}", &c.id[..12])));
         }
         if image.tags.len() > 1 && !force {
@@ -912,7 +930,7 @@ impl Native {
                 let l = match both {
                     Some(l) => l,
                     None => tokio::net::TcpListener::bind((crate::first(ip, "0.0.0.0"), *host)).await.map_err(|e| {
-                        let who = platform::port_blocked(*host).unwrap_or_else(|| e.to_string());
+                        let who = crate::names::blocked(*host).or_else(|| platform::port_blocked(*host)).unwrap_or_else(|| e.to_string());
                         format!("Bind for {}:{host} failed: port is already allocated. {who}", crate::first(ip, "0.0.0.0"))
                     })?,
                 };
@@ -959,9 +977,12 @@ impl Native {
         let spec = main_process(&m.config, &m.host);
         let doc = self.system_config(c, &m, &volume, address.as_ref());
         let volumes = if m.started == 0 || m.fill { m.mounts.clone() } else { vec![] };
+        let (n, c2, name) = (self.clone(), c.clone(), m.name.clone());
         let started = blocking(move || {
             setup::fill_volumes(&volumes, Path::new(&volume))?;
-            let system = System::start(&id, doc?)?;
+            let mut doc = doc?;
+            doc.setup.gifts = n.first_gifts(&c2, &name);
+            let system = System::start(&id, doc)?;
             let up = t0.elapsed();
             match system.run(&spec) {
                 Ok((process, pipes)) => Ok((system, process, pipes, up)),
@@ -1041,6 +1062,7 @@ impl Native {
             n.health = Value::Null;
         });
         *c.run.lock().unwrap() = Some(Run { system: system.clone(), process: process.clone(), helpers });
+        self.catch_up(c);
         self.touch_image(&m.image_id);
         self.container_event(c, "start", Value::Null);
         if has_health(&m.config) {
@@ -1440,7 +1462,9 @@ fn strings(v: &Value) -> Vec<String> {
 }
 
 fn arguments(config: &Value) -> Vec<String> {
-    [strings(&config["Entrypoint"]), strings(&config["Cmd"])].concat()
+    // --entrypoint "" arrives as one empty word, and means: none, not even the image's.
+    let first = strings(&config["Entrypoint"]);
+    [if first == [""] { vec![] } else { first }, strings(&config["Cmd"])].concat()
 }
 
 /// Quotes one argument so that Windows programs read it back unchanged.

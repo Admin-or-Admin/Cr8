@@ -869,7 +869,7 @@ impl Native {
         for (proto, ip, host, _) in &mut m.ports {
             if proto == "tcp" {
                 let l = tokio::net::TcpListener::bind((crate::first(ip, "0.0.0.0"), *host)).await.map_err(|e| {
-                    let who = platform::port_blocked(*host).unwrap_or_else(|| e.to_string());
+                    let who = crate::names::blocked(*host).or_else(|| platform::port_blocked(*host)).unwrap_or_else(|| e.to_string());
                     format!("Bind for {}:{host} failed: port is already allocated. {who}", crate::first(ip, "0.0.0.0"))
                 })?;
                 *host = l.local_addr()?.port();
@@ -1399,7 +1399,9 @@ fn strings(v: &Value) -> Vec<String> {
 }
 
 fn arguments(config: &Value) -> Vec<String> {
-    [strings(&config["Entrypoint"]), strings(&config["Cmd"])].concat()
+    // --entrypoint "" arrives as one empty word, and means: none, not even the image's.
+    let first = strings(&config["Entrypoint"]);
+    [if first == [""] { vec![] } else { first }, strings(&config["Cmd"])].concat()
 }
 
 /// Quotes one argument so that Windows programs read it back unchanged.

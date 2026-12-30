@@ -74,6 +74,9 @@ inline void drawIcon(QPainter *p, const QString &name, const QRectF &box, const 
         {"map", "M3.5 6.5L9 4L15 6.5L20.5 4L20.5 17.5L15 20L9 17.5L3.5 20ZM9 4L9 17.5M15 6.5L15 20"},
         {"image", "M12 4L21 9L12 14L3 9ZM3 14L12 19L21 14"},
         {"volume", "E12 6 7.5 3M4.5 6L4.5 18M19.5 6L19.5 18A12 18 7.5 3 180 180A12 12 7.5 3 180 180"},
+        {"network", "E12 5.5 2.7 2.7E5.5 18.5 2.7 2.7E18.5 18.5 2.7 2.7M12 8.2L12 12M5.5 15.8L5.5 12L18.5 12L18.5 15.8"},
+        {"device", "M12 21L12 5M9.5 7.5L12 3.5L14.5 7.5M12 17L6.5 14L6.5 10.5M12 14.5L17.5 11.5L17.5 8.5FE12 20.5 1.8 1.8E6.5 9.3 1.4 1.4M16 5.7L19 5.7L19 8.5L16 8.5Z"},
+        {"lock", "M5.5 11L18.5 11L18.5 20L5.5 20ZM8.5 11L8.5 8A12 8 3.5 3.5 180 -180L15.5 11"},
         {"clean", "M10 5L12 11L18 13L12 15L10 21L8 15L2 13L8 11ZM19 3L19 8M16.5 5.5L21.5 5.5"},
         {"bolt", "M13 3.5L6 13.5L11.5 13.5L10.5 20.5L18 10L12.5 10Z"},
         {"play", "FM8 5L19 12L8 19Z"},
@@ -867,14 +870,16 @@ public:
         wanted = text;
         rehighlight();
     }
+    int names = 0; // how much of every line is the container's name, which has a colour of its own
 
 protected:
     void highlightBlock(const QString &line) override {
         static const QRegularExpression time(R"(^\[?\d{4}[-/]\d\d[-/]\d\d[T ]\d\d:\d\d:\d\d\S*)"), bad(R"(\b(error|fatal|panic|exception|critical|emerg)\b)", QRegularExpression::CaseInsensitiveOption), warn(R"(\b(warn|warning)\b)", QRegularExpression::CaseInsensitiveOption);
         const auto c = Colors::now();
-        if (line.contains(bad)) setFormat(0, line.size(), c.red);
-        else if (line.contains(warn)) setFormat(0, line.size(), c.amber);
-        setFormat(0, time.match(line).capturedLength(), c.dim);
+        const QString said = line.mid(names);
+        if (said.contains(bad)) setFormat(names, said.size(), c.red);
+        else if (said.contains(warn)) setFormat(names, said.size(), c.amber);
+        setFormat(names, time.match(said).capturedLength(), c.dim);
         if (wanted.isEmpty()) return;
         QTextCharFormat mark;
         mark.setBackground(QColor(0xffd75e));

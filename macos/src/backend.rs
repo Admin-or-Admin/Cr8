@@ -165,7 +165,7 @@ impl Engine {
     pub async fn pass_machine(&self, m: Arc<Machine>, req: Request<Incoming>, path: &str) -> Res<Response<Body>> {
         let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && !p.starts_with("v1.")).collect();
         let method = req.method().clone();
-        let starts = method == Method::POST && matches!(parts[..], ["containers", _, "start" | "restart"] | ["_cr8", "containers", _, "edit"] | ["_cr8", "snapshots", _, _, "restore"]);
+        let starts = method == Method::POST && matches!(parts[..], ["containers", _, "start" | "restart"] | ["_cr8", "containers", _, "edit"] | ["_cr8", "snapshots", _, _, "restore"] | ["_cr8", "upgrades", ..] | ["_cr8", "networks", "move"]);
         let deletes = method == Method::DELETE || parts.last() == Some(&"prune") || path == "/_cr8/junk" && method == Method::POST;
         if let (true, ["containers", id, _]) = (starts, &parts[..])
             && let Err(e) = m.ports_free(id).await
@@ -226,6 +226,7 @@ impl Engine {
         }
         // The service in the machine knows the rest as well, and is next to the data.
         match self.machine().await {
+            Ok(Some(m)) if path.starts_with("/_cr8/devices") => Ok(crate::serial::handle(self, m, req, &path).await.unwrap_or_else(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))),
             Ok(Some(m)) => Ok(self.pass_machine(m, req, &path).await.unwrap_or_else(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))),
             Ok(None) => Err(req.into()),
             Err(e) => Ok(fail(StatusCode::BAD_GATEWAY, e)),

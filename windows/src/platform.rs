@@ -402,6 +402,13 @@ pub async fn before(engine: &Arc<Engine>, req: Request<Incoming>) -> Result<Resp
         Err(e) => crate::http::fail(hyper::StatusCode::BAD_GATEWAY, e),
     })
 }
+/// On Windows Home the machine makes the connection, because its networks are not those of Windows.
+pub async fn reach(engine: &Arc<Engine>, ip: &str, port: u16) -> Res<Box<dyn crate::http::Io>> {
+    if is_home() && engine.cfg.attach.is_empty() {
+        return Ok(Box::new(crate::lines::reach(&*crate::engine::machine(engine).await?, ip, port).await?));
+    }
+    Ok(Box::new(tokio::net::TcpStream::connect((ip, port)).await?))
+}
 pub use crate::engine::visit;
 pub fn closing() {}
 

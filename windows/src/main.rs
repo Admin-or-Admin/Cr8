@@ -18,8 +18,14 @@ mod insight;
 mod install;
 #[path = "../../shared/lines.rs"]
 mod lines;
+#[path = "../../shared/backups.rs"]
+mod backups;
+#[path = "../../shared/keep.rs"]
+mod keep;
 #[path = "../../shared/mcp.rs"]
 mod mcp;
+#[path = "../../shared/names.rs"]
+mod names;
 #[path = "../../shared/service.rs"]
 mod service;
 

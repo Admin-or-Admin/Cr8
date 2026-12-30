@@ -257,6 +257,7 @@ impl Machine {
         m.publish().await?;
         tokio::spawn(keep(Arc::downgrade(&m), m.full));
         tokio::spawn(follow(Arc::downgrade(&m)));
+        tokio::spawn(crate::serial::follow(Arc::downgrade(&m)));
         tokio::spawn(give_back(Arc::downgrade(&m), trims));
         tokio::spawn(tell_changes(Arc::downgrade(&m), changes));
         if tidy_days(cfg) > 0 {
@@ -382,7 +383,7 @@ impl Machine {
             // macOS lets two programs share a port when their addresses differ, and then the wrong one may answer.
             let taken = tokio::time::timeout(Duration::from_millis(300), tokio::net::TcpStream::connect(("127.0.0.1", port))).await.is_ok_and(|c| c.is_ok());
             if taken || listener(SocketAddr::new(ip, port)).is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse) {
-                let who = crate::platform::port_blocked(port).unwrap_or(format!("Port {port} is used by another program."));
+                let who = crate::names::blocked(port).or_else(|| crate::platform::port_blocked(port)).unwrap_or(format!("Port {port} is used by another program."));
                 return Err(format!("{who} Stop that program, or publish another port").into());
             }
         }

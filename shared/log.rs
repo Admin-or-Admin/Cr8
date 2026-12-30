@@ -63,6 +63,21 @@ impl Log {
         Ok(())
     }
 
+    /// Forgets everything written so far. Whoever follows goes on with what comes next.
+    pub fn clear(&self) -> Res<()> {
+        let mut slot = self.file.lock().unwrap();
+        *slot = None;
+        for f in [self.older(), self.path.clone()] {
+            match std::fs::remove_file(f) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        drop(slot);
+        self.changed.send_modify(|v| *v = ((*v >> 32) + 1) << 32);
+        Ok(())
+    }
+
     /// Reads from the oldest record, or only what is written from now on.
     pub fn reader(&self, from_end: bool) -> Reader<'_> {
         let slot = self.file.lock().unwrap();
@@ -171,6 +186,24 @@ mod tests {
         seen += early.all().len();
         assert_eq!(seen, 12_001, "a follower lost lines when the file was replaced");
         assert!(std::fs::metadata(dir.join("output.log")).unwrap().len() < LIMIT);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_cleared_log_goes_on() {
+        let dir = std::env::temp_dir().join(format!("cr8-log-clear-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = Log::new(&dir);
+        log.clear().unwrap(); // nothing there yet
+        log.write(1, b"old\n").unwrap();
+        let mut follower = log.reader(false);
+        let text = |r: Vec<Record>| r.into_iter().map(|r| String::from_utf8(r.data).unwrap()).collect::<Vec<_>>();
+        assert_eq!(text(follower.next()), ["old\n"]);
+        log.clear().unwrap();
+        assert!(follower.next().is_empty() && log.reader(false).all().is_empty());
+        log.write(1, b"new\n").unwrap();
+        assert_eq!(text(follower.next()), ["new\n"]);
+        assert_eq!(text(log.reader(false).all()), ["new\n"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

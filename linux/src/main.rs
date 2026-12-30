@@ -15,8 +15,14 @@ mod http;
 mod insight;
 #[path = "../../shared/install.rs"]
 mod install;
+#[path = "../../shared/backups.rs"]
+mod backups;
+#[path = "../../shared/keep.rs"]
+mod keep;
 #[path = "../../shared/mcp.rs"]
 mod mcp;
+#[path = "../../shared/names.rs"]
+mod names;
 #[path = "../../shared/service.rs"]
 mod service;
 #[path = "../../shared/socket.rs"]

@@ -70,6 +70,14 @@ impl AsyncWrite for Line {
 pub const API: u32 = 1;
 pub const PORTS: u32 = 2;
 
+/// The machine is being switched off. A request that still comes in must not start the engine again: its containers would run for a
+/// moment and then be cut off.
+static LEAVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn is_leaving() -> bool {
+    LEAVING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 pub fn is_guest() -> bool {
     std::env::var_os("CR8_GUEST").is_some()
 }
@@ -118,9 +126,13 @@ pub fn listen(engine: &Arc<Engine>) -> Res<()> {
         let e = e.clone();
         serve_connection(io, move |req| e.clone().handle(req))
     }));
-    tokio::spawn(each(ports, |io| async move {
-        if let Err(e) = connect(io).await {
-            eprintln!("a published port: {e}");
+    let e = engine.clone();
+    tokio::spawn(each(ports, move |io| {
+        let e = e.clone();
+        async move {
+            if let Err(e) = connect(&e, io).await {
+                eprintln!("a line from outside: {e}");
+            }
         }
     }));
     Ok(())
@@ -164,21 +176,26 @@ fn accept(port: u32) -> Res<tokio::sync::mpsc::Receiver<OwnedFd>> {
     Ok(rx)
 }
 
-/// The Mac sends one line, "tcp 8080" or "udp 8080", and gets that port's connection.
-async fn connect(mut io: Line) -> Res<()> {
+/// The Mac sends one line, "tcp 8080" or "udp 8080", and gets that port's connection. "at 10.210.0.2 80" leads to a container, and
+/// "serial NAME" is the line of a serial port of the Mac.
+async fn connect(engine: &Arc<Engine>, mut io: Line) -> Res<()> {
     let mut line = vec![];
     loop {
         match io.read_u8().await? {
             b'\n' => break,
-            b if line.len() < 32 => line.push(b),
+            b if line.len() < 64 => line.push(b),
             _ => return Err("not a port".into()),
         }
     }
     let line = String::from_utf8(line)?;
     let (kind, port) = line.split_once(' ').ok_or("not a port")?;
+    if kind == "serial" {
+        return engine.native().await?.serial_line(port, io).await;
+    }
+    let (ip, port) = if kind == "at" { port.split_once(' ').ok_or("not an address")? } else { ("127.0.0.1", port) };
     let port: u16 = port.parse()?;
-    if kind == "tcp" {
-        let mut to = TcpStream::connect(("127.0.0.1", port)).await?;
+    if kind == "tcp" || kind == "at" {
+        let mut to = TcpStream::connect((ip, port)).await?;
         to.set_nodelay(true)?;
         let _ = tokio::io::copy_bidirectional_with_sizes(&mut io, &mut to, 65536, 65536).await;
         return Ok(());
@@ -269,6 +286,7 @@ pub async fn handle(engine: &Arc<Engine>, req: Request<Incoming>) -> Response<Bo
             reply(&json!("ok"))
         }
         "/_vm/off" => {
+            LEAVING.store(true, std::sync::atomic::Ordering::SeqCst);
             engine.stop().await;
             // What was deleted a moment ago gives its space back before the machine is gone.
             let _ = tokio::time::timeout(std::time::Duration::from_secs(5), trim()).await;

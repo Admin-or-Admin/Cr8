@@ -259,6 +259,11 @@ impl Native {
                 }
                 Ok(reply(&json!({ "ImagesDeleted": out, "SpaceReclaimed": before.saturating_sub(self.layers_size()) })))
             }
+            ("GET", ["distribution", name @ .., "json"]) => {
+                let (name, login) = (Ref::parse(&name.join("/"))?, login_in(&req)?);
+                let digest = blocking(move || Registry::new(&name, login).manifest(&name.tag)).await?.1;
+                Ok(reply(&json!({ "Descriptor": { "digest": digest } })))
+            }
             ("GET", ["images", name @ .., "json"]) => {
                 let i = self.image(&name.join("/"))?;
                 Ok(reply(&image_details(&i)))
@@ -360,6 +365,7 @@ impl Native {
         }
         match (req.method().as_str(), rest) {
             ("POST", ["start"]) => self.start(&c).await.and_then(|()| done()),
+            ("DELETE", ["logs"]) => blocking(move || c.log.clear()).await.map_err(Into::into).and_then(|()| done()),
             ("POST", ["stop"]) => {
                 let t = seconds(&q("t"), &c);
                 self.stop(&c, t).await.and_then(|()| done())
