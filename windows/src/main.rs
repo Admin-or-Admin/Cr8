@@ -27,6 +27,7 @@ mod service;
 mod engine;
 mod machine;
 mod platform;
+mod settings;
 #[path = "engine/mod.rs"]
 mod windows_engine;
 
@@ -45,5 +46,8 @@ fn main() -> ExitCode {
 
 /// Every command that is not about Cr8 itself.
 async fn command(args: &[String]) -> Res<u8> {
+    if args[0] == "settings" {
+        return settings::cli(&args[1..]).await.map(|()| 0);
+    }
     cli::main(args).await
 }
