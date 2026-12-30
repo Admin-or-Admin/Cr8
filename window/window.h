@@ -1901,7 +1901,10 @@ private:
             else if (what == "camera") snap(row->id());
             else if (what == "back") snapshotDialog(row->id());
         };
-        auto *top = header(Volumes, "Volumes", {search(Volumes, "Find a volume")});
+        auto *backups = new Button(Button::Plain, "save", "Backups");
+        backups->setToolTip("Save all volumes to a folder every day");
+        connect(backups, &QPushButton::clicked, this, [this] { get("/_cr8/backups", [this](const QJsonDocument &now) { backupsDialog(now); }); });
+        auto *top = header(Volumes, "Volumes", {backups, search(Volumes, "Find a volume")});
         volumeViews = new QStackedWidget;
         volumeViews->addWidget(stack({top, shelve(Volumes, volumes, new Empty("volume", "No volumes yet", "Volumes keep data when a container is deleted. They show up here once a container uses one."))}));
         volumeViews->addWidget(filesPage());
@@ -2233,6 +2236,139 @@ private:
         line->addWidget(add);
         l->addLayout(line);
         d->open();
+    }
+
+    // Backups that make themselves: where to, how often, and what there is.
+    void backupsDialog(const QJsonDocument &now) {
+        if (findChild<QDialog *>("backups")) return;
+        auto *d = new QDialog(this);
+        d->setObjectName("backups");
+        d->setAttribute(Qt::WA_DeleteOnClose);
+        d->setWindowTitle("Backups");
+        d->resize(720, 520);
+        auto *l = new QVBoxLayout(d);
+        l->setContentsMargins(20, 16, 20, 16);
+        l->setSpacing(12);
+        l->addWidget(words("Saves every ticked volume to a folder, best on another drive. A database is only paused for a moment. The oldest backups go once there is a new one.", true));
+        auto *where = new QHBoxLayout;
+        auto *folder = new QLineEdit(now["Folder"].toString());
+        folder->setObjectName("folder");
+        folder->setPlaceholderText("Folder for the backups");
+        auto *pick = new Button(Button::Plain, "folder", "Choose…");
+        connect(pick, &QPushButton::clicked, d, [=] {
+            if (const auto dir = QFileDialog::getExistingDirectory(d, "Choose a folder for the backups"); !dir.isEmpty()) folder->setText(dir);
+        });
+        where->addWidget(folder, 1);
+        where->addWidget(pick);
+        l->addLayout(where);
+        auto *how = new QHBoxLayout;
+        auto *every = new QComboBox;
+        for (const auto &[hours, name] : {std::pair(1, "Every hour"), std::pair(6, "Every 6 hours"), std::pair(24, "Every day"), std::pair(168, "Every week")}) every->addItem(name, hours);
+        const int hours = now["Every"].toInt(24);
+        if (every->findData(hours) < 0) every->addItem(QString("Every %1 hours").arg(hours), hours); // set with the command
+        every->setCurrentIndex(every->findData(hours));
+        auto *keep = new QSpinBox;
+        keep->setRange(1, 10000);
+        keep->setPrefix("Keep ");
+        keep->setSuffix(" of each");
+        keep->setValue(now["Keep"].toInt(7));
+        keep->setMinimumWidth(150);
+        how->addWidget(every);
+        how->addWidget(keep);
+        how->addStretch();
+        l->addLayout(how);
+        const bool on = now["On"].toBool();
+        const auto when = [](const QJsonValue &at) { return QLocale().toString(QDateTime::fromSecsSinceEpoch(qint64(at.toDouble())), QLocale::ShortFormat); };
+        const QString problem = now["Problem"].toString(), busy = now["Busy"].toString();
+        auto *state = words(!problem.isEmpty() ? problem : !busy.isEmpty() ? "Saving " + busy + " right now." : on ? "On. The next round begins " + when(now["Next"]) + "." : "Off.", problem.isEmpty());
+        l->addWidget(state);
+        auto *all = new List({"Volume", "Backups", ""});
+        all->widths({170, 110});
+        all->setSelectionMode(QAbstractItemView::NoSelection);
+        fill(all, now["Volumes"].toArray(), [&](const QJsonObject &v) {
+            const QString name = v["Name"].toString(), wrong = v["Problem"].toString();
+            const int count = v["Count"].toInt();
+            auto *row = new Row({name});
+            List::height(row, 56);
+            row->setData(0, Qt::UserRole, name);
+            row->setCheckState(0, v["Skip"].toBool() ? Qt::Unchecked : Qt::Checked);
+            row->setData(0, List::Sub, !wrong.isEmpty() ? "Failed: " + wrong : v["At"].toDouble() ? "last " + when(v["At"]) : "not saved yet");
+            row->number(1, count ? QString("%1, %2").arg(count).arg(sizeText(v["Size"].toDouble())) : "None", count);
+            row->setData(1, List::Pill, int(!wrong.isEmpty() ? Tone::Bad : count ? Tone::Good : Tone::Plain));
+            if (count) row->setData(2, List::Links, QStringList{"Put back"});
+            return row;
+        });
+        all->hit = [=, this](Row *row, const QString &what) {
+            if (what == "link Put back") restoreDialog(row->id(), d);
+        };
+        l->addWidget(all, 1);
+        const auto send = [=, this](bool turn, const std::function<void()> &then) {
+            QJsonArray skip;
+            for (int i = 0; i < all->topLevelItemCount(); i++) if (all->topLevelItem(i)->checkState(0) == Qt::Unchecked) skip << all->topLevelItem(i)->data(0, Qt::UserRole).toString();
+            const QJsonObject wish{{"On", turn}, {"Folder", folder->text().trimmed()}, {"Every", every->currentData().toInt()}, {"Keep", keep->value()}, {"Skip", skip}};
+            call("POST", "/_cr8/backups", QJsonDocument(wish).toJson(QJsonDocument::Compact), [=](auto &) { d->close(); then(); }, [=](const QString &e, int) { state->setText(e); state->setStyleSheet("color: " + Colors::now().red.name()); });
+        };
+        auto *line = new QHBoxLayout;
+        if (on) {
+            auto *off = new Button(Button::Plain, "close", "Turn off");
+            connect(off, &QPushButton::clicked, d, [=, this] { send(false, [this] { good("No more backups are made. Those there are stay"); }); });
+            line->addWidget(off);
+        }
+        line->addStretch();
+        if (on) {
+            auto *run = new Button(Button::Plain, "save", "Save and back up now");
+            connect(run, &QPushButton::clicked, d, [=, this] {
+                send(true, [this] {
+                    toast->say("Backing up", Tone::Plain, 0);
+                    call("POST", "/_cr8/backups/run", {}, [this](auto &) { good("Backed up all volumes"); });
+                });
+            });
+            line->addWidget(run);
+        }
+        auto *yes = new Button(Button::Primary, "check", on ? "Save" : "Turn on");
+        connect(yes, &QPushButton::clicked, d, [=, this] { send(true, [this, on] { good(on ? "Saved" : "Backups are on. The first round begins within a minute"); }); });
+        line->addWidget(yes);
+        l->addLayout(line);
+        d->open();
+    }
+
+    void restoreDialog(const QString &volume, QDialog *over) {
+        get("/_cr8/backups/files?volume=" + enc(volume), [=, this, over = QPointer(over)](const QJsonDocument &files) {
+            if (!over) return;
+            auto *d = new QDialog(over);
+            d->setObjectName("restore");
+            d->setAttribute(Qt::WA_DeleteOnClose);
+            d->setWindowTitle("Put back " + volume);
+            d->resize(520, 360);
+            auto *l = new QVBoxLayout(d);
+            l->setContentsMargins(20, 16, 20, 16);
+            l->setSpacing(12);
+            l->addWidget(words("Containers that use this volume stop and start again. How it is now is kept as a snapshot.", true));
+            auto *all = new List({"Made", "Size", ""});
+            all->widths({90, 110});
+            fill(all, files.array(), [&](const QJsonObject &f) {
+                const QString file = f["File"].toString();
+                auto made = QDateTime::fromString(file.right(QString("2026-12-30 14.05.09 UTC.tar.gz").size()).left(19), "yyyy-MM-dd HH.mm.ss");
+                made.setTimeZone(QTimeZone::UTC);
+                auto *row = new Row({QString()});
+                List::height(row, 44);
+                row->number(0, QLocale().toString(made.toLocalTime(), QLocale::ShortFormat), double(made.toSecsSinceEpoch()));
+                row->setData(0, Qt::UserRole, file);
+                row->number(1, sizeText(f["Size"].toDouble()), f["Size"].toDouble());
+                row->setData(2, List::Links, QStringList{"Put back"});
+                return row;
+            });
+            all->sortByColumn(0, Qt::DescendingOrder);
+            all->hit = [=, this](Row *row, const QString &what) {
+                if (what != "link Put back") return;
+                toast->say("Putting " + volume + " back", Tone::Plain, 0);
+                act({{"POST", "/_cr8/backups/restore?volume=" + enc(volume) + "&file=" + enc(row->id()), {}}}, volume + " is back at: " + row->text(0));
+                d->close();
+                if (over) over->close();
+            };
+            l->addWidget(all, 1);
+            d->open();
+        });
     }
 
     void backUp(const QString &name) {

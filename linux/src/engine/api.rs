@@ -283,6 +283,11 @@ impl Native {
             ("POST", ["_cr8", "snapshots"]) => Ok(created(&self.save_snapshot(&q("volume"), &q("name")).await?)),
             ("POST", ["_cr8", "snapshots", volume, "rename"]) => self.move_snapshots(volume, &q("to")).await.map(|()| reply(&json!("ok"))),
             ("POST", ["_cr8", "snapshots", volume, id, "restore"]) => Ok(reply(&self.restore_snapshot(volume, id).await?)),
+            ("GET", ["_cr8", "snapshots", volume, id, "archive"]) => Ok(streaming("application/gzip", self.pack_snapshot(volume, id)?)),
+            ("POST", ["_cr8", "snapshots", volume, "archive"]) => {
+                let name = q("name");
+                Ok(created(&self.unpack_snapshot(volume, &name, req).await?))
+            }
             ("DELETE", ["_cr8", "snapshots", volume, id]) => self.remove_snapshot(volume, id).await.map(|()| reply(&json!("ok"))),
             ("POST", ["_cr8", "build-gift"]) => {
                 let gift = serde_json::from_value(json_in(req).await?)?;

@@ -13,6 +13,8 @@ mod http;
 mod insight;
 #[path = "../../shared/lines.rs"]
 mod lines;
+#[path = "../../shared/backups.rs"]
+mod backups;
 #[path = "../../shared/keep.rs"]
 mod keep;
 #[path = "../../shared/mcp.rs"]

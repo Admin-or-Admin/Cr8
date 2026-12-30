@@ -522,6 +522,18 @@ snapshot() {
   $cr8 snapshot restore data "before the change" -y >/dev/null; same "a deleted volume comes back" "$($cr8 run --rm -v data:/d test:1 cat /d/v)" one
   has "delete" "$($cr8 snapshot rm data paused)" '^[0-9]{14}$'; refuse "it is gone" $cr8 snapshot restore data paused -y; $cr8 snapshot rm data $($cr8 snapshot ls data -q) >/dev/null; same "nothing is left" "$(ls -A data/snapshots | wc -l)" 0
   $cr8 volume rm data >/dev/null
+  has "backups are off at first" "$($cr8 backup)" 'No backups are made'; refuse "a folder that is not there" $cr8 backup on "$dir/nowhere"; refuse "not among the volumes themselves" $cr8 backup on "$dir/data/volumes"
+  mkdir -p saves; check "backups on" $cr8 backup on saves --every 12h --keep 2 --skip unwanted; has "says how" "$(cat out.txt)" "$dir/saves every 12 hours, and the newest 2 stay"
+  $cr8 run -d --name bk -v pg:/d -v unwanted:/u -v /anon test:1 sh -c 'echo one >/d/v; mkdir -m 710 /d/sub; ln -s v /d/l; chown -R 5:6 /d; chmod 700 /d; exec sleep 1000' >/dev/null; until_ok $cr8 exec bk test -h /d/l; sleep .2
+  check "now" $cr8 backup now; has "one of each volume with a name" "$(cat out.txt | tr '\n' ' ')" 'pg +20[0-9: -]+ +1 .*unwanted +never +0'; same "a plain archive" "$(tar -xzOf saves/pg/*.tar.gz v)" one; same "for nobody else to read" "$(stat -c %a saves/pg/*.gz)" 600
+  same "and no snapshot stays behind" "$($cr8 snapshot ls -q pg 2>/dev/null | wc -l)" 0; echo mine >"saves/pg/pg my own.tar.gz"; first=$($cr8 backup ls -q pg)
+  $cr8 exec bk sh -c 'echo two >/d/v; rm /d/l; chmod 755 /d'; sleep 1; $cr8 backup now pg >/dev/null; refuse "putting back asks first" $cr8 backup restore pg
+  check "restore the first" $cr8 backup restore pg -y "$first"; same "everything is as it was, also the top folder" "$($cr8 exec bk sh -c 'cat /d/v /d/l; stat -c "%a %u:%g" /d /d/sub' | tr '\n' ' ')" "one one 700 5:6 710 5:6 "; has "how it was is kept" "$($cr8 snapshot ls pg --format '{{.Name}}' | tr '\n' ',')" '^Before going back,$'
+  sleep 1; $cr8 backup now pg >/dev/null; same "only the newest stay, and files of others" "$($cr8 backup ls -q pg | wc -l) $($cr8 backup ls -q pg | grep -cF "$first") $(ls saves/pg | wc -l)" "2 0 3"
+  mv saves away; mkdir saves; refuse "a drive that is not connected" $cr8 backup now; same "nothing is written in its place" "$(ls -A saves | wc -l)" 0; has "says so" "$($cr8 backup; true)" 'connect it'; rmdir saves; mv away saves
+  $cr8 rm -fv bk >/dev/null; $cr8 volume rm pg >/dev/null; $cr8 backup restore pg -y >/dev/null; same "brings a deleted volume back" "$($cr8 run --rm -v pg:/d test:1 cat /d/v)" one
+  head -c 100 "saves/pg/$($cr8 backup ls -q pg | head -1)" >cut; cat cut >"saves/pg/pg 2030-01-01 00.00.00 UTC.tar.gz"; refuse "a damaged backup" $cr8 backup restore pg -y; same "changes nothing" "$($cr8 run --rm -v pg:/d test:1 cat /d/v)" one
+  check "backups off" $cr8 backup off; has "the backups stay" "$($cr8 backup)" 'pg .* 3 '; $cr8 snapshot rm pg $($cr8 snapshot ls pg -q) >/dev/null; $cr8 volume rm pg unwanted >/dev/null; rm -r saves
 }
 
 github() {

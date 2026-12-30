@@ -28,6 +28,7 @@ public:
     QJsonDocument edited, changed;
     QStringList snapped{""};
     QStringList asked; // what was done to networks
+    QStringList saves; // backups
     QStringList cleared; // logs
     QString named; // how names were turned on
     double said = 0; // what went between the containers
@@ -77,6 +78,9 @@ private:
             stopped = true;
             return QTimer::singleShot(400, s, [=] { say(QJsonDocument(QJsonObject())); });
         }
+        if (path.startsWith("/_cr8/backups") && method != "GET") return saves << method + ' ' + path + ' ' + inside + ' ' + sent, object({});
+        if (path == "/_cr8/backups/files") return list({QJsonObject{{"File", "shop_pgdata 2026-12-30 02.00.00 UTC.tar.gz"}, {"Size", 84e6}}, QJsonObject{{"File", "shop_pgdata 2026-12-29 02.00.00 UTC.tar.gz"}, {"Size", 82e6}}});
+        if (path == "/_cr8/backups") return object({{"On", true}, {"Folder", "/Volumes/Backup"}, {"Every", 24}, {"Keep", 7}, {"Next", 1798682400}, {"Busy", ""}, {"Problem", ""}, {"Volumes", QJsonArray{QJsonObject{{"Name", "shop_pgdata"}, {"At", 1798596000}, {"Count", 7}, {"Size", 584e6}}, QJsonObject{{"Name", "grafana"}, {"Problem", "No space left on device"}, {"Count", 1}, {"Size", 2e6}, {"At", 1798509600}}, QJsonObject{{"Name", "old_backup"}, {"Skip", true}}}}});
         if (path.startsWith("/_cr8/snapshots") && method != "GET") return snapped << method + " " + path, object({{"Id", "1"}});
         if (path == "/_cr8/snapshots") return list({QJsonObject{{"Id", "20261229140000"}, {"Name", "before the migration"}, {"Volume", "shop_pgdata"}, {"Created", QDateTime::currentSecsSinceEpoch() * 1e9 - 7200e9}, {"Size", 612e6}, {"New", 9.4e6}}, QJsonObject{{"Id", "20261228090000"}, {"Name", ""}, {"Volume", "shop_pgdata"}, {"Created", QDateTime::currentSecsSinceEpoch() * 1e9 - 100000e9}, {"Size", 598e6}, {"New", 598e6}}});
         if (path == "/_cr8/settings" && method == "POST") return changed = QJsonDocument::fromJson(sent), object({});
@@ -510,6 +514,33 @@ int main(int argc, char **argv) {
         check(waitFor([&] { return find(w.volumes, "shop_pgdata")->data(0, List::Sub).toString().startsWith("2 snapshots, the last 2 hours"); }) && find(w.volumes, "grafana")->data(2, List::Buttons).toStringList().contains("camera|Save a snapshot"), "shows which volumes have snapshots");
         w.volumes->hit(static_cast<Row *>(find(w.volumes, "grafana")), "camera");
         check(waitFor([&] { return service.snapped.contains("POST /_cr8/snapshots"); }), "saves one with one click");
+        const auto backups = [&] {
+            for (auto *b : w.findChildren<QPushButton *>()) if (b->text() == "Backups") b->click();
+            waitFor([&] { return w.findChild<QDialog *>("backups"); });
+            return w.findChild<QDialog *>("backups");
+        };
+        if (auto *d = backups(); d) {
+            auto *list = static_cast<List *>(d->findChild<QTreeWidget *>());
+            check(says(d, "On. The next round") && find(list, "grafana")->data(0, List::Sub) == "Failed: No space left on device" && find(list, "old_backup")->checkState(0) == Qt::Unchecked, "shows how the backups are doing");
+            waitFor([t = QDeadlineTimer(200)] { return t.hasExpired(); });
+            d->grab().save(out.filePath("backups.png"));
+            find(list, "grafana")->setCheckState(0, Qt::Unchecked);
+            for (auto *b : d->findChildren<QPushButton *>()) if (b->text() == "Save") b->click();
+            check(waitFor([&] { return !service.saves.isEmpty(); }) && service.saves[0].contains(R"("Skip":["grafana","old_backup"])") && service.saves[0].contains(R"("Folder":"/Volumes/Backup")"), "changes what is saved");
+            waitFor([&] { return !w.findChild<QDialog *>("backups"); });
+        }
+        if (auto *d = backups(); d) {
+            auto *list = static_cast<List *>(d->findChild<QTreeWidget *>());
+            list->hit(static_cast<Row *>(find(list, "shop_pgdata")), "link Put back");
+            waitFor([&] { return d->findChild<QDialog *>("restore"); });
+            waitFor([t = QDeadlineTimer(200)] { return t.hasExpired(); });
+            auto *r = d->findChild<QDialog *>("restore");
+            r->grab().save(out.filePath("restore.png"));
+            auto *files = static_cast<List *>(r->findChild<QTreeWidget *>());
+            files->hit(static_cast<Row *>(files->topLevelItem(1)), "link Put back");
+            check(waitFor([&] { return service.saves.last().startsWith("POST /_cr8/backups/restore"); }), "puts a backup back");
+            waitFor([&] { return !w.findChild<QDialog *>("backups"); });
+        }
         clickInRow(w.volumes, find(w.volumes, "shop_pgdata"), 0);
         check(waitFor([&] { return w.files->isVisible() && w.files->topLevelItemCount() == 7; }) && says(&w, "7 items"), "shows the files in a volume");
         check(w.files->topLevelItem(0)->text(0) == "base & more" && w.files->topLevelItem(1)->text(0) == "pg_wal" && w.files->topLevelItem(2)->text(0) != "pg_wal", "folders first");

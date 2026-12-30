@@ -1,6 +1,6 @@
 //! The background service: runs the engine or connects to one, and speeds up health checks.
 //! What differs between the systems is in `backend`: where the engine is, and how to reach volumes.
-use crate::{Config, Res, backend, detour, http::*, insight, names, platform};
+use crate::{Config, Res, backend, backups, detour, http::*, insight, names, platform};
 use http_body_util::{BodyExt, Limited};
 use hyper::{Method, Request, Response, StatusCode, Uri, body::Incoming, header};
 use serde_json::{Value, json};
@@ -37,6 +37,10 @@ impl Engine {
         if path == "/_cr8/names" {
             // Not in the machine on a Mac or Windows Home, because browsers are out here.
             return names::answer(&self, req.method(), req.uri()).await.map_or_else(|e| fail(StatusCode::CONFLICT, e), |v| reply(&v));
+        }
+        if path.starts_with("/_cr8/backups") {
+            // Here as well, because the folder they go to is on this computer.
+            return backups::answer(&self, req).await;
         }
         // What only one system knows. It gives back what it leaves to us.
         let req = match platform::before(&self, req).await {
@@ -221,7 +225,7 @@ async fn remove_junk(req: Request<Incoming>) -> Res<Response<Body>> {
     Ok(reply(&json!({ "freed": freed, "problems": problems })))
 }
 
-fn valid_volume(name: &str) -> Res<()> {
+pub fn valid_volume(name: &str) -> Res<()> {
     let ok = name.starts_with(|c: char| c.is_ascii_alphanumeric()) && name.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c));
     if ok { Ok(()) } else { Err(format!("{name:?} is not a valid volume name").into()) }
 }
@@ -282,6 +286,7 @@ pub async fn serve(cfg: Config, stop: impl Future<Output = ()>) -> Res<()> {
     let mut listener = platform::Listener::bind(&crate::sock(), &engine.cfg.owner)?;
     platform::serving(&engine)?;
     names::resume(&engine);
+    backups::resume(&engine);
     // Containers with a restart policy must come back after a reboot.
     let e = engine.clone();
     tokio::spawn(async move {

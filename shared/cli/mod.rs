@@ -1,6 +1,7 @@
 //! The command line: every command people know from Docker, answered by talking to the engine directly.
 //! Nothing here starts a program that comes from Docker.
 mod args;
+mod backup;
 pub mod build;
 pub mod containers;
 mod detect;
@@ -89,6 +90,7 @@ pub async fn main(args: &[String]) -> Res<u8> {
         "github" => github::main(rest).await,
         "init" => detect::init(rest).await,
         "snapshot" | "snapshots" => snapshots::main(rest).await,
+        "backup" | "backups" => backup::main(rest).await,
         "upgrade" | "upgrades" => upgrade::main(rest).await,
         "names" => system::names(rest).await,
         "login" => login::login(rest).await,

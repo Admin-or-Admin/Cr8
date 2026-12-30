@@ -42,6 +42,7 @@ These are problems people often report with Docker and Docker Desktop, and what 
 | To change a port or variable, the container has to be made again | Select it and press Change. What was saved inside stays |
 | Volumes cannot be renamed | `cr8 volume rename A B`, instantly |
 | Updating an image means making the container again, and there is no way back from a bad update | `cr8 upgrade NAME` keeps everything else, and goes back by itself when the new image does not run well. [How it works](#updates) |
+| Volumes have no backups of their own, and people put together scripts | `cr8 backup on FOLDER` saves them every day, deletes the oldest, and [puts one back](#backups) with one command |
 | A container starts slowly, and you cannot see why | `cr8 why NAME` shows where the time goes |
 | Accounts, and paid plans for larger companies | None. Cr8 is free and open source, for everyone |
 
@@ -87,6 +88,7 @@ Each has `--help`; [what they do not do](#command-line-limits) is listed below.
 | `cr8 names on` | opens containers [by name](#names-in-the-browser) in the browser, without publishing ports |
 | `cr8 logs --clear NAME` | deletes what a container has written so far; `cr8 compose logs --clear` does it for a whole project |
 | `cr8 snapshot save NAME` | keeps how a database or other volume is, to [go back to it](#snapshots) later |
+| `cr8 backup on FOLDER` | saves every volume there each day, and deletes the [oldest backups](#backups) |
 | `cr8 upgrade` | shows which containers have a newer image; `cr8 upgrade NAME` [changes over to it](#updates), and `--undo` goes back |
 | `cr8 github run REPO` | clones a repository of yours, builds it and starts it, [all at once](#your-github-repositories) |
 | `cr8 init` | writes a Dockerfile and a compose file for a project that has [none](#without-a-dockerfile) |
@@ -265,6 +267,27 @@ In a terminal, with the name of a volume or of the container that uses it:
   `cr8 snapshot rm`, or "Free up space", which lists snapshots without a volume.
 - A snapshot is on the same disk as the volume, so it is no backup. For that there is `cr8 volume export`.
 - It works with Cr8's own engine on Linux and macOS, not on Windows yet. A container started with `--rm` has to be stopped by you before going back.
+
+## Backups
+
+Snapshots are on the same disk as the volumes. For the day that disk breaks, Cr8 also saves volumes to a folder of your choice, best on another drive:
+
+    cr8 backup on /Volumes/Backup --every 1d --keep 7      # --skip VOLUME leaves one out
+    cr8 backup                                             # how it is going
+    cr8 backup now
+    cr8 backup restore shop_pgdata                         # the newest, or name one from: cr8 backup ls shop_pgdata
+    cr8 backup off
+
+In the window it is under Volumes, **Backups**. The background service makes them, also while the window is closed. When the computer was off or
+asleep at the time, it catches up.
+
+- Every backup is a plain `.tar.gz` that any program can open. The files are only readable by you, and are not encrypted.
+- A database is only paused for the moment that its snapshot takes. For that time, the disk needs room for a copy of the volume.
+- Only volumes with a name are saved, not those that a container made for itself, and not folders of your computer.
+- The oldest go only once there is a new one, and only files that Cr8 named itself.
+- When the drive is not connected, nothing is written anywhere else, and `cr8 backup` and the window say so.
+- Windows containers, and other engines that Cr8 controls, have no snapshots. Containers are paused there until the backup is written, where that is
+  possible, and restoring means deleting the volume and using `cr8 volume import`.
 
 ## Updates
 
