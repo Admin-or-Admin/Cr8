@@ -1,24 +1,143 @@
-<p align="center"><img src="logo/cr8-name.png" alt="Cr8, native container engine" height="360"></p>
+<p align="center"><img src="logo/cr8.svg" alt="" height="150"></p>
 
-# Cr8
+<h1 align="center">Cr8</h1>
 
-A container platform for Linux, Windows and macOS, written in Rust, with its own engine, command line, Compose and native Qt window.
-No account, no WSL, and no virtual machine except on a Mac and Windows Home, which cannot run Linux programs without one.
+<p align="center"><b>A container platform for Linux, macOS and Windows, with an engine of its own.</b><br>
+Build, run and manage containers from one small program, in a native window or in the terminal. Written in Rust.</p>
 
-- **Linux:** runs Linux images directly on the Linux kernel, with its own engine.
-- **Windows:** runs Windows images directly on the Windows kernel, also with its own engine. Windows Home does not allow that, so there Cr8 runs Linux images, with its Linux engine in a small Linux machine of its own, without WSL.
-- **macOS:** runs Linux images with the engine from Linux. It works inside a small Linux machine that is part of Cr8,
-  starts in under 0.4 seconds and needs nothing else: no Docker Desktop, OrbStack or Colima.
+<p align="center">
+  <a href="#install"><img src="docs/icons/linux.svg" alt="Linux" height="52"></a>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="#install"><picture><source srcset="docs/icons/macos-dark.svg" media="(prefers-color-scheme: dark)"><img src="docs/icons/macos.svg" alt="macOS" height="52"></picture></a>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="#install"><img src="docs/icons/windows.svg" alt="Windows" height="52"></a>
+</p>
 
-Nothing in Cr8 comes from Docker: not the engine, not containerd or runc, and also not the command line or Compose. Linux images do not run on Windows Pro and Server yet: they need a Linux kernel.
+<p align="center">
+  <a href="https://github.com/Admin-or-Admin/Cr8/releases/latest"><img src="https://img.shields.io/github/v/release/Admin-or-Admin/Cr8?label=release&color=0969da" alt="Newest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-0969da" alt="License: Apache 2.0"></a>
+  <img src="https://img.shields.io/badge/engine-Rust-b7410e?logo=rust&logoColor=white" alt="The engine is written in Rust">
+  <img src="https://img.shields.io/badge/window-Qt%206-41cd52?logo=qt&logoColor=white" alt="The window is made with Qt 6">
+  <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/pull%20requests-welcome-2da44e" alt="Pull requests are welcome"></a>
+</p>
 
-In our tests on Linux, a container starts in 38 ms instead of Docker's 333 ms, and the idle engine uses 3 MB instead of 57 MB.
-On a Mac, a container takes 15 ms instead of 140 ms, and the engine starts in 0.37 s instead of 12.4 s.
-On a Mac, a project with 11 services uses 2.9 GB instead of 4.4 GB. See [Tests and benchmarks](#tests-and-benchmarks).
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#tests-and-benchmarks">Benchmarks</a> ·
+  <a href="#use">Commands</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#contributing">Contributing</a>
+</p>
 
-**Hot reload is built in:** save a file, and Cr8 builds and swaps in the new version in the background, on a timer you choose. Even the page in your browser reloads. [How it works](#hot-reload).
+<picture>
+  <source srcset="docs/shots/dark.png" media="(prefers-color-scheme: dark)">
+  <img src="docs/shots/containers.png" alt="The Cr8 window: containers with their state, ports, processor and memory use, and the log of the selected one">
+</picture>
 
-## What Cr8 can do
+Nothing in Cr8 comes from Docker: not the engine, not containerd or runc, and also not the command line or Compose. Your images, Dockerfiles and compose
+files work, and so do the commands you know, with a few [limits](#command-line-limits). There is no account and no paid plan, for people and companies alike.
+
+| | Runs | How |
+|---|---|---|
+| **Linux** | Linux images | directly on the Linux kernel |
+| **macOS** | Linux images | the same engine, in a small Linux machine that is part of Cr8 and starts in 0.37 s. No Docker Desktop, OrbStack or Colima |
+| **Windows** Pro and Server | Windows images | directly on the Windows kernel. Linux images do not run there yet |
+| **Windows** Home | Linux images | the same small Linux machine, without WSL |
+
+## The numbers
+
+Cr8 against Docker's engine, on the same computer with the same images. Bold is the better one.
+
+| | Linux | macOS | Windows |
+|---|---|---|---|
+| **Run a container** | **38 ms**, Docker 333 ms | **15 ms**, Docker 140 ms | 8.35 s, Docker 8.42 s |
+| **Run many** | 30 in a row: **0.27 s**, Docker 3.4 s | 30 at once: **0.12 s**, Docker 1.55 s | 10 at once: 84.5 s, Docker **79.7 s** |
+| **Memory with no containers** | **3 MB**, Docker 57 MB | **322 MB**, and about 10 MB after a minute, Docker 1087 MB | **4.4 MB**, Docker 30.4 MB |
+| **Compared with** | Docker 29.10.2 | Docker's engine in Colima 0.10.1 | Docker 29.10.2, its engine for Windows images |
+
+On Windows, nearly all of the time is Windows itself, so both take about as long. [All measurements](#tests-and-benchmarks), also those where Docker wins, are below.
+
+## Contents
+
+- **Start:** [Features](#features) · [Install](#install) · [Quick start](#quick-start) · [Commands](#use) · [Coming from Docker Desktop or Colima](#coming-from-colima-or-docker-desktop-macos)
+- **Develop:** [Hot reload](#hot-reload) · [Your GitHub repositories](#your-github-repositories) · [Projects without a Dockerfile](#without-a-dockerfile) · [A shell for every container](#a-shell-for-every-container) · [AI tools](#ai-tools-mcp)
+- **Connect:** [Networks](#networks) · [Names in the browser](#names-in-the-browser) · [USB devices](#usb-and-other-devices) · [Graphics cards](#graphics-cards)
+- **Look after your data:** [Snapshots](#snapshots) · [Backups](#backups) · [Updates](#updates) · [Where things are kept](#where-things-are-kept-macos) · [Disk space](#disk-space-macos)
+- **Measured:** [Linux](#linux-against-docker) · [macOS](#macos-against-docker-in-colima) · [Windows](#windows-against-dockers-windows-engine) · [Features](#other-things-we-measured) · [Tests](#what-is-tested)
+- **Limits:** [Command line](#command-line-limits) · [Linux](#linux-limits) · [macOS](#macos-limits) · [Windows](#windows-limits)
+
+## Features
+
+**Develop**
+
+- **[Hot reload](#hot-reload):** save a file, and Cr8 builds and swaps in the new version in the background. The page in your browser reloads too. If the build fails, the old version keeps running.
+- **[Run any repository](#your-github-repositories):** clone, build and start one from GitHub with one click. If it has no Dockerfile, Cr8 looks at the code and writes one.
+- **[A shell for every container](#a-shell-for-every-container):** also for small images that have no shell or tools.
+- **Logs of a whole project:** all its containers in one log, in the order things happened, to search and to clear.
+- **A map of a project:** which containers talk to each other right now, at which port, and how much data flows.
+
+**Connect**
+
+- **[Networks](#networks):** see who can reach what, and test a connection from inside a container. If it fails, Cr8 says why.
+- **[Names in the browser](#names-in-the-browser):** `http://web.shop.localhost` opens the service `web` of the project `shop`, without publishing a port.
+- **[USB devices](#usb-and-other-devices) and [graphics cards](#graphics-cards):** share one among several containers, also while they run.
+
+**Look after it**
+
+- **[Snapshots](#snapshots):** save a busy database in half a second, and go back when a migration goes wrong.
+- **[Backups](#backups):** every volume, on a schedule, into a folder of your choice, as plain `.tar.gz` files.
+- **[Updates](#updates):** see which containers have a newer image, change over, and go back. Cr8 goes back by itself if the new one does not run.
+- **Free up space:** everything that can be deleted, with its size and when it was last used. Nothing goes before you say yes.
+
+<p align="center"><img src="docs/shots/map.png" alt="The map of a project: web calls api at port 8080, and api calls db at port 5432, with the data that flows between them" width="820"></p>
+
+Which of these work on your system is in the limits for [Linux](#linux-limits), [macOS](#macos-limits) and [Windows](#windows-limits). The engine for Windows images is the youngest, and can do the least.
+
+## Install
+
+> [!NOTE]
+> This page describes the newest code, on the branch `dev`. **Version 0.1.4 does not have these yet:** Windows Home, the Networks and Devices pages, names in the browser,
+> logs of a whole project, the map, updates, backups, the shell for every container, USB devices and graphics cards, Parameters when you run an image, and looking into volumes.
+> To try them now, [build it yourself](CONTRIBUTING.md#build-and-run).
+
+Download the file for your system from the [newest release](https://github.com/Admin-or-Admin/Cr8/releases/latest) and unpack it.
+
+| System | Then | It needs |
+|---|---|---|
+| Linux | `./cr8 install` | a 64-bit Intel or AMD processor, systemd, kernel 5.12 or newer with version 2 control groups (the default since about 2021), and `ip`, `iptables` and `curl`. The window needs Qt 6.8 or newer: `qt6-base` on Arch, `qt6-qtbase` on Fedora, `libqt6widgets6` and `libqt6network6` on Debian 13 |
+| Windows | `.\cr8.exe install` | one restart, to turn on Windows' Containers feature. On Windows Home: its Virtual Machine Platform, and virtualization turned on in the BIOS |
+| macOS | `xattr -dr com.apple.quarantine .` and then `./cr8 install` | an Apple processor and macOS 13 or newer |
+
+The downloads are not signed yet. That is why macOS needs the `xattr` command, and why Windows may show a warning first.
+
+On Linux and Windows, `cr8 install` asks for admin rights: through the Windows prompt, or on Linux through `pkexec`, or `sudo` where that is missing.
+Run it as yourself, because the user who runs it is the one who may use Cr8. Add `--data D:\Containers` to choose
+where images and volumes go, and `--temp FOLDER` for downloads.
+
+On a Mac, `cr8 install` makes the command `cr8` work in every terminal; there is no service to set up and no password to give.
+It downloads nothing. It also deletes the command line programs of Docker's that earlier versions of Cr8 used.
+
+If Docker is also installed on your Linux computer, both run next to each other. Each has its own containers, images and
+volumes. To see and control Docker's instead: `cr8 install --attach /var/run/docker.sock`. To go back: `cr8 install`.
+
+To build it yourself, see [CONTRIBUTING.md](CONTRIBUTING.md#build-and-run).
+
+## Quick start
+
+    cr8                                         # opens the window
+    cr8 run -d --name web -p 8080:80 nginx      # http://localhost:8080
+    cr8 ps
+    cr8 logs web
+    cr8 rm -f web
+
+With a project that has a compose file:
+
+    cr8 compose up -d
+    cr8 compose watch -d                        # hot reload: save a file, and the new version is built and running
+
+With one that has no Dockerfile at all, `cr8 init` writes one. On Windows Pro and Server, use Windows images, such as `cr8 run --rm hello-world`.
+
+## What people complain about, and what Cr8 does
 
 These are problems people often report with Docker and Docker Desktop, and what Cr8 does about them.
 
@@ -50,30 +169,6 @@ These are problems people often report with Docker and Docker Desktop, and what 
 | Accounts, and paid plans for larger companies | None. Cr8 is free and open source, for everyone |
 
 What it cannot do yet is listed as openly: [command line](#command-line-limits), [Windows](#windows-limits), [Linux](#linux-limits), [macOS](#macos-limits).
-
-## Install
-
-Download the file for your system from the [newest release](https://github.com/Admin-or-Admin/Cr8/releases/latest) and unpack it.
-
-| System | Then | It needs |
-|---|---|---|
-| Linux | `./cr8 install` | a 64-bit Intel or AMD processor, systemd, kernel 5.12 or newer with version 2 control groups (the default since about 2021), and `ip`, `iptables` and `curl`. The window needs Qt 6.8 or newer: `qt6-base` on Arch, `qt6-qtbase` on Fedora, `libqt6widgets6` and `libqt6network6` on Debian 13 |
-| Windows | `.\cr8.exe install` | one restart, to turn on Windows' Containers feature. On Windows Home: its Virtual Machine Platform, and virtualization turned on in the BIOS |
-| macOS | `xattr -dr com.apple.quarantine .` and then `./cr8 install` | an Apple processor and macOS 13 or newer |
-
-The downloads are not signed yet. That is why macOS needs the `xattr` command, and why Windows may show a warning first.
-
-On Linux and Windows, `cr8 install` asks for admin rights: through the Windows prompt, or on Linux through `pkexec`, or `sudo` where that is missing.
-Run it as yourself, because the user who runs it is the one who may use Cr8. Add `--data D:\Containers` to choose
-where images and volumes go, and `--temp FOLDER` for downloads.
-
-On a Mac, `cr8 install` makes the command `cr8` work in every terminal; there is no service to set up and no password to give.
-It downloads nothing. It also deletes the command line programs of Docker's that earlier versions of Cr8 used.
-
-If Docker is also installed on your Linux computer, both run next to each other. Each has its own containers, images and
-volumes. To see and control Docker's instead: `cr8 install --attach /var/run/docker.sock`. To go back: `cr8 install`.
-
-To build it yourself, see [CONTRIBUTING.md](CONTRIBUTING.md#build-and-run).
 
 ## Use
 
@@ -167,6 +262,8 @@ On Windows, only the actions without a build work, because the engine there cann
 
 ## Your GitHub repositories
 
+<p align="center"><img src="docs/shots/github.png" alt="The GitHub page: a list of repositories, some with a button to build and run them" width="820"></p>
+
 **GitHub**, at the bottom of the window's sidebar, shows all your repositories once you connect your account, also private ones and those of your
 organizations. "Build and run" clones one, builds it and starts it with one click. The first time, it asks which folder your repositories go into.
 After that, the row links to the page. The same in a terminal:
@@ -213,6 +310,8 @@ your clone. The window shows them under "Show how Cr8 builds it", where one clic
 - Desktop programs, phone apps, firmware, and C or C++ programs cannot be run this way. The list says so where the names of the files show it.
 
 ## Networks
+
+<p align="center"><img src="docs/shots/network-check.png" alt="The Check tab: a network with the same addresses as a VPN, two databases open to other computers, and a connection test that works" width="820"></p>
 
 **Networks** in the window's sidebar has three parts:
 
@@ -288,6 +387,8 @@ if the container can reach the internet. When you leave, nothing stays behind. W
 The container has to run for this. Windows containers have no such shell. `cr8 run --pid container:NAME` works too, as with Docker.
 
 ## USB and other devices
+
+<p align="center"><img src="docs/shots/devices.png" alt="The Devices page: an Arduino that is not shared, an unplugged drive, and a Zigbee stick that two containers share" width="820"></p>
 
     cr8 device                                  # what is plugged in, and who shares what
     cr8 device add usb:1a86:55d4:12345 --name zigbee
@@ -500,78 +601,116 @@ installed it, and admins, can connect.
 
 ## Tests and benchmarks
 
-Measured in December 2026. Times are medians. Your numbers will differ; the machines were in normal use, not lab computers.
+Measured in December 2026, on computers in normal use, not in a lab. Times are medians. **Bold** is the better one. "About the same" means less than 5% apart.
+The measurements were made before the features that came after version 0.1.4. Your numbers will differ.
+
+| | Computer | Compared with |
+|---|---|---|
+| **Linux** | A laptop with CachyOS, kernel 7.3.9 | Docker 29.10.2 |
+| **macOS** | A MacBook with an M2 and 8 GB of memory | Docker's own engine in Colima 0.10.1. Docker Desktop was not measured |
+| **Windows** | A PC with Windows 11 Pro, build 26300 | Docker 29.10.2, its engine for Windows images |
+
+Windows Home was not measured.
 
 ### Linux against Docker
 
-A laptop with CachyOS, kernel 7.3.9 and Docker 29.10.2. Both ran the same images through the same `docker` command.
+Both ran the same images through the same `docker` command, so this compares only the engines.
 
-| | Cr8 | Docker |
-|---|---:|---:|
-| `run --rm hello-world` | 38 ms | 333 ms |
-| the same without a network | 21 ms | 304 ms |
-| 30 runs, one after the other | 0.27 s | 3.4 s |
-| Processor time of the engine per run | 10 ms | 159 ms |
-| Memory of the idle engine | 3 MB | 57 MB |
-| Highest memory during the tests | 20 MB | 383 MB |
-| First download of `hello-world` | 1.3 s | 2.3 s |
-| Pulling it again | 0.6 s | 1.3 s |
+| | Cr8 | Docker | Difference |
+|---|---:|---:|---|
+| `run --rm hello-world` | **38 ms** | 333 ms | 8.8 times faster |
+| The same without a network | **21 ms** | 304 ms | 14 times faster |
+| 30 runs, one after the other | **0.27 s** | 3.4 s | 13 times faster |
+| Processor time of the engine per run | **10 ms** | 159 ms | 16 times less |
+| Memory of the idle engine | **3 MB** | 57 MB | 19 times less |
+| Highest memory during the tests | **20 MB** | 383 MB | 19 times less |
+| First download of `hello-world` | **1.3 s** | 2.3 s | 1.8 times faster |
+| Pulling it again | **0.6 s** | 1.3 s | 2.2 times faster |
 
-The table compares only the engines. Cr8's own command line is faster than Docker's too: `cr8 ps` takes 1.6 ms instead
-of 9.8 ms, and `cr8 run` 29 ms instead of 42 ms. A download through a published port reached about 8 GB/s.
+The command line, each with its own:
 
-### Windows against Docker's Windows engine
+| | Cr8 | Docker | Difference |
+|---|---:|---:|---|
+| `ps` | **1.6 ms** | 9.8 ms | 6 times faster |
+| `run` | **29 ms** | 42 ms | 1.4 times faster |
 
-A PC with Windows 11 Pro (build 26300) and Docker 29.10.2. Both ran the same Windows image.
-
-| | Cr8 | Docker's `dockerd` |
-|---|---:|---:|
-| `run --rm hello-world` | 8.35 s | 8.42 s |
-| 10 containers at once | 84.5 s | **79.7 s** |
-| Processor time of the engine per run | 31 ms | 125 ms |
-| Memory before the tests | 4.4 MB | 30.4 MB |
-| Memory after the tests | 8.8 MB | 29.5 MB |
-| First download of `nats` | 19.1 s | 27.8 s |
-| Disk space for `hello-world` and `nats` | 672 MB | 815 MB |
-| Size of the engine program | 1.7 MB | 90.5 MB |
-
-Starting takes the same time, because nearly all of it is Windows itself. About 5 seconds are Windows preparing the disk of a
-new container; for one that already exists, that step takes 0.75 seconds. With 10 at once, Docker was a little faster.
-
-Docker Desktop normally runs Linux images on Windows, in a virtual machine. That is different work, so these are not a
-comparison of speed: its Linux `hello-world` took 4.5 s, faster than any Windows container here. The difference is in what
-stays in memory: 268 MB when idle and 2,067 MB after a few runs, against 1.1 MB and 2.4 MB in the same test.
+A download through a published port of Cr8 reached about 8 GB/s.
 
 ### macOS against Docker in Colima
 
-A MacBook with an M2 and 8 GB of memory. Docker was measured on 28 December 2026, Cr8 again on 29 December after the changes below. "Docker" is Docker's own engine in Colima 0.10.1. Docker Desktop
-was not measured. Both had 4 processors, 4 GB and a new, empty disk. Memory is what macOS counts for the whole Linux machine.
+Both had 4 processors, 4 GB and a new, empty disk. Memory is what macOS counts for the whole Linux machine. Docker was measured on 28 December 2026, and Cr8
+on 29 December, after [the changes below](#what-made-it-faster-on-a-mac).
 
-| | Cr8 | Docker (Colima) |
-|---|---:|---:|
-| Start the engine | 0.37 s | 12.4 s |
-| Run a container | 15 ms | 140 ms |
-| 30 containers at once | 0.12 s | 1.55 s |
-| Memory with no containers | 322 MB, and about 10 MB once it sleeps after a minute | 1087 MB |
-| Processor time when idle, per minute | 0.4 s | 0.6 s |
-| New, empty disk | 10 MB | 2.1 GB |
+| | Cr8 | Docker (Colima) | Difference |
+|---|---:|---:|---|
+| Start the engine | **0.37 s** | 12.4 s | 34 times faster |
+| Run a container | **15 ms** | 140 ms | 9 times faster |
+| 30 containers at once | **0.12 s** | 1.55 s | 13 times faster |
+| Memory with no containers | **322 MB** | 1087 MB | 3.4 times less |
+| The same after a minute, when Cr8's machine sleeps | **about 10 MB** | 1087 MB | about 100 times less |
+| Processor time when idle, per minute | **0.4 s** | 0.6 s | 1.5 times less |
+| New, empty disk | **10 MB** | 2.1 GB | about 200 times less |
 
-A real project with 11 services, measured on 28 December, before those changes (Kafka, ZooKeeper, PostgreSQL, Elasticsearch, six Python services and a web page):
+**A real project with 11 services:** Kafka, ZooKeeper, PostgreSQL, Elasticsearch, six Python services and a web page. Measured on 28 December, before those changes.
 
-| | Cr8 | Docker (Colima) |
-|---|---:|---:|
-| Memory | 2.9 GB | 4.4 GB |
-| Processor time per minute | 19 s | 25 s |
-| Space for its images and build leftovers | 4.5 GB | 7.7 GB |
-| Build it from nothing | 86 s | 131 s |
-| Start it the first time | 26 s | 33 s |
-| Start it again | 12 s | 33 s |
-| Download its images | 127 s | 71 s |
+| | Cr8 | Docker (Colima) | Difference |
+|---|---:|---:|---|
+| Memory | **2.9 GB** | 4.4 GB | 34% less |
+| Processor time per minute | **19 s** | 25 s | 24% less |
+| Space for its images and build leftovers | **4.5 GB** | 7.7 GB | 42% less |
+| Build it from nothing | **86 s** | 131 s | 1.5 times faster |
+| Start it the first time | **26 s** | 33 s | 1.3 times faster |
+| Start it again | **12 s** | 33 s | 2.8 times faster |
+| Download its images | 127 s | **71 s** | 1.8 times slower |
 
 The project was measured once on each, so small differences mean little. Building and downloading also depend on the internet:
 earlier downloads with Cr8 took 88 to 99 s, which is still slower than Docker.
 
-#### What made it faster on a Mac
+### Windows against Docker's Windows engine
+
+Both ran the same Windows images.
+
+| | Cr8 | Docker's `dockerd` | Difference |
+|---|---:|---:|---|
+| `run --rm hello-world` | 8.35 s | 8.42 s | about the same |
+| 10 containers at once | 84.5 s | **79.7 s** | 6% slower |
+| Processor time of the engine per run | **31 ms** | 125 ms | 4 times less |
+| Memory before the tests | **4.4 MB** | 30.4 MB | 6.9 times less |
+| Memory after the tests | **8.8 MB** | 29.5 MB | 3.4 times less |
+| First download of `nats` | **19.1 s** | 27.8 s | 1.5 times faster |
+| Disk space for `hello-world` and `nats` | **672 MB** | 815 MB | 18% less |
+| Size of the engine program | **1.7 MB** | 90.5 MB | 53 times smaller |
+
+Starting takes the same time, because nearly all of it is Windows itself. About 5 seconds are Windows preparing the disk of a
+new container; for one that already exists, that step takes 0.75 seconds. With 10 at once, Docker was a little faster.
+
+**Docker Desktop** normally runs Linux images on Windows, in a virtual machine. That is different work, so this does not compare speed:
+its Linux `hello-world` took 4.5 s, faster than any Windows container here. The difference is in what stays in memory:
+
+| | Cr8 | Docker Desktop | Difference |
+|---|---:|---:|---|
+| Memory when idle | **1.1 MB** | 268 MB | about 240 times less |
+| Memory after a few runs | **2.4 MB** | 2,067 MB | about 860 times less |
+
+### Other things we measured
+
+Cr8 alone, without a comparison:
+
+| | Result |
+|---|---:|
+| Hot reload: from saving a file to seeing it, with a timer of 200 ms and a small build | 0.36 s |
+| Hot reload: watching the 171 files of the project with 11 services every second, for 16 s | 0.1 s of processor time, 13 MB of memory |
+| Snapshot of a PostgreSQL database with 918 MB of files and 7,000 changes a second, on an M2 | 0.5 s |
+| Going back to that snapshot | 1.5 s |
+| PostgreSQL's image on a Mac, stored compressed | 199 MB instead of 498 MB |
+
+The downloads of version 0.1.4, with the engine, the command line, Compose and the window:
+
+| | Linux | Windows | macOS, with its Linux machine |
+|---|---:|---:|---:|
+| Size | 2.5 MB | 23 MB | 49 MB |
+
+### What made it faster on a Mac
 
 The version of 28 December against that of 29 December 2026, on the same MacBook, each with a new disk, 4 processors and 4 GB:
 
@@ -606,14 +745,15 @@ What we found, for anyone who builds something similar:
 
 | | Tests | Run |
 |---|---|---|
-| Linux engine with real containers: networks, volumes, builds, compose, hot reload, restarts, GitHub, snapshots | 350 checks | on every change to it |
-| Rust code | 63 tests on Linux, 52 on Windows, 47 on macOS | on every change |
+| Linux engine with real containers: networks, volumes, builds, compose, hot reload, restarts, GitHub, snapshots, updates, devices | about 450 checks | on every change to it |
+| Rust code | 75 tests on Linux, 66 on Windows, 54 on macOS | on every change |
 | Windows engine with real containers: the command line, volumes, compose, hot reload | 34 checks | on every change to it |
-| The window, against sample data | 50 checks on each system, 53 on macOS | on every change to it |
+| The window, against sample data | 128 checks on macOS, a few less on the others | on every change to it |
 | Real images on Linux: nginx, Postgres, Redis, Python, Debian, hello-world | 16 checks | by hand |
 | The window against the real Windows engine | 20 checks | by hand |
-| The engine on a Mac: ports, shared folders, volumes, snapshots, builds, compose, sleep | 33 checks | by hand |
+| The engine on a Mac: ports, shared folders, volumes, snapshots, builds, compose, sleep | 34 checks | by hand |
 
+**Not tested with real hardware yet:** USB devices and graphics cards. The checks use stand-ins for them.
 Not tested on Windows yet: recovery after a crash, interactive terminals and UDP traffic.
 Known there: `cr8 stats` always shows 0 for the network. On macOS, the automatic checks build the Linux machine but cannot start it.
 
@@ -629,4 +769,5 @@ Report security problems [in private](SECURITY.md).
 The code is under the [Apache License 2.0](LICENSE). The name Cr8™ and the logo are not: see [TRADEMARK.md](TRADEMARK.md).
 If you publish your own version, give it another name and logo.
 The window uses Qt under the LGPL 3; its license is in [window/qt-license](window/qt-license).
-Cr8 is not made by or connected to Docker, Inc.
+The icons of the three systems come from [Devicon](https://github.com/devicons/devicon) under the [MIT License](docs/icons/LICENSE); the logos belong to their owners.
+Cr8 is not made by or connected to Docker, Inc., Apple, Microsoft or the Linux Foundation.
