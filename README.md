@@ -1,44 +1,61 @@
-<p align="center"><img src="logo/cr8-name.png" alt="Cr8, native container engine" height="360"></p>
+<p align="center"><img src="logo/cr8-name.png" alt="Cr8, native container engine" height="300"></p>
 
 # Cr8
 
-A small replacement for Docker Desktop, written in Rust, with a native Qt window. No account, no WSL, and no virtual machine
-except on a Mac, which cannot run Linux programs without one.
+**Cr8 is a container platform for Linux, Windows and macOS.** Build, run and manage containers with its own engine, its own command line, its own Compose and a native window. Written in Rust, and open source.
 
-- **Linux:** runs Linux images directly on the Linux kernel, with its own engine.
-- **Windows:** runs Windows images directly on the Windows kernel, also with its own engine. Windows Home does not allow that, so there Cr8 runs Linux images, with its Linux engine in a small Linux machine of its own, without WSL.
-- **macOS:** runs Linux images with the engine from Linux. It works inside a small Linux machine that is part of Cr8,
-  starts in under 0.4 seconds and needs nothing else: no Docker Desktop, OrbStack or Colima.
+- **Fast:** on Linux, a container starts in 38 ms, and the idle engine uses 3 MB of memory.
+- **Complete:** images, builds, Compose, hot reload, networks, backups, updates and devices, in one program.
+- **Yours:** no account and no paid plans, for people and companies alike.
 
-Nothing in Cr8 comes from Docker: not the engine, not containerd or runc, and also not the command line or Compose. Linux images do not run on Windows Pro and Server yet: they need a Linux kernel.
+[Install](#install) · [Features](#features) · [Quick start](#quick-start) · [Performance](#performance) · [Reference](docs/reference.md) · [Contributing](#contributing)
 
-In our tests on Linux, a container starts in 38 ms instead of Docker's 333 ms, and the idle engine uses 3 MB instead of 57 MB.
-On a Mac, a container takes 15 ms instead of 140 ms, and the engine starts in 0.37 s instead of 12.4 s.
-On a Mac, a project with 11 services uses 2.9 GB instead of 4.4 GB. See [Tests and benchmarks](#tests-and-benchmarks).
+<picture>
+  <source srcset="docs/shots/dark.png" media="(prefers-color-scheme: dark)">
+  <img src="docs/shots/containers.png" alt="The Cr8 window: containers with their state, ports, processor and memory use, and the log of the selected one">
+</picture>
 
-**Hot reload is built in:** save a file, and Cr8 builds and swaps in the new version in the background, on a timer you choose. Even the page in your browser reloads. [How it works](#hot-reload).
+## Features
 
-## What Cr8 can do
+### Develop
 
-These are problems people often report with Docker and Docker Desktop, and what Cr8 does about them.
+- **[Hot reload](docs/reference.md#hot-reload):** save a file, and Cr8 builds and swaps in the new version in the background. The page in your browser reloads too. If a build fails, the old version keeps running.
+- **[GitHub](docs/reference.md#your-github-repositories):** connect your account, then clone, build and start a repository with one click.
+- **[No Dockerfile needed](docs/reference.md#without-a-dockerfile):** Cr8 recognizes Node.js, Python, Go, Rust, PHP, Java and web pages, writes the files, and starts the database beside them.
+- **[A shell for every container](docs/reference.md#a-shell-for-every-container):** also for images that have none.
+- **Startup times:** `cr8 why NAME` shows where the time goes when a container starts slowly.
+- **Project logs:** read all containers of a project as one log, in order, and search or clear it.
 
-| The complaint | What Cr8 does |
-|---|---|
-| [The disk fills up](https://forums.docker.com/t/docker-eating-up-space-like-crazy/145537), and it is hard to find out what may go | `cr8 clean`, or "Free up space" in the window, shows everything with its size and when it was last used, and asks before it deletes. It never picks volumes by itself |
-| On a Mac, [deleting images does not make the disk file smaller](https://dev.to/nixeton/docker-ate-your-disk-reclaiming-20-50gb-on-macos-4k86) | Space goes back to the Mac after you delete something. A new disk takes 10 MB, not 2.1 GB |
-| Leftovers of builds and endless logs pile up | Build leftovers go after a week without use. Hot reload deletes the version before. Logs stop at about 20 MB per container |
-| Everything sits on the system drive | You choose where images, volumes and temporary files go, [also later on a Mac](#where-things-are-kept-macos) |
-| It needs a lot of memory, even when idle | The idle engine takes 3 MB on Linux. On a Mac, the Linux machine stops after a minute with nothing to do, and then about 10 MB are left |
-| It starts slowly | On a Mac the engine is ready in 0.37 s instead of 12.4 s, and a container runs in 15 ms instead of 140 ms. On Linux a container starts in 38 ms instead of 333 ms |
-| [Compose Watch misses changes](https://forums.docker.com/t/compose-watch-only-detecting-new-files/140840), or [restarts other services too](https://github.com/docker/compose/issues/11695) | [Hot reload](#hot-reload) compares the files themselves, on your timer, and replaces only the service that changed |
-| Files made by a container [belong to root](https://github.com/moby/moby/issues/2259) | On Linux, one tick or `--label cr8.own-files=true` makes them yours |
-| A port is taken, and nobody says by what | `cr8 doctor 5432` tells you |
-| To change a port or variable, the container has to be made again | Select it and press Change. What was saved inside stays |
-| Volumes cannot be renamed | `cr8 volume rename A B`, instantly |
-| A container starts slowly, and you cannot see why | `cr8 why NAME` shows where the time goes |
-| Accounts, and paid plans for larger companies | None. Cr8 is free and open source, for everyone |
+### Connect
 
-What it cannot do yet is listed as openly: [command line](#command-line-limits), [Windows](#windows-limits), [Linux](#linux-limits), [macOS](#macos-limits).
+- **[Names in the browser](docs/reference.md#names-in-the-browser):** `http://web.shop.localhost` opens the service `web` of the project `shop`, without publishing a port.
+- **[Networks](docs/reference.md#networks):** see who can reach what, test a connection from inside a container, and get told what is in the way. Cr8 also finds conflicts with your VPN, and databases that are open to other computers.
+- **[USB devices](docs/reference.md#usb-and-other-devices):** share a device among several containers while they run. It comes back by itself after it was unplugged. On Linux, and for serial ports on a Mac.
+- **[Graphics cards](docs/reference.md#graphics-cards):** AMD, Intel and NVIDIA on Linux, shared by as many containers as you like. NVIDIA needs only its driver, not the Container Toolkit.
+
+### Protect
+
+- **[Snapshots](docs/reference.md#snapshots):** save a database before you try something, and go back when it goes wrong.
+- **[Backups](docs/reference.md#backups):** every volume, every day, into a folder of your choice.
+- **[Updates](docs/reference.md#updates):** see which containers have a newer image and change over. If the new one does not run well, the old one comes back with its data.
+
+### Stay in control
+
+- **Change a container:** ports, folders and variables, without losing what was saved inside.
+- **Free up space:** see everything with its size and when it was last used. Cr8 asks before it deletes, and never picks volumes by itself.
+- **It cleans up after itself:** unused build leftovers go after a week, and logs stop at about 20 MB per container.
+- **[AI tools](docs/reference.md#ai-tools-mcp):** let your assistant read logs, start containers and find problems over MCP.
+
+## Where it runs
+
+| System | Runs | How |
+|---|---|---|
+| Linux | Linux images | directly on your kernel |
+| macOS | Linux images | in a Linux machine that is part of Cr8, starts in under 0.4 seconds and sleeps when idle |
+| Windows Pro and Server | Windows images | directly on the Windows kernel |
+| Windows Home | Linux images | in a Linux machine that is part of Cr8, without WSL |
+
+Not every feature is on every system yet. See the limits of [Linux](docs/reference.md#linux-limits), [macOS](docs/reference.md#macos-limits), [Windows](docs/reference.md#windows-limits) and the [command line](docs/reference.md#command-line-limits).
 
 ## Install
 
@@ -64,402 +81,51 @@ volumes. To see and control Docker's instead: `cr8 install --attach /var/run/doc
 
 To build it yourself, see [CONTRIBUTING.md](CONTRIBUTING.md#build-and-run).
 
-## Use
+## Quick start
 
-`cr8` opens the window, a Qt program that looks like the rest of your desktop. The commands are the ones you know from `docker`, with
-the same options: `cr8 ps`, `cr8 run -it alpine sh`, `cr8 compose up -d`. They are written from scratch, and part of the same small program.
-Each has `--help`; [what they do not do](#command-line-limits) is listed below.
-`cr8 help` lists the extra commands. The window and the command line always show the same engine.
+    cr8                           # opens the window
+    cr8 run -it alpine sh         # runs a container
+    cr8 compose up -d             # starts the project in this folder
+    cr8 compose watch -d          # builds it again whenever you save
+
+On Windows Pro and Server, use Windows images, and note that the engine there cannot build images yet.
+
+If you know `docker`, you know `cr8`: the commands and options are the same, and your compose files work. Cr8 adds its own:
 
 | Command | What it does |
 |---|---|
-| `cr8 why NAME` | shows where a container's startup time goes |
-| `cr8 clean` | shows where everything is and what can be deleted, then asks; `--volumes` and `--all-images` show more, `--unused-for 30d` only what was not used for that long |
-| `cr8 volume rename A B` | renames a volume, instantly |
-| `cr8 snapshot save NAME` | keeps how a database or other volume is, to [go back to it](#snapshots) later |
-| `cr8 github run REPO` | clones a repository of yours, builds it and starts it, [all at once](#your-github-repositories) |
-| `cr8 init` | writes a Dockerfile and a compose file for a project that has [none](#without-a-dockerfile) |
-| `cr8 settings` | on a Mac and Windows Home: how much containers may use, and on a Mac where things are kept |
-| `cr8 doctor 5432` | says what is using or blocking a port |
-
-When you run an image from the window, **Parameters** takes the same options as `cr8 run`, such as `-it --memory 512m`, and the button beside it
-explains them all. **Command** is what the container runs when it starts, instead of the image's own command.
-
-To see what is in a volume, open Volumes in the window and press the folder in its row. You can look at text files there, and save a copy of any file.
-Nothing can be changed there. When Cr8 controls another engine on a Mac, a large folder takes a while, because that engine hands out all of it.
-
-With Cr8's own engine, so not when it controls another one:
-
-- The window can change a container's ports, folders, variables and restarts: select it and press Change. The container
-  keeps its name and what was saved inside. When the compose file it came from changes, that file counts again.
-- The window shows when an image was last used, and can tick what was not used for a week, a month or three months.
-- `--label cr8.restart-unhealthy=true` restarts a container whose health check keeps failing.
-  The label `autoheal=true` works too.
-
-On Linux also:
-
-- `--label cr8.own-files=true`: files the container makes in shared folders belong to that folder's
-  owner, so to you. Leave it off for images that ask for a `PUID`, because they already do this themselves.
-- `host.docker.internal` leads to your computer without any setup. It reaches programs that listen on every address,
-  not those that only listen on 127.0.0.1.
-- A container sees the real address of whoever connects to its published ports.
-- Logins from `cr8 login` are kept in the Mac's keychain, elsewhere in `~/.cr8/logins.json`, which only you can read.
-- `cr8 build --secret id=token,src=FILE --ssh default` works with `RUN --mount=type=secret` and `type=ssh`.
-
-Both labels are ticks in the window as well, and work in compose files under `labels:`.
-
-Cr8 does not need a `docker` command. Editors and other tools that bring their own can connect to Cr8, because it understands the same requests:
-
-    docker context create cr8 --docker host=npipe:////./pipe/cr8     # Windows
-    docker context create cr8 --docker host=unix:///run/cr8.sock     # Linux
-    docker context create cr8 --docker host=unix://$HOME/.cr8.sock   # macOS
-
-## Hot reload
-
-    cr8 compose watch -d                 # looks for changes every second, in the background
-    cr8 compose watch -d --every 5s      # your own timer, from 100ms up; it is remembered for the project
-    cr8 compose watch -d --page 3000     # also reloads the page in your browser
-    cr8 compose watch --status           # what happened last, and --stop ends it
-    cr8 compose watch --now              # builds at once, without waiting for the timer
-
-In the window, **Hot reload** in the sidebar has all of this for every project: on and off, the timer, the page, which services, building now, and the
-log with the output of a failed build. A change to the timer counts at once. "Open a project" starts one from its compose file. The lightning button on a project leads there too.
-It goes on when you close the window. `cr8 compose up --watch` does the same in a terminal, with the logs in front.
-
-It needs no setup. Every service with a `build:` is built again when a file in its folder changes, and what `.dockerignore`
-lists does not count. While that happens:
-
-- **You keep working.** The old container runs until the new image is ready. Only the changed service is replaced, and nothing else restarts.
-- **A mistake breaks nothing.** If the build fails, the old version keeps running. The page and `--status` show the error.
-- **It is quick.** In our test, 0.36 s from saving a file to seeing it, with a timer of 200 ms and a small build. Your own build
-  steps, like installing packages, come on top when they have to run again.
-- **It is light.** Watching the 171 files of a project with 11 services every second took 0.1 s of processor time in 16 s, and 13 MB of memory.
-- **It leaves nothing behind.** The image and the build steps that the new version replaced are deleted.
-
-With `--page 3000`, open `http://localhost:3000` in any browser, as always. The page reloads itself when the new version answers. A page that was
-open before needs one reload by hand first. This is only so on your computer and while hot reload is on; other visitors get the page unchanged.
-`--page 8000:3000` shows it at a second address instead, and leaves port 3000 alone.
-
-`develop.watch` in compose files works too, with `sync`, `sync+restart`, `sync+exec`, `restart` and `rebuild`. With `sync`, changed files are copied
-into the running container without any build. Changes to the compose file and `.env` are applied as well. `cr8 compose stop` and `down` also end hot reload.
-On Windows, only the actions without a build work, because the engine there cannot build images yet.
-
-## Your GitHub repositories
-
-**GitHub**, at the bottom of the window's sidebar, shows all your repositories once you connect your account, also private ones and those of your
-organizations. "Build and run" clones one, builds it and starts it with one click. The first time, it asks which folder your repositories go into.
-After that, the row links to the page. The same in a terminal:
-
-    cr8 github login                 # connect; --gh uses the login of GitHub's program gh, --token-stdin an access token
-    cr8 github repos                 # all of them, and which ones Cr8 can run
-    cr8 github folder ~/code         # where they go
-    cr8 github run me/shop           # clone, build and start. Also takes an address, and --to DIR
-    cr8 github clone me/shop         # only clone
-    cr8 github logout
-
-- **It uses the project's own compose file or Dockerfile** if there is one in the main folder. Otherwise Cr8 [looks at the code](#without-a-dockerfile).
-  With only a Dockerfile, the ports it names under `EXPOSE` are opened for this computer alone: port 80 at 8080, and others at the same number if that is free.
-- **Running it again gets what is new.** If you changed files yourself and git cannot bring both together, yours stay and are what runs.
-- **Settings:** if there is an `.env.example` and no `.env`, it is copied, and Cr8 says so. Passwords that are not in there are up to you.
-- **It never replaces something else:** not a folder with other files, and not the containers of another project with the same name.
-- **The login** is kept in the Mac's keychain, elsewhere in `~/.cr8/github.json`, which only you can read. It is never in a clone or on a command line.
-  With `--gh` it stays with `gh`. The access that GitHub calls `repo` also allows writing, because there is none for only reading private repositories. Cr8 never writes.
-- It needs `git` and `curl`. A company's own GitHub works with `CR8_GITHUB=https://github.example.com`.
-- On Windows, only projects that build nothing work, because the engine there cannot build images yet.
-
-Whatever you run this way is the code from that repository, and a compose file can ask for folders of your computer. So run only what you trust.
-
-### Without a Dockerfile
-
-Most projects have none. Cr8 then looks at the files, says what it found, and writes the Dockerfile and compose file itself, into `~/.cr8/github` and not into
-your clone. The window shows them under "Show how Cr8 builds it", where one click puts them into the project. This also works without GitHub:
-
-    cr8 init --print                 # show what it would write for this folder
-    cr8 init                         # show it, ask, and write it. Never over a file that is there
-
-| It knows | It looks at |
-|---|---|
-| Node.js, with npm, Yarn, pnpm or Bun; also Next.js, Vite, Angular and others | `package.json` and lock files, `.nvmrc`, where the code listens |
-| Python: Django, Flask, FastAPI, Streamlit, Gradio, scripts | `requirements.txt`, `pyproject.toml`, `Pipfile`, or what the code imports |
-| Go, Rust, PHP, Java with Spring Boot | `go.mod`, `Cargo.toml`, `index.php`, `pom.xml` or `build.gradle` |
-| Web pages | `index.html` |
-
-- **Several programs** in folders of their own, like `server` and `client`, all start together. A `Procfile` counts too.
-- **Databases:** if a program uses PostgreSQL, MySQL, MongoDB or Redis, one starts beside it, and the usual settings such as `DATABASE_URL` lead there.
-  If your `.env` names a database somewhere else, that one is used instead.
-- **It looks whether it works:** if the program stops, you get its last words. If nothing answers at its port after a minute, it says so.
-- **It is a guess.** Projects that need other settings, keys or system packages need a hand: `cr8 init` gives you the files to change.
-- Desktop programs, phone apps, firmware, and C or C++ programs cannot be run this way. The list says so where the names of the files show it.
-
-## Snapshots
-
-Save how a database is before you try something, and go back if it goes wrong. In the window: Volumes, the camera saves, and the arrow beside it goes back.
-In a terminal, with the name of a volume or of the container that uses it:
-
-    cr8 snapshot save shop-db-1 before the migration
-    cr8 snapshot ls
-    cr8 snapshot restore shop-db-1        # the newest one, or name one; asks first
-
-- **Saving** pauses the containers that use the volume, until its files are copied. A PostgreSQL database with 918 MB of files, busy with 7,000 changes
-  a second, was saved in 0.5 seconds on an M2, without a failed change.
-- **Going back** stops these containers and starts them again. For the same database that took 1.5 seconds, and the numbers in it added up.
-  How it was just before is saved first, so this can be undone too. The last three of those are kept.
-- **Room on the disk:** files that did not change since the last snapshot are kept only once. On a Mac, snapshots are also compressed, unless the disk
-  is from a version that did not compress images yet.
-- **They stay when the volume is deleted**, and `restore` then brings it back. So deleting a volume does not delete the data in its snapshots: that is
-  `cr8 snapshot rm`, or "Free up space", which lists snapshots without a volume.
-- A snapshot is on the same disk as the volume, so it is no backup. For that there is `cr8 volume export`.
-- It works with Cr8's own engine on Linux and macOS, not on Windows yet. A container started with `--rm` has to be stopped by you before going back.
-
-## Where things are kept (macOS)
-
-The window has these under Settings, and the command line under `cr8 settings`:
-
-    cr8 settings storage /Volumes/SSD/Cr8    # moves images, containers and volumes there
-    cr8 settings temp /Volumes/SSD/temp               # downloads and builds
-    cr8 settings memory 4g
-    cr8 settings cpus 4
-    cr8 settings sleep 1                              # minutes with nothing to do before it stops; "off" never stops
-    cr8 settings tidy 7                               # days before unused leftovers of builds go; "off" keeps them
-
-- A move to another drive copies first and checks the copy. The original is deleted only after the engine runs from the new place.
-  Other files in those folders are never touched.
-- If the drive is not connected, Cr8 says so. It never starts empty in its place, unless you ask with `--new`.
-- The drive must have the format APFS or Mac OS Extended.
-- Without a choice of your own it is all in `~/Library/Application Support/Cr8`.
-- Everything is in one file, `cr8.img`. It grows as needed and shrinks again a few seconds after something is deleted.
-  Finder shows the size it may grow to; `cr8 settings` shows what it really takes.
-
-## Disk space (macOS)
-
-What happens by itself:
-
-- Images are stored compressed. PostgreSQL's takes 199 MB instead of 498 MB. Volumes are not, because that made databases less than half as fast.
-- Deleted data gives its space back to the Mac.
-- Temporary files go when a download or build ends. What a crash leaves behind goes at the next start.
-- The build cache, and images that lost their name to a newer build, go when nothing used them for a week.
-- A container's log keeps at most about 20 MB.
-
-It never deletes containers, volumes or images with a name by itself. For those, use Free up space in the window, or `cr8 clean`. It separates
-what can be downloaded or built again from what may hold something of yours, and nothing goes before you say yes.
-Do not delete files in Cr8's folder by hand.
-
-To remove Cr8: `cr8 uninstall` stops it and deletes its settings and tools, but keeps your images and volumes and says where they are.
-`cr8 uninstall --data` deletes those too. Then delete the program.
-
-## Coming from Colima or Docker Desktop (macOS)
-
-Cr8 starts empty and does not touch what the other one has. Compose files work as they are: `cr8 compose up -d`.
-Stop the other one first if both would publish the same ports. To take a volume along:
-
-    cr8 settings engine auto                          # with the other engine running
-    cr8 volume export NAME NAME.tar.gz
-    cr8 settings engine own
-    cr8 volume import NAME NAME.tar.gz
-
-## If something goes wrong (macOS)
-
-- `cr8 doctor` looks for problems, `cr8 doctor 8080` says what uses a port.
-- `cr8 engine stop` stops everything; the next command starts it again.
-- A large project can need more than the usual quarter of the Mac's memory (at least 2 GB): `cr8 settings memory 4g`.
-- The logs are `service.log` and `machine.log` in `~/Library/Application Support/Cr8`.
-- After an update, run `cr8 engine stop` and `pkill -f "cr8 daemon"`, so that the new version starts.
-
-To use another engine: `cr8 settings engine auto` follows Docker Desktop, OrbStack or Colima, whichever runs. `cr8 settings engine own` goes back.
-
-## AI tools (MCP)
-
-    claude mcp add cr8 -- cr8 mcp
-
-Tools: `overview`, `logs`, `why_slow`, `start_and_wait`, `cr8`, `disk`, `port`. The `cr8` tool can run any
-of the commands, including those that delete things, so keep your AI tool's confirmation prompts on.
-
-## Command line limits
-
-- Not there: `buildx`, `swarm` and everything that belongs to it, `context`, `plugin`, `manifest`, `search`, `trust` and `scout`.
-- Images are built from a folder or from a Dockerfile on standard input, not from a web address.
-- Compose does not have `events`, `publish`, `provider`, `models` and `post_start`/`pre_stop` yet. Everything else that
-  compose files usually have works: profiles, `extends`, `include`, several files, `.env`, health conditions, secrets and configs.
-
-## Windows limits
-
-On Windows Home, the [Linux limits](#linux-limits) count instead, and:
-
-- Containers can use folders on the drives that were there when the Linux machine started. `C:\Users` is `/mnt/c/Users` in there.
-- Programs in a container do not notice when a file in such a folder changes on Windows. Those that look at the files themselves now and then do; `cr8 compose watch` works too.
-- The machine may use a quarter of the memory, between 2 and 8 GB. Large projects need more: change it under Settings in the window, or with `cr8 settings memory 5g`. Its disk may use up to 256 GB. The file gets smaller again when the machine stops, a minute after the last container and window.
-- Services that listen only on 127.0.0.1 of Windows cannot be reached from a container.
-
-The engine of the other editions cannot do this yet:
-
-- build or commit images, or import them from a file
-- `cr8 cp`
-- UDP ports limited to one address
-- pause containers: Windows can only do that with virtual machines
-- share the load between several copies of a compose service: its name leads to the first one
-- make extra networks. All containers share one, `nat`, and compose puts every service there
-
-An image must be made for your Windows version or a compatible older one.
-
-## Linux limits
-
-- Images you load, save or push may get a new id, because layers are packed again.
-- Images are built by the engine itself, not by BuildKit. Dockerfiles with several stages, heredocs and
-  `RUN --mount=type=cache|bind|tmpfs|secret|ssh` work, also build secrets in compose files. Images for other processors do not.
-- Networks are bridges with IPv4 inside. No overlay, macvlan or IPv6 networks. Published ports do listen on IPv6.
-- Connections through localhost to a published port come from the network's gateway, as with Docker.
-- No GPUs, plugins, Swarm, or `exec --privileged`. AppArmor and SELinux profiles are not applied; containers are held
-  in by namespaces, dropped rights, a system call filter and hidden kernel files.
-- Stopping the service stops the containers. Those with a restart policy come back with it.
-
-## macOS limits
-
-- The Linux limits count here too.
-- Images for Intel run through Apple's Rosetta, if that is installed (`softwareupdate --install-rosetta`).
-- Containers can use folders in `/Users`, `/Volumes` and `/private` (so also `/tmp`). `cr8 settings folders` changes that.
-- `host.docker.internal` reaches programs on the Mac that listen on every address, not those that only listen on 127.0.0.1.
-- `cr8 build --ssh` does not work, and a container does not see the real address of whoever connects.
-- It has only been tried on Apple processors. Intel Macs need `cr8 settings engine auto` and another engine.
-
-## How it works
-
-`cr8 daemon` is a background service that owns a local pipe or socket. On Windows the engine is part of that service: it
-downloads images from the registry itself and starts containers through Windows' own container functions. On Linux it is
-too: it stacks image layers with the kernel's overlay file system, and separates containers with namespaces and control
-groups. When a container is created, the service adds a one-second health check for the startup phase, unless you set your own. Docker's default first check comes after
-30 seconds, and everything that depends on the container waits for it.
-
-On a Mac the service starts a small Linux machine (Alpine's kernel and a few megabytes of programs) through Apple's
-Virtualization framework, and the engine runs in there. The two talk over a direct line between machine and Mac, not over the network.
-Memory that Linux has used once stays with the machine until it stops: macOS does not take it back earlier, also when Linux offers it.
-So Cr8 keeps its own use small, and stops the machine when no container runs and nothing is connected for a minute. The next command starts it again.
-On Windows Home it is the same Linux machine, on the part of Windows that also carries Hyper-V, and Windows does take unused memory back.
-
-When a shared file changes on the Mac, the service tells Linux, so programs that reload by themselves notice.
-
-Whoever can use Cr8 can control the engine, which equals admin rights on that computer. Only the user who
-installed it, and admins, can connect.
-
-## Tests and benchmarks
-
-Measured in December 2026. Times are medians. Your numbers will differ; the machines were in normal use, not lab computers.
-
-### Linux against Docker
-
-A laptop with CachyOS, kernel 7.3.9 and Docker 29.10.2. Both ran the same images through the same `docker` command.
+| `cr8 github run REPO` | clones a repository, builds it and starts it |
+| `cr8 init` | writes a Dockerfile and a compose file for your project |
+| `cr8 names on` | opens containers by name in the browser |
+| `cr8 shell NAME` | opens a shell in any container |
+| `cr8 device` | shares USB devices and graphics cards among containers |
+| `cr8 snapshot save NAME` | saves how a volume is now |
+| `cr8 backup on FOLDER` | saves every volume there each day |
+| `cr8 upgrade` | shows which containers have a newer image |
+| `cr8 clean` | shows what takes space, and what can go |
+| `cr8 doctor` | looks for problems; `cr8 doctor 5432` says what uses a port |
+
+Every command has `--help`, and the [reference](docs/reference.md) has the details. Editors and other tools made for Docker can [connect to Cr8](docs/reference.md#commands-of-its-own) too.
+
+## Performance
+
+Measured in December 2026. Your numbers will differ.
 
 | | Cr8 | Docker |
 |---|---:|---:|
-| `run --rm hello-world` | 38 ms | 333 ms |
-| the same without a network | 21 ms | 304 ms |
-| 30 runs, one after the other | 0.27 s | 3.4 s |
-| Processor time of the engine per run | 10 ms | 159 ms |
-| Memory of the idle engine | 3 MB | 57 MB |
-| Highest memory during the tests | 20 MB | 383 MB |
-| First download of `hello-world` | 1.3 s | 2.3 s |
-| Pulling it again | 0.6 s | 1.3 s |
+| Run a container, Linux | **38 ms** | 333 ms |
+| Memory of the idle engine, Linux | **3 MB** | 57 MB |
+| Run a container, Mac | **15 ms** | 140 ms |
+| Start the engine, Mac | **0.37 s** | 12.4 s |
+| Memory of a project with 11 services, Mac | **2.9 GB** | 4.4 GB |
+| Download that project's images, Mac | 127 s | **71 s** |
 
-The table compares only the engines. Cr8's own command line is faster than Docker's too: `cr8 ps` takes 1.6 ms instead
-of 9.8 ms, and `cr8 run` 29 ms instead of 42 ms. A download through a published port reached about 8 GB/s.
-
-### Windows against Docker's Windows engine
-
-A PC with Windows 11 Pro (build 26300) and Docker 29.10.2. Both ran the same Windows image.
-
-| | Cr8 | Docker's `dockerd` |
-|---|---:|---:|
-| `run --rm hello-world` | 8.35 s | 8.42 s |
-| 10 containers at once | 84.5 s | **79.7 s** |
-| Processor time of the engine per run | 31 ms | 125 ms |
-| Memory before the tests | 4.4 MB | 30.4 MB |
-| Memory after the tests | 8.8 MB | 29.5 MB |
-| First download of `nats` | 19.1 s | 27.8 s |
-| Disk space for `hello-world` and `nats` | 672 MB | 815 MB |
-| Size of the engine program | 1.7 MB | 90.5 MB |
-
-Starting takes the same time, because nearly all of it is Windows itself. About 5 seconds are Windows preparing the disk of a
-new container; for one that already exists, that step takes 0.75 seconds. With 10 at once, Docker was a little faster.
-
-Docker Desktop normally runs Linux images on Windows, in a virtual machine. That is different work, so these are not a
-comparison of speed: its Linux `hello-world` took 4.5 s, faster than any Windows container here. The difference is in what
-stays in memory: 268 MB when idle and 2,067 MB after a few runs, against 1.1 MB and 2.4 MB in the same test.
-
-### macOS against Docker in Colima
-
-A MacBook with an M2 and 8 GB of memory. Docker was measured on 28 December 2026, Cr8 again on 29 December after the changes below. "Docker" is Docker's own engine in Colima 0.10.1. Docker Desktop
-was not measured. Both had 4 processors, 4 GB and a new, empty disk. Memory is what macOS counts for the whole Linux machine.
-
-| | Cr8 | Docker (Colima) |
-|---|---:|---:|
-| Start the engine | 0.37 s | 12.4 s |
-| Run a container | 15 ms | 140 ms |
-| 30 containers at once | 0.12 s | 1.55 s |
-| Memory with no containers | 322 MB, and about 10 MB once it sleeps after a minute | 1087 MB |
-| Processor time when idle, per minute | 0.4 s | 0.6 s |
-| New, empty disk | 10 MB | 2.1 GB |
-
-A real project with 11 services, measured on 28 December, before those changes (Kafka, ZooKeeper, PostgreSQL, Elasticsearch, six Python services and a web page):
-
-| | Cr8 | Docker (Colima) |
-|---|---:|---:|
-| Memory | 2.9 GB | 4.4 GB |
-| Processor time per minute | 19 s | 25 s |
-| Space for its images and build leftovers | 4.5 GB | 7.7 GB |
-| Build it from nothing | 86 s | 131 s |
-| Start it the first time | 26 s | 33 s |
-| Start it again | 12 s | 33 s |
-| Download its images | 127 s | 71 s |
-
-The project was measured once on each, so small differences mean little. Building and downloading also depend on the internet:
-earlier downloads with Cr8 took 88 to 99 s, which is still slower than Docker.
-
-#### What made it faster on a Mac
-
-The version of 28 December against that of 29 December 2026, on the same MacBook, each with a new disk, 4 processors and 4 GB:
-
-| | Before | After |
-|---|---:|---:|
-| Run a container | 39 ms | 15 ms |
-| Run a container without a network | 9.0 ms | 8.8 ms |
-| 30 containers at once | 0.13 s | 0.12 s |
-| Start the engine | 0.51 s | 0.37 s |
-| Start the engine and download `alpine` | 5.2 s | 2.5 s |
-| Download 5 images at once (PostgreSQL, Redis, Python, nginx, Node.js) | 44 s | 29 s |
-| Space for those and `alpine` | 1.03 GB | 0.77 GB |
-| Memory with no containers | 390 MB | 322 MB |
-| Memory after downloading them | 1.1 GB | 1.0 GB |
-
-What we found, for anyone who builds something similar:
-
-- **Most of a container's start was waiting.** Linux waits for several ticks of its clock whenever a network card or firewall rule comes or
-  goes. Three settings of the kernel (`rcu_expedited` and two about `fqs`) end that. Of the 15 ms that are left, about 4 are macOS starting the command itself.
-- **Taking a container apart wrote its files to the disk first,** also with `--rm`, where they are deleted right after. Those are not written out any more.
-- **The Mac answers no questions about names for about two seconds after the machine starts,** unless they come over TCP. So Cr8 asks that way too.
-- **btrfs gives up on compressing a file too early.** `compress-force=zstd:3` made the images 22% smaller than `compress=zstd:1`. Writing them
-  took 4.2 s instead of 3.5 s, and reading them took the same.
-  This counts for images that are downloaded or built from now on.
-- **Images are downloaded side by side,** and each layer is unpacked while it is still arriving.
-- **The machine's own system is a compressed disk** that is read as needed, and no longer copied into memory.
-- **macOS does not take memory back from a running machine.** After containers had used 1 GB and ended, the Mac still counted all of it, also when Linux
-  gave it up in whole pages of 16 KB. Only stopping the machine helps, so that now happens after one minute instead of five, and downloads may
-  fill at most 384 MB with files. That limit makes large downloads about 15% slower than they could be, but halves the memory they leave behind.
-
-### What is tested
-
-| | Tests | Run |
-|---|---|---|
-| Linux engine with real containers: networks, volumes, builds, compose, hot reload, restarts, GitHub, snapshots | 350 checks | on every change to it |
-| Rust code | 63 tests on Linux, 52 on Windows, 47 on macOS | on every change |
-| Windows engine with real containers: the command line, volumes, compose, hot reload | 34 checks | on every change to it |
-| The window, against sample data | 50 checks on each system, 53 on macOS | on every change to it |
-| Real images on Linux: nginx, Postgres, Redis, Python, Debian, hello-world | 16 checks | by hand |
-| The window against the real Windows engine | 20 checks | by hand |
-| The engine on a Mac: ports, shared folders, volumes, snapshots, builds, compose, sleep | 33 checks | by hand |
-
-Not tested on Windows yet: recovery after a crash, interactive terminals and UDP traffic.
-Known there: `cr8 stats` always shows 0 for the network. On macOS, the automatic checks build the Linux machine but cannot start it.
+On the Mac, Docker ran in Colima; Docker Desktop was not measured. On Windows, starting a container takes about as long as with Docker.
+[All results, and how we measured](docs/reference.md#tests-and-benchmarks).
 
 ## Contributing
+
+Bug reports, ideas and pull requests are all welcome. [Open an issue](https://github.com/Admin-or-Admin/Cr8/issues/new/choose), or use **Community** in the window.
 
 Each system has its own folder, so you can work on one without the others: `linux/`, `windows/` and `macos/`, plus `shared/`
 and `window/` for what all of them use. [CONTRIBUTING.md](CONTRIBUTING.md) says how to build, test and send changes.

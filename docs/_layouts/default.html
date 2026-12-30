@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{% if page.url == "/index.html" or page.url == "/" %}Cr8: the community container engine{% else %}{{ page.title }} - Cr8{% endif %}</title>
+<meta name="description" content="{{ page.description }}">
+<link rel="icon" href="cr8.svg">
+<link rel="stylesheet" href="site.css">
+<script defer src="site.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="wrap">
+  <a class="brand" href="./"><img src="cr8.svg" alt="" width="20" height="33">Cr8</a>
+  <nav aria-label="Main">{% for n in site.nav %}
+    <a href=".{{ n.url }}"{% if page.url == n.url %} aria-current="page"{% endif %}>{{ n.name }}</a>{% endfor %}
+    <a href="{{ site.repo }}">GitHub</a>
+  </nav>
+</header>
+<main id="main">
+{% if page.lead %}<div class="top"><div class="wrap"><h1>{{ page.title }}</h1><p>{{ page.lead }}</p></div></div>
+<div class="wrap text">
+{{ content }}
+</div>{% else %}{{ content }}{% endif %}
+</main>
+<footer><div class="wrap">
+  <p>Cr8 is free and open source, under the <a href="{{ site.repo }}/blob/dev/LICENSE">Apache License 2.0</a>. The <a href="{{ site.repo }}/blob/dev/TRADEMARK.md">name and logo</a> are not.</p>
+  <p>Cr8 is not made by or connected to Docker, Inc.</p>
+</div></footer>
+</body>
+</html>

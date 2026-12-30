@@ -1,0 +1,13 @@
+title: Cr8
+repo: https://github.com/Admin-or-Admin/Cr8
+defaults:
+  - scope: {path: ""}
+    values: {layout: default}
+nav:
+  - {name: Features, url: /features.html}
+  - {name: Install, url: /install.html}
+  - {name: Guide, url: /guide.html}
+  - {name: Reference, url: /reference.html}
+  - {name: Benchmarks, url: /benchmarks.html}
+  - {name: FAQ, url: /faq.html}
+  - {name: Community, url: /community.html}
