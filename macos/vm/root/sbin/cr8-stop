@@ -2,6 +2,6 @@
 # The engine has stopped its containers by now. Only when nobody holds the disk any more can it be closed cleanly.
 exec >/dev/console 2>&1
 pkill -KILL -x cr8
-for i in 1 2 3 4 5 6 7 8 9 10; do umount /data/engine/layers 2>/dev/null; losetup -D; umount /data 2>/dev/null && exit; sleep 0.1; done
+for i in 1 2 3 4 5 6 7 8 9 10; do umount /data/engine/snapshots 2>/dev/null; umount /data/engine/layers 2>/dev/null; losetup -D; umount /data 2>/dev/null && exit; sleep 0.1; done
 sync
 mount -o remount,ro /data

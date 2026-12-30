@@ -1,6 +1,6 @@
 //! The small Linux machine that Cr8's own Linux engine lives in on Windows Home, which has no containers of its own.
 //! It runs on the part of Windows that every edition has (VirtualMachinePlatform), without WSL.
-use crate::{Res, http::*, install_dir, lines::*, windows_engine::{Address, System, dns_servers, machine_address}};
+use crate::{Res, http::*, install_dir, lines::*, settings, windows_engine::{Address, System, dns_servers, machine_address}};
 use http_body_util::{BodyExt, Limited};
 use hyper::{Method, Request, Response, StatusCode, body::Incoming, header};
 use serde_json::{Value, json};
@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{net::{TcpListener, TcpStream, UdpSocket, windows::named_pipe::ServerOptions}, sync::mpsc, task::AbortHandle};
-use windows_sys::{Win32::{Foundation::*, Networking::WinSock::{AF_HYPERV, INVALID_SOCKET, SOCK_STREAM, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED, WSASocketW, connect}, Storage::Vhd::*, System::HostComputeSystem::HcsGrantVmAccess}, core::GUID};
+use windows_sys::{Win32::{Foundation::*, Networking::WinSock::{AF_HYPERV, INVALID_SOCKET, SOCK_STREAM, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED, WSASocketW, connect, setsockopt}, Storage::Vhd::*, System::{HostComputeSystem::HcsGrantVmAccess, IO::{CancelIoEx, OVERLAPPED}, Threading::CreateEventW}}, core::GUID};
 
 const ID: &str = "c8c8c8c8-3a51-4b8e-9d0c-6b1f0e7a4d21";
 const DISK: &str = "cr8.vhdx";
@@ -75,6 +75,54 @@ fn make_disk(path: &Path) -> Res<()> {
     if r == 0 { Ok(()) } else { Err(format!("{}: {}", path.display(), std::io::Error::from_raw_os_error(r as i32)).into()) }
 }
 
+/// Gives the space that the machine no longer uses back to Windows. It may only be called while the machine is off,
+/// and ends early when `wanted` says that somebody needs the disk.
+pub fn shrink(root: &Path, wanted: impl Fn() -> bool) -> Res<()> {
+    let path = root.join(DISK);
+    let name = wide(&path);
+    let error = |r: u32| -> Res<()> { Err(format!("{}: {}", path.display(), std::io::Error::from_raw_os_error(r as i32)).into()) };
+    // SAFETY: all pointers are to live locals, which stay until the work has ended; both handles are closed once.
+    unsafe {
+        let kind = VIRTUAL_STORAGE_TYPE { DeviceId: VIRTUAL_STORAGE_TYPE_DEVICE_VHDX, VendorId: VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT };
+        let mut disk = null_mut();
+        let begin = Instant::now();
+        // Windows lets go of the disk a moment after the machine has ended.
+        loop {
+            let r = OpenVirtualDisk(&kind, name.as_ptr(), VIRTUAL_DISK_ACCESS_METAOPS, OPEN_VIRTUAL_DISK_FLAG_NONE, null(), &mut disk);
+            if r == 0 {
+                break;
+            }
+            if r != ERROR_SHARING_VIOLATION || begin.elapsed() > Duration::from_secs(5) || wanted() {
+                return error(r);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let mut work: OVERLAPPED = std::mem::zeroed();
+        work.hEvent = CreateEventW(null(), 1, 0, null());
+        let mut r = CompactVirtualDisk(disk, COMPACT_VIRTUAL_DISK_FLAG_NONE, null(), &work);
+        let mut stopping = false;
+        while r == ERROR_IO_PENDING {
+            if !stopping && wanted() {
+                stopping = true;
+                CancelIoEx(disk, &work);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            let mut p: VIRTUAL_DISK_PROGRESS = std::mem::zeroed();
+            r = match GetVirtualDiskOperationProgress(disk, &work, &mut p) {
+                0 => p.OperationStatus,
+                e => e,
+            };
+        }
+        CloseHandle(work.hEvent);
+        CloseHandle(disk);
+        if r == 0 || stopping { Ok(()) } else { error(r) }
+    }
+}
+
+pub fn disk_size(root: &Path) -> u64 {
+    std::fs::metadata(root.join(DISK)).map_or(0, |m| m.len())
+}
+
 /// The machine runs as a user of its own, which may only open what it is given.
 fn allow(path: &Path) -> Res<()> {
     // SAFETY: both strings are NUL-terminated and outlive the call.
@@ -94,7 +142,7 @@ fn keep_log() -> Res<()> {
     Ok(())
 }
 
-fn connect_now(vm: GUID, port: u32) -> std::io::Result<TcpStream> {
+fn connect_now(vm: GUID, port: u32, wait: u32) -> std::io::Result<TcpStream> {
     #[repr(C)]
     struct Address(u16, u16, GUID, GUID);
     static START: std::sync::Once = std::sync::Once::new();
@@ -109,6 +157,8 @@ fn connect_now(vm: GUID, port: u32) -> std::io::Result<TcpStream> {
         }
         // It behaves like any other stream socket.
         let io = std::net::TcpStream::from_raw_socket(s as _);
+        // HVSOCKET_CONNECT_TIMEOUT, in milliseconds. Windows otherwise waits half a minute for a machine that is still starting.
+        setsockopt(s, 1, 1, (&raw const wait).cast(), 4);
         if connect(s, (&raw const to).cast(), size_of::<Address>() as i32) != 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -140,7 +190,7 @@ impl Machine {
         let letters = drives.iter().map(char::to_string).collect::<Vec<_>>().join(",");
         // As on a Mac, see vm.m. The first ones skip looking for hardware that is not there.
         let line = format!("8250_core.nr_uarts=1 8250_core.skip_txen_test=1 console=ttyS0,115200 pci=off quiet loglevel=4 panic=-1 init_on_alloc=0 rcupdate.rcu_expedited=1 rcutree.jiffies_till_first_fqs=0 rcutree.jiffies_till_next_fqs=1 cr8.net={ip}/{prefix},{gateway} cr8.dns={} cr8.drives={letters}", dns_servers().join(","));
-        let memory = (crate::platform::memory_total() / 4).clamp(2 << 30, 8 << 30) >> 20;
+        let cfg = crate::load_config(&[]); // read at every start, because the settings may have changed
         let ours = "D:P(A;;FA;;;SY)(A;;FA;;;BA)"; // only this service and admins may connect
         let disk = |p: &Path, fixed: bool| -> Res<Value> { Ok(json!({ "Type": "VirtualDisk", "Path": text(p)?, "ReadOnly": fixed })) };
         let system = System::start(ID, json!({
@@ -150,8 +200,8 @@ impl Machine {
                 "Chipset": { "UseUtc": true, "LinuxKernelDirect": { "KernelFilePath": text(&kernel)?, "InitRdPath": text(&initrd)?, "KernelCmdLine": line } },
                 "ComputeTopology": {
                     // It only takes what it uses, and what Linux frees goes back to Windows.
-                    "Memory": { "SizeInMB": memory, "AllowOvercommit": true, "EnableDeferredCommit": true, "EnableColdDiscardHint": true },
-                    "Processor": { "Count": std::thread::available_parallelism().map_or(2, |n| n.get()) },
+                    "Memory": { "SizeInMB": settings::memory(&cfg) >> 20, "AllowOvercommit": true, "EnableDeferredCommit": true, "EnableColdDiscardHint": true },
+                    "Processor": { "Count": settings::cpus(&cfg) },
                 },
                 "Devices": {
                     "Scsi": { "0": { "Attachments": { "0": disk(&system, true)?, "1": disk(&data, false)? } } },
@@ -177,15 +227,19 @@ impl Machine {
     }
 
     pub async fn connect(&self, port: u32) -> Res<TcpStream> {
+        self.connect_within(port, 10_000).await
+    }
+
+    async fn connect_within(&self, port: u32, wait: u32) -> Res<TcpStream> {
         let vm = self.vm;
-        Ok(tokio::task::spawn_blocking(move || connect_now(vm, port)).await??)
+        Ok(tokio::task::spawn_blocking(move || connect_now(vm, port, wait)).await??)
     }
 
     /// Waits while the machine is still starting.
     pub async fn dial(&self) -> Res<TcpStream> {
         let begin = Instant::now();
         loop {
-            match self.connect(API).await {
+            match self.connect_within(API, 200).await {
                 Ok(io) => return Ok(io),
                 Err(e) => {
                     let log = std::fs::read(log_file()).unwrap_or_default();

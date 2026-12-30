@@ -393,6 +393,9 @@ pub async fn before(engine: &Arc<Engine>, req: Request<Incoming>) -> Result<Resp
     if !is_home() || !engine.cfg.attach.is_empty() || req.uri().path().starts_with("/_cr8/engine/") {
         return Err(req.into());
     }
+    if req.uri().path() == "/_cr8/settings" {
+        return Ok(crate::settings::handle(engine, req).await.map_or_else(|e| crate::http::fail(hyper::StatusCode::CONFLICT, e), |v| crate::http::reply(&v)));
+    }
     Ok(match crate::engine::machine(engine).await {
         Ok(m) => m.handle(req).await,
         Err(e) => crate::http::fail(hyper::StatusCode::BAD_GATEWAY, e),

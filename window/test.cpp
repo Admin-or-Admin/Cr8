@@ -224,18 +224,22 @@ int main(int argc, char **argv) {
         check(service.edited == want, "sends only what was changed");
         check(waitFor([&] { return !w.findChild<QDialog *>("run"); }), "closes after saving");
     }
-#ifdef Q_OS_MACOS
+#ifndef Q_OS_LINUX
     if (!real) {
         for (auto *b : w.findChildren<QPushButton *>()) if (b->text() == "Settings" && !b->isCheckable()) b->click();
         check(waitFor([&] { return w.findChild<QDialog *>("preferences"); }), "opens the settings");
         if (auto *d = w.findChild<QDialog *>("preferences")) {
             waitFor([t = QDeadlineTimer(200)] { return t.hasExpired(); });
             d->grab().save(out.filePath("preferences.png"));
+            QJsonObject want{{"memory", "6g"}};
+#ifdef Q_OS_MACOS
             d->findChild<QLineEdit *>("storage")->setText("/Volumes/Other");
+            want["storage"] = "/Volumes/Other";
+#endif
             d->findChild<QSpinBox *>("memory")->setValue(6);
             confirm("Save and restart");
             for (auto *b : d->findChildren<QPushButton *>()) if (b->text() == "Save") b->click();
-            check(waitFor([&] { return !service.changed.isNull(); }) && service.changed == QJsonDocument::fromJson(R"({"storage":"/Volumes/Other","memory":"6g"})"), "sends only the settings that changed");
+            check(waitFor([&] { return !service.changed.isNull(); }) && service.changed == QJsonDocument(want), "sends only the settings that changed");
             check(waitFor([&] { return !w.findChild<QDialog *>("preferences"); }), "closes the settings after saving");
         }
     }

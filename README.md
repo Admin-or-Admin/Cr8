@@ -79,7 +79,7 @@ Each has `--help`; [what they do not do](#command-line-limits) is listed below.
 | `cr8 snapshot save NAME` | keeps how a database or other volume is, to [go back to it](#snapshots) later |
 | `cr8 github run REPO` | clones a repository of yours, builds it and starts it, [all at once](#your-github-repositories) |
 | `cr8 init` | writes a Dockerfile and a compose file for a project that has [none](#without-a-dockerfile) |
-| `cr8 settings` | on a Mac: where things are kept, and how much containers may use |
+| `cr8 settings` | on a Mac and Windows Home: how much containers may use, and on a Mac where things are kept |
 | `cr8 doctor 5432` | says what is using or blocking a port |
 
 With Cr8's own engine, so not when it controls another one:
@@ -281,7 +281,7 @@ On Windows Home, the [Linux limits](#linux-limits) count instead, and:
 
 - Containers can use folders on the drives that were there when the Linux machine started. `C:\Users` is `/mnt/c/Users` in there.
 - Programs in a container do not notice when a file in such a folder changes on Windows. Those that look at the files themselves now and then do; `cr8 compose watch` works too.
-- The machine may use a quarter of the memory, between 2 and 8 GB, and its disk up to 256 GB. Space of deleted images is used again, but the file does not get smaller.
+- The machine may use a quarter of the memory, between 2 and 8 GB. Large projects need more: change it under Settings in the window, or with `cr8 settings memory 5g`. Its disk may use up to 256 GB. The file gets smaller again when the machine stops, a minute after the last container and window.
 - Services that listen only on 127.0.0.1 of Windows cannot be reached from a container.
 
 The engine of the other editions cannot do this yet:

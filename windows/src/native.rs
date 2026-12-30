@@ -1,5 +1,5 @@
 //! The engine this Windows can run: its own containers, or on Windows Home the Linux engine in a small machine.
-use crate::{Res, http::Body, machine::Machine, platform, service, windows_engine};
+use crate::{Res, http::Body, machine::{self, Machine}, platform, service, windows_engine};
 use hyper::{Method, Request, Response, body::Incoming};
 use std::{path::PathBuf, sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst}}, time::{Duration, Instant}};
 
@@ -56,7 +56,7 @@ pub async fn machine(e: &service::Engine) -> Res<Arc<Machine>> {
 
 /// Stops the machine while nobody needs it: no container runs, and no program is connected for a minute.
 pub async fn doze(e: Arc<service::Engine>) {
-    let mut idle = Instant::now();
+    let (mut idle, mut shrunk) = (Instant::now(), 0);
     loop {
         tokio::time::sleep(Duration::from_secs(10)).await;
         let mut slot = e.state.lock().await; // whoever comes meanwhile waits, and then starts it again
@@ -69,6 +69,16 @@ pub async fn doze(e: Arc<service::Engine>) {
         } else if idle.elapsed() >= Duration::from_secs(60) {
             m.stop().await;
             *slot = None;
+            // Only when it grew since the last time. Whoever comes meanwhile waits for the slot, and that ends it.
+            let root = e.cfg.data_root.clone();
+            if machine::disk_size(&root) > shrunk + (64 << 20) {
+                let r = tokio::task::spawn_blocking(move || (machine::shrink(&root, || VISITORS.load(SeqCst) > 0), machine::disk_size(&root))).await;
+                match r {
+                    Ok((Ok(()), size)) if VISITORS.load(SeqCst) == 0 => shrunk = size,
+                    Ok((Err(e), _)) => eprintln!("the disk could not be made smaller: {e}"),
+                    _ => {} // interrupted, so the next time tries again
+                }
+            }
         }
     }
 }

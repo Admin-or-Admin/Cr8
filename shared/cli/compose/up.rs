@@ -459,7 +459,7 @@ pub async fn wait_for(project: &str, service: &str, condition: &str, show: Optio
             // One with a restart policy gets some time to come back.
             let comes_back = !["", "no"].contains(&d["HostConfig"]["RestartPolicy"]["Name"].as_str().unwrap_or("")) && since.elapsed() < Duration::from_secs(30) && s["ExitCode"] != 0;
             let ended = s["Running"] != true && s["Restarting"] != true && !comes_back && seconds(&s["FinishedAt"]) > 0;
-            let why = match (s["OOMKilled"] == true, cfg!(target_os = "macos")) {
+            let why = match (s["OOMKilled"] == true, cfg!(target_os = "macos") || cfg!(windows)) {
                 (true, true) => "because its memory was full. Give the containers more with, for example: cr8 settings memory 6g".into(),
                 (true, _) => "because its memory was full".into(),
                 _ => format!("with code {}. See: cr8 logs {name}", s["ExitCode"]),
