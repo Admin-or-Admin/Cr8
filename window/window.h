@@ -184,7 +184,7 @@ private:
     Toast *toast;
     QStackedWidget *pages, *views, *shelves[8]; // each page shows its list, or a word about why it is empty
     Empty *offline, *noMatch, *gitLink, *gitWait;
-    Button *nav[8], *gitToken, *gitCancel, *gitFolder, *segments[3], *allButton, *cleanButton, *newest, *detailStart, *detailStop;
+    Button *nav[8], *gitToken, *gitCancel, *gitFolder, *segments[3], *updatesButton, *allButton, *cleanButton, *newest, *detailStart, *detailStop;
     QLabel *subtitle[8], *engine, *detailName, *detailState, *found;
     QLineEdit *filters[8] = {}, *finder;
     QWidget *details, *bulk, *logTools, *gitTools;
@@ -672,6 +672,9 @@ private:
         mapButton = new Button(Button::Plain, "back", "All containers");
         mapButton->hide();
         connect(mapButton, &QPushButton::clicked, this, [this] { showMap({}); });
+        updatesButton = new Button(Button::Plain, "restart", "Updates");
+        updatesButton->setToolTip("Look for newer images of your containers");
+        connect(updatesButton, &QPushButton::clicked, this, [this] { updatesDialog(); });
         connect(&trafficTimer, &QTimer::timeout, this, [this] { traffic(); });
         trafficTimer.start(2000);
         split = new QSplitter(Qt::Vertical);
@@ -681,7 +684,7 @@ private:
         split->setSizes({360, 320});
         split->setStretchFactor(0, 1);
         split->setChildrenCollapsible(false);
-        auto *page = stack({header(Containers, "Containers", {bulk, mapButton, search(Containers, "Find a container"), runButton()}), split});
+        auto *page = stack({header(Containers, "Containers", {bulk, mapButton, updatesButton, search(Containers, "Find a container"), runButton()}), split});
         enableActions();
         return page;
     }
@@ -694,6 +697,91 @@ private:
         map->only(project);
         applyFilter();
         traffic();
+    }
+
+    // Which containers have a newer image, with a way to change over to it and back.
+    void updatesDialog() {
+        auto *d = new QDialog(this);
+        d->setObjectName("updates");
+        d->setAttribute(Qt::WA_DeleteOnClose);
+        d->setWindowTitle("Updates");
+        d->resize(720, 460);
+        auto *l = new QVBoxLayout(d);
+        l->setContentsMargins(20, 16, 20, 16);
+        l->setSpacing(12);
+        l->addWidget(words("A container keeps its settings, volumes and networks when it gets a newer image. Its volumes are saved first, and if it does not run well, everything goes back by itself.", true));
+        auto *all = new List({"Container", "State", ""});
+        all->widths({130, 170});
+        auto *shelf = new QStackedWidget;
+        auto *wait = new Empty("search", "Asking the registries", "Nothing is downloaded for this.");
+        shelf->addWidget(wait);
+        shelf->addWidget(all);
+        l->addWidget(shelf, 1);
+        auto *every = new Button(Button::Primary, "down", "Update all");
+        every->hide();
+        auto *line = new QHBoxLayout;
+        line->addStretch();
+        line->addWidget(every);
+        l->addLayout(line);
+        connect(every, &QPushButton::clicked, d, [=, this] { d->close(); upgrade({"--all"}, "all containers that have a newer image"); });
+        all->hit = [=, this](Row *row, const QString &what) {
+            const QString name = row->text(0), volumes = row->data(0, Qt::UserRole).toString();
+            if (what == "link Update") {
+                d->close();
+                upgrade({name}, name);
+            } else if (what == "link Go back") {
+                if (!sure("Put " + name + " back to its old image?", "What it saved inside itself since the update is lost." + (volumes.isEmpty() ? QString() : " Its volumes go back too: " + volumes + ". How they are now is saved as a snapshot first."), "Go back", d)) return;
+                d->close();
+                upgrade({"--undo", "-y", name}, name);
+            } else if (what.startsWith("link ")) {
+                if (!sure("Keep the new image of " + name + "?", "The old image and files are deleted, so you cannot go back any more. Snapshots of its volumes stay.", "Keep it", d)) return;
+                d->close();
+                upgrade({"--done", name}, name);
+            }
+        };
+        runner({"upgrade", "--json"}, [=, this, d = QPointer(d)](bool ok, const QByteArray &out) {
+            if (!d) return;
+            const auto list = QJsonDocument::fromJson(out).array();
+            if (!ok || list.isEmpty()) {
+                wait->title->setText(ok ? "No containers yet" : "This did not work");
+                wait->text->setText(ok ? "Containers show up here with the state of their image." : lastWords(out));
+                return;
+            }
+            int newer = 0;
+            fill(all, list, [&](const QJsonObject &c) {
+                const QString state = c["State"].toString();
+                const bool can = state == "newer", back = c["Before"].isObject();
+                newer += can;
+                auto *row = new Row({c["Name"].toString()});
+                List::height(row, 60);
+                QStringList volumes;
+                for (const QJsonValue v : c["Before"]["Volumes"].toArray()) volumes << v.toString();
+                row->setData(0, Qt::UserRole, volumes.join(", "));
+                row->setData(0, List::Sub, c["Image"].toString() + (state == "unknown" ? ": " + c["Problem"].toString() : QString()));
+                row->number(1, can ? "Newer image" : state == "newest" ? "Up to date" : state == "own" ? "Made here" : state == "pinned" ? "Fixed image" : "Cannot tell", can ? 0 : 1);
+                row->setData(1, List::Pill, int(can ? Tone::Accent : state == "newest" ? Tone::Good : state == "unknown" ? Tone::Wait : Tone::Plain));
+                if (back) row->setData(1, List::Sub, "updated " + ago(QDateTime::currentSecsSinceEpoch() - qint64(c["Before"]["At"].toDouble())));
+                QStringList links;
+                if (can) links << "Update";
+                if (back) links << "Go back" << "Keep";
+                row->setData(2, List::Links, links);
+                return row;
+            });
+            all->sortByColumn(1, Qt::AscendingOrder);
+            every->setVisible(newer > 1);
+            shelf->setCurrentIndex(1);
+        });
+        d->open();
+    }
+
+    void upgrade(const QStringList &args, const QString &what) {
+        const bool back = args[0] == "--undo", keep = args[0] == "--done";
+        toast->say((back ? "Putting back " : keep ? "Tidying up " : "Updating ") + what, Tone::Plain, 0);
+        runner(QStringList{"upgrade"} + args, [=, this](bool ok, const QByteArray &out) {
+            if (!ok) warn(lastWords(out));
+            else good(back ? what + " has its old image again" : keep ? what + " keeps the new image" : "Updated " + what);
+            refresh();
+        });
     }
 
     // The selected containers; choosing a project means all of its containers.

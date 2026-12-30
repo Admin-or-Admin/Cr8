@@ -19,6 +19,7 @@ mod push;
 mod setup;
 mod snapshots;
 mod sys;
+mod upgrade;
 
 pub use run::container_main;
 pub use web::fetch_main;
@@ -153,6 +154,8 @@ struct Meta {
     pid: u32,
     /// Its folders were changed, so new volumes get the image's files at the next start.
     fill: bool,
+    /// What it was before its image was updated.
+    before: Option<Box<upgrade::Before>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -299,7 +302,12 @@ impl Native {
             // Whatever a crash left behind is released before anything starts.
             layer::unmount(&dir.join("disk"));
             match read(dir.join("container.json")).and_then(|b| serde_json::from_slice::<Meta>(&b).ok()) {
-                Some(meta) => containers.push(Container::new(id, dir, meta)),
+                Some(mut meta) => {
+                    if let Err(e) = upgrade::mend(&dir, &mut meta) {
+                        eprintln!("an update of {} that was cut off: {e}", meta.name);
+                    }
+                    containers.push(Container::new(id, dir, meta));
+                }
                 None => {
                     let _ = layer::remove_tree(&dir.join("disk"));
                     let _ = std::fs::remove_dir_all(&dir);
@@ -624,7 +632,7 @@ impl Native {
     /// Deletes layers that belong to nothing: from a download that was cut off, or a deletion that was.
     fn forget_strays(&self) {
         let mut used = self.layers_in_use();
-        used.extend(self.list().iter().flat_map(|c| c.meta().layers));
+        used.extend(self.list().iter().map(|c| c.meta()).flat_map(|m| m.before.map_or(vec![], |b| b.layers).into_iter().chain(m.layers)));
         for f in std::fs::read_dir(self.root.join("layers")).into_iter().flatten().flatten() {
             let (path, name) = (f.path(), f.file_name().to_string_lossy().into_owned());
             let chain = name.strip_suffix(".json").unwrap_or(&name);
@@ -648,7 +656,10 @@ impl Native {
             return Ok(vec![json!({ "Untagged": n })]);
         }
         let short = &image.id["sha256:".len()..][..12];
-        if let Some(c) = self.list().iter().find(|c| c.meta.lock().unwrap().image_id == image.id) {
+        if let Some(c) = self.list().iter().find(|c| c.meta.lock().unwrap().needs(&image.id)) {
+            if c.meta.lock().unwrap().image_id != image.id {
+                return Err(conflict(format!("{} was updated and can go back to this image. When the update is good: cr8 upgrade --done {0}", c.meta().name)));
+            }
             return Err(conflict(format!("conflict: unable to delete {key} (must be forced) - container {} is using its image {short}", &c.id[..12])));
         }
         if image.tags.len() > 1 && !force {

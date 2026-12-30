@@ -41,6 +41,7 @@ These are problems people often report with Docker and Docker Desktop, and what 
 | Two projects want the same port, and [containers cannot be opened by name](https://github.com/docker/for-mac/issues/155) | `cr8 names on`: `http://web.shop.localhost` leads to the service `web` of `shop`, [without publishing a port](#names-in-the-browser) |
 | To change a port or variable, the container has to be made again | Select it and press Change. What was saved inside stays |
 | Volumes cannot be renamed | `cr8 volume rename A B`, instantly |
+| Updating an image means making the container again, and there is no way back from a bad update | `cr8 upgrade NAME` keeps everything else, and goes back by itself when the new image does not run well. [How it works](#updates) |
 | A container starts slowly, and you cannot see why | `cr8 why NAME` shows where the time goes |
 | Accounts, and paid plans for larger companies | None. Cr8 is free and open source, for everyone |
 
@@ -86,6 +87,7 @@ Each has `--help`; [what they do not do](#command-line-limits) is listed below.
 | `cr8 names on` | opens containers [by name](#names-in-the-browser) in the browser, without publishing ports |
 | `cr8 logs --clear NAME` | deletes what a container has written so far; `cr8 compose logs --clear` does it for a whole project |
 | `cr8 snapshot save NAME` | keeps how a database or other volume is, to [go back to it](#snapshots) later |
+| `cr8 upgrade` | shows which containers have a newer image; `cr8 upgrade NAME` [changes over to it](#updates), and `--undo` goes back |
 | `cr8 github run REPO` | clones a repository of yours, builds it and starts it, [all at once](#your-github-repositories) |
 | `cr8 init` | writes a Dockerfile and a compose file for a project that has [none](#without-a-dockerfile) |
 | `cr8 settings` | on a Mac and Windows Home: how much containers may use, and on a Mac where things are kept |
@@ -263,6 +265,29 @@ In a terminal, with the name of a volume or of the container that uses it:
   `cr8 snapshot rm`, or "Free up space", which lists snapshots without a volume.
 - A snapshot is on the same disk as the volume, so it is no backup. For that there is `cr8 volume export`.
 - It works with Cr8's own engine on Linux and macOS, not on Windows yet. A container started with `--rm` has to be stopped by you before going back.
+
+## Updates
+
+A name like `postgres:17` stands for a new image every few weeks, and containers do not notice. `cr8 upgrade`, or **Updates** in the window, asks
+the registries which of your containers have a newer one. Nothing is downloaded for that, and nothing changes by itself.
+
+    cr8 upgrade                 # what has a newer image
+    cr8 upgrade web             # change over to it; --all for every container
+    cr8 upgrade --undo web      # back to how it was; --keep-data leaves the volumes as they are now
+    cr8 upgrade --done web      # the update is good: deletes what was kept to go back
+
+The container keeps its id, name, settings, networks and volumes. What came from the old image, such as its variables and start command,
+comes from the new one. Before the change, Cr8 stops the container and takes a [snapshot](#snapshots) of each of its volumes.
+
+If the container ends in the first 5 seconds, or its health check fails, the old image, files and volumes come back by themselves, and you
+see its last words. Otherwise you can still go back until the next update. After a new version of a database has changed its files, that is
+what makes the old version able to read them again.
+
+- What a container saved inside itself, outside of volumes, is not taken along to the new image. It is there again after `--undo`.
+- Folders of your computer that a container uses are not saved. `cr8 upgrade` names them.
+- Cr8 looks for a newer image of the same name: `postgres:17` never becomes `postgres:18`. An image with a checksum in its name always stays the same.
+- Private images need `cr8 login`, as for a download.
+- This does not work for Windows containers yet, nor when Cr8 controls another engine.
 
 ## Where things are kept (macOS)
 

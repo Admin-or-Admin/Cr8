@@ -14,6 +14,7 @@ mod secrets;
 mod snapshots;
 mod system;
 mod terminal;
+mod upgrade;
 pub mod compose;
 
 pub use args::HELP;
@@ -88,6 +89,7 @@ pub async fn main(args: &[String]) -> Res<u8> {
         "github" => github::main(rest).await,
         "init" => detect::init(rest).await,
         "snapshot" | "snapshots" => snapshots::main(rest).await,
+        "upgrade" | "upgrades" => upgrade::main(rest).await,
         "names" => system::names(rest).await,
         "login" => login::login(rest).await,
         "logout" => login::logout(rest).await,

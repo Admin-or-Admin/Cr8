@@ -864,6 +864,13 @@ pub async fn logs(args: &[String]) -> Res<u8> {
     read_logs(id, &query, show).await.map(|()| 0)
 }
 
+/// The end of what a container wrote, to show with a problem.
+pub async fn last_lines(id: &str, lines: usize) -> String {
+    let mut all = vec![];
+    let _ = read_logs(id, &format!("tail={lines}"), |_, data| all.extend_from_slice(data)).await;
+    String::from_utf8_lossy(&all).into_owned()
+}
+
 pub async fn clear_logs(id: &str) -> Res<()> {
     call(Method::DELETE, &format!("/containers/{}/logs", enc(id)), empty()).await.map(drop)
 }

@@ -221,6 +221,7 @@ int main(int argc, char **argv) {
             return QTimer::singleShot(20, &w, [=, &github] { done(true, all.contains("repos") ? QJsonDocument(list).toJson() : QJsonDocument(github).toJson()); });
         }
         if (args[0] == "doctor") return QTimer::singleShot(20, &w, [=] { done(true, "Port 5432 is used by postgres.\n"); });
+        if (all == "upgrade --json") return QTimer::singleShot(20, &w, [=] { done(true, R"([{"Name":"shop-web","Image":"shop/frontend:2.4","State":"newer","Before":null},{"Name":"shop-db","Image":"postgres:17-alpine","State":"newest","Before":{"At":1798452000,"Volumes":["shop_pgdata"]}},{"Name":"grafana","Image":"grafana/grafana:12.1.0","State":"unknown","Problem":"docker.io says you have reached its download limit","Before":null}])"); });
         if (args[0] == "exec") return ran << all, QTimer::singleShot(20, &w, [=, &inside, &tried] { done(true, (all.contains("/proc/net/tcp") ? inside : tried).toUtf8()); });
         if (!all.contains("--status")) ran << all;
         if (all == "create --options") return QTimer::singleShot(20, &w, [=] { done(true, R"([{"Group":"General","Option":"-i, --interactive","About":"Keeps the input open","Engines":"linux windows"},{"Group":"General","Option":"-t, --tty","About":"Gives the program a terminal","Engines":"linux windows"},{"Group":"Memory and processors","Option":"-m, --memory 512m","About":"The most memory it may use","Engines":"linux windows"},{"Group":"Memory and processors","Option":"--gpus all","About":"Gives it graphics cards","Engines":""}])"); });
@@ -274,6 +275,27 @@ int main(int argc, char **argv) {
         w.containers->clearSelection();
         find(w.containers, "web")->setSelected(true);
         check(waitFor([&] { return w.log->toPlainText().startsWith("2026-12-28T10:02:11Z starting"); }), "goes back to the log of one container");
+    }
+    if (!real) {
+        const auto updates = [&] {
+            for (auto *b : w.findChildren<QPushButton *>()) if (b->text() == "Updates") b->click();
+            waitFor([&] { auto *d = w.findChild<QDialog *>("updates"); return d && static_cast<List *>(d->findChild<QTreeWidget *>())->topLevelItemCount() == 3; });
+            return w.findChild<QDialog *>("updates");
+        };
+        auto *d = updates();
+        check(d && find(static_cast<List *>(d->findChild<QTreeWidget *>()), "shop-web")->text(1) == "Newer image", "shows which containers have a newer image");
+        shot("list-behind");
+        d->grab().save(out.filePath("updates.png"));
+        auto *list = static_cast<List *>(d->findChild<QTreeWidget *>());
+        ran.clear();
+        list->hit(static_cast<Row *>(find(list, "shop-web")), "link Update");
+        check(waitFor([&] { return ran.contains("upgrade shop-web"); }), "updates one");
+        waitFor([&] { return !w.findChild<QDialog *>("updates"); });
+        list = static_cast<List *>(updates()->findChild<QTreeWidget *>());
+        confirm("Go back");
+        list->hit(static_cast<Row *>(find(list, "shop-db")), "link Go back");
+        check(waitFor([&] { return ran.contains("upgrade --undo -y shop-db"); }), "goes back after asking");
+        waitFor([&] { return !w.findChild<QDialog *>("updates"); });
     }
     w.look(Window::Startup);
     check(waitFor([&] { return says(w.startup, "started"); }), "explains the start");

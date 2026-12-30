@@ -297,7 +297,19 @@ files() {
   $cr8 tag mine:1 localhost:5000/team/mine:1; check "push" $cr8 push localhost:5000/team/mine:1; id=$($cr8 images -q --no-trunc localhost:5000/team/mine:1)
   $cr8 rmi localhost:5000/team/mine:1 mine:1 >/dev/null; check "pull" $cr8 pull localhost:5000/team/mine:1
   same "pulled image works" "$($cr8 run --rm localhost:5000/team/mine:1 cat /d/f) $($cr8 images -q --no-trunc localhost:5000/team/mine:1)" "new $id"
-  kill $reg; cd ..; $cr8 rm -f $($cr8 ps -aq) >/dev/null; $cr8 system prune -af --volumes >/dev/null; $cr8 volume rm $($cr8 volume ls -q) >/dev/null
+  new() { printf 'FROM test:1\nENV V=%s\nLABEL org.opencontainers.image.version=%s\nVOLUME /data\nCMD %s\n' "$1" "$1" "$2" | $cr8 build -q -t localhost:5000/app:1 - >/dev/null && $cr8 push -q localhost:5000/app:1 >/dev/null; }
+  new 1 'echo one >>/data/log; sleep 999'; $cr8 rmi localhost:5000/app:1 >/dev/null; $cr8 run -d --name up -e MINE=x -v updata:/data -v "$PWD/host:/h" localhost:5000/app:1 >/dev/null; $cr8 exec up sh -c 'echo inside >/own'; id=$($cr8 inspect -f '{{.Id}}' up)
+  has "nothing newer" "$($cr8 upgrade)" 'up +localhost:5000/app:1 +up to date'; has "one that was built here" "$($cr8 create --name built test:1 >/dev/null; $cr8 upgrade)" 'built +test:1 +made here'
+  new 2 'echo two >>/data/log; sleep 999'; $cr8 rmi localhost:5000/app:1 >/dev/null 2>&1; has "a newer image" "$($cr8 upgrade)" 'up .*has a newer image'
+  same "asking changes nothing" "$($cr8 exec up sh -c 'echo $V')" 1; check "upgrade" $cr8 upgrade up; has "says what is not part of it" "$(cat out.txt)" "Folders of your computer.*$PWD/host"
+  same "the new image, the same container" "$($cr8 exec up sh -c 'echo $V $MINE $(cat /data/log) $(ls /own 2>&1 | grep -c "No such")')$([ "$($cr8 inspect -f '{{.Id}}' up)" = "$id" ] && echo " same")" "2 x one two 1 same"
+  has "can go back" "$($cr8 upgrade)" 'up +localhost:5000/app:1 +up to date; updated .*can go back'; old=$($cr8 images -q --no-trunc -f dangling=true | head -1); refuse "the old image stays while it may be needed" $cr8 rmi -f "$old"; $cr8 image prune -f >/dev/null
+  new 3 'sleep 1; echo broken; exit 3'; refuse "an update that does not run" $cr8 upgrade up; has "says why" "$(cat out.txt)" 'code 3.*old image and volumes again'; has "with its last words" "$(cat out.txt)" broken
+  same "and everything is as before" "$($cr8 exec up sh -c 'echo $V $MINE $(cat /data/log)')" "2 x one two two"
+  new 4 'echo four >>/data/log; sleep 999'; check "upgrade again" $cr8 upgrade --all; $cr8 exec up sh -c 'echo more >>/data/log'; refuse "going back asks first" $cr8 upgrade --undo up
+  check "going back" $cr8 upgrade --undo -y up; same "with files and volumes" "$($cr8 exec up sh -c 'echo $V $(cat /data/log)')" "2 one two two two"; has "how it was is saved" "$($cr8 snapshot ls updata)" 'Before going back'
+  check "once more, for good" $cr8 upgrade up; check "done" $cr8 upgrade --done up; refuse "then there is no way back" $cr8 upgrade --undo -y up; same "nothing is left over" "$(ls ../data/containers/$id | grep -c 'disk\.')$($cr8 exec up sh -c 'echo " $V"')" "0 4"
+  kill $reg; cd ..; $cr8 rm -f $($cr8 ps -aq) >/dev/null; $cr8 snapshot rm updata $($cr8 snapshot ls -q updata) >/dev/null; $cr8 system prune -af --volumes >/dev/null; $cr8 volume rm $($cr8 volume ls -q) >/dev/null
   same "deleting frees the disk" "$(find data/layers data/layers/work -mindepth 1 -maxdepth 1 ! -name "*.json" ! -name base ! -name work | wc -l) $($cr8 images -q | wc -l)" "0 0"
 }
 
