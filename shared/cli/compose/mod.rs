@@ -451,9 +451,9 @@ async fn start(wish: &Wish, args: &[String]) -> Res<u8> {
         r?;
     }
     if a.on("wait") {
-        let names: Vec<String> = some(&p, &a.rest, false).await?.iter().map(|c| label(c, SERVICE)).collect();
+        let names: Vec<String> = some(p, &a.rest, false).await?.iter().map(|c| label(c, SERVICE)).collect();
         let limit = Duration::from_secs(a.number("wait-timeout")?.unwrap_or(u32::MAX as u64));
-        for r in tokio::time::timeout(limit, together(names.iter().map(|n| wait_for(&p.name, n, "ready", Some(&screen))))).await.map_err(|_| "not everything was ready in time")? {
+        for r in tokio::time::timeout(limit, together(names.iter().map(|n| wait_for(&p.name, n, "ready", Some(screen))))).await.map_err(|_| "not everything was ready in time")? {
             r?;
         }
     }
