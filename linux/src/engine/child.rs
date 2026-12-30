@@ -90,6 +90,7 @@ struct Files {
     mounts: Vec<Option<OwnedFd>>,
     devices: Vec<OwnedFd>,
     nodes: Vec<OwnedFd>,
+    gifts: Vec<Option<OwnedFd>>,
 }
 
 impl Files {
@@ -112,6 +113,9 @@ impl Files {
         for (from, _) in &s.devices {
             f.devices.push(tree(Path::new(from))?);
         }
+        for (path, g) in &s.gifts {
+            f.gifts.push(super::devices::open_gift(path, g)?);
+        }
         if rootless() {
             for (name, ..) in NODES {
                 f.nodes.push(tree(&Path::new("/dev").join(name))?);
@@ -122,7 +126,7 @@ impl Files {
 }
 
 /// Makes sure there is something to mount on. Runs inside the container's own root.
-fn spot(path: &Path, folder: bool) -> Res<()> {
+pub(super) fn spot(path: &Path, folder: bool) -> Res<()> {
     if folder {
         return at(std::fs::create_dir_all(path), path.display());
     }
@@ -187,6 +191,9 @@ fn prepare(s: &Setup, files: Files, privileged: bool) -> Res<()> {
     for (m, file) in s.mounts.iter().zip(&files.mounts) {
         put_mount(m, file.as_ref())?;
     }
+    for ((path, g), file) in s.gifts.iter().zip(&files.gifts) {
+        super::devices::give(Path::new(path), g, file.as_ref()).map_err(|e| format!("{path}: {e}"))?;
+    }
     drop(files);
     for (key, value) in &s.settings {
         let path = Path::new("/proc/sys").join(key.replace('.', "/"));
@@ -222,7 +229,7 @@ fn prepare(s: &Setup, files: Files, privileged: bool) -> Res<()> {
     Ok(())
 }
 
-fn is_folder(fd: &OwnedFd) -> Res<bool> {
+pub(super) fn is_folder(fd: &OwnedFd) -> Res<bool> {
     Ok(File::from(fd.try_clone()?).metadata()?.is_dir())
 }
 

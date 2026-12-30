@@ -275,6 +275,14 @@ impl Native {
                 let n = self.clone();
                 Ok(reply(&json!(blocking(move || n.traffic()).await?)))
             }
+            ("GET", ["_cr8", "devices"]) => {
+                let n = self.clone();
+                Ok(reply(&blocking(move || Ok(n.show_devices())).await?))
+            }
+            ("POST", ["_cr8", "devices"]) => Ok(created(&self.add_device(&q("id"), &q("name"), &q("title"))?)),
+            ("DELETE", ["_cr8", "devices", name]) => self.remove_device(name).await.map(|()| reply(&json!("ok"))),
+            ("POST", ["_cr8", "devices", name, "connect"]) => self.connect_device(name, &q("container"), true).await.map(|()| reply(&json!("ok"))),
+            ("POST", ["_cr8", "devices", name, "disconnect"]) => self.connect_device(name, &q("container"), false).await.map(|()| reply(&json!("ok"))),
             ("GET", ["_cr8", "upgrades"]) => Ok(reply(&self.upgrades())),
             ("POST", ["_cr8", "upgrades", id]) => Ok(reply(&self.upgrade(&self.find(id)?).await?)),
             ("POST", ["_cr8", "upgrades", id, "undo"]) => self.downgrade(&self.find(id)?, q("data") != "0").await.map(|()| reply(&json!("ok"))),
@@ -458,7 +466,8 @@ impl Native {
             ("POST", ["rename"]) => {
                 let (name, old) = (q("name").trim_start_matches('/').to_owned(), c.meta().name);
                 self.check_name(&name)?;
-                c.change(|m| m.name = name);
+                c.change(|m| m.name = name.clone());
+                self.rename_in_devices(&old, &name);
                 self.container_event(&c, "rename", json!({ "oldName": old }));
                 done()
             }

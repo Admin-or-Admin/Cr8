@@ -11,7 +11,7 @@ inline QString enc(const QString &s) { return QString::fromLatin1(QUrl::toPercen
 
 class Window : public QMainWindow {
 public:
-    enum Page { Containers, Reload, Images, Volumes, Networks, Clean, GitHub, Community, Offline };
+    enum Page { Containers, Reload, Images, Volumes, Networks, Devices, Clean, GitHub, Community, Offline };
     enum View { Log, Startup, Settings };
 
     Window() {
@@ -31,6 +31,7 @@ public:
         pages->addWidget(imagesPage());
         pages->addWidget(volumesPage());
         pages->addWidget(networksPage());
+        pages->addWidget(devicesPage());
         pages->addWidget(cleanPage());
         pages->addWidget(gitPage());
         pages->addWidget(communityPage());
@@ -72,11 +73,13 @@ public:
     }
 
     void go(Page p) {
+        if (nav[p]->isHidden()) return;
         if (p == Volumes && page == Volumes) closeFiles();
         page = p;
         nav[p]->setChecked(true);
         if (pages->currentIndex() != Offline) pages->setCurrentIndex(p);
         if (p == Clean || p == Networks) refresh();
+        if (p == Devices) askDevices();
         if (p == Reload) askReload();
         if (p == GitHub || p == Community) askGit();
     }
@@ -85,7 +88,7 @@ public:
         showDetails(true);
     }
 
-    List *containers, *images, *volumes, *files, *junk, *repos, *networks, *ports, *names;
+    List *containers, *images, *volumes, *files, *junk, *repos, *networks, *ports, *names, *devices;
     QPlainTextEdit *preview;
     QPlainTextEdit *log;
     QWidget *startup, *settings;
@@ -155,7 +158,8 @@ private:
     };
 
     QNetworkAccessManager net;
-    QTimer soon, again, usageTimer, trafficTimer;
+    QTimer soon, again, usageTimer, trafficTimer, deviceTimer;
+    QJsonObject deviceList;
     Map *map;
     Button *mapButton;
     QString mapped; // the project whose map is there instead of the list
@@ -182,11 +186,11 @@ private:
     QLabel *letterHow;
     QString letterUrl;
     Toast *toast;
-    QStackedWidget *pages, *views, *shelves[8]; // each page shows its list, or a word about why it is empty
+    QStackedWidget *pages, *views, *shelves[9]; // each page shows its list, or a word about why it is empty
     Empty *offline, *noMatch, *gitLink, *gitWait;
-    Button *nav[8], *gitToken, *gitCancel, *gitFolder, *segments[3], *updatesButton, *allButton, *cleanButton, *newest, *detailStart, *detailStop;
-    QLabel *subtitle[8], *engine, *detailName, *detailState, *found;
-    QLineEdit *filters[8] = {}, *finder;
+    Button *nav[9], *gitToken, *gitCancel, *gitFolder, *segments[3], *updatesButton, *allButton, *cleanButton, *newest, *detailStart, *detailStop;
+    QLabel *subtitle[9], *engine, *detailName, *detailState, *found;
+    QLineEdit *filters[9] = {}, *finder;
     QWidget *details, *bulk, *logTools, *gitTools;
     QSplitter *split;
     LogColors *logColors;
@@ -381,6 +385,7 @@ private:
             get("/volumes", [this](const QJsonDocument &v) { volumeList = v["Volumes"].toArray(); showVolumes(); }, quiet);
             get("/networks", [this](const QJsonDocument &n) { networkList = n.array(); showNetworks(); }, quiet);
             if (page == Networks) lookAtNetworks();
+            if (page == Devices) askDevices();
             // Only our own engine has these, and not on Windows.
             get("/_cr8/snapshots", [this](const QJsonDocument &s) { snapshotList = s.array(); snapshots = true; showVolumes(); }, [this](const QString &, int) { snapshots = false; });
             // Adding up sizes is slow, so only while someone looks.
@@ -469,13 +474,16 @@ private:
         top->addWidget(label("Cr8", 1.3, QFont::DemiBold), 1);
         l->addLayout(top);
         l->addSpacing(16);
-        const std::pair<const char *, const char *> items[]{{"container", "Containers"}, {"bolt", "Hot reload"}, {"image", "Images"}, {"volume", "Volumes"}, {"network", "Networks"}, {"clean", "Free up space"}};
+        const std::pair<const char *, const char *> items[]{{"container", "Containers"}, {"bolt", "Hot reload"}, {"image", "Images"}, {"volume", "Volumes"}, {"network", "Networks"}, {"device", "Devices"}, {"clean", "Free up space"}};
         const auto entry = [&](int i, const char *glyph, const char *name) {
             nav[i] = new Button(Button::Nav, glyph, name, keyName(QKeySequence(Qt::CTRL | Qt::Key(Qt::Key_1 + i))));
             connect(nav[i], &QPushButton::clicked, this, [=, this] { go(Page(i)); });
             l->addWidget(nav[i]);
         };
         for (int i = 0; i < GitHub; i++) entry(i, items[i].first, items[i].second);
+#ifdef Q_OS_WIN
+        nav[Devices]->hide(); // not possible there yet
+#endif
         l->addStretch();
         entry(GitHub, "github", "GitHub");
         entry(Community, "heart", "Community");
@@ -614,7 +622,7 @@ private:
         mapButton->setVisible(shelves[Containers]->currentIndex() == 3);
         map->changed();
         noMatch->text->setText("Nothing here is called " + want + ", and no image or project is either.");
-        for (auto [p, list] : {std::pair(Images, images), std::pair(Volumes, volumes), std::pair(GitHub, repos)}) {
+        for (auto [p, list] : {std::pair(Images, images), std::pair(Volumes, volumes), std::pair(Devices, devices), std::pair(GitHub, repos)}) {
             for (int i = 0; i < list->topLevelItemCount(); i++) list->topLevelItem(i)->setHidden(!list->topLevelItem(i)->text(0).contains(filters[p]->text().trimmed(), Qt::CaseInsensitive));
         }
         filterNetworks();
@@ -2234,6 +2242,153 @@ private:
         connect(add, &QPushButton::clicked, d, [=, this] { snap(volume, name->text().trimmed()); d->close(); });
         line->addWidget(name, 1);
         line->addWidget(add);
+        l->addLayout(line);
+        d->open();
+    }
+
+    // ---- devices ----
+
+    // What is plugged in, and which containers share it.
+    QWidget *devicesPage() {
+        devices = new List({"Device", "Containers", ""});
+        devices->widths({260, 150});
+        const auto open = [this](const QString &id) {
+            for (const QString key : {"Devices", "Free"}) for (const QJsonValue v : deviceList[key].toArray()) if (v["Id"].toString() == id) return deviceDialog(v.toObject());
+        };
+        connect(devices, &QTreeWidget::itemDoubleClicked, this, [=](QTreeWidgetItem *i) { open(static_cast<Row *>(i)->id()); });
+        devices->hit = [=, this](Row *row, const QString &what) {
+            if (what == "close") letGo(row->text(0));
+            else open(row->id());
+        };
+        auto *path = new Button(Button::Plain, "plus", "Add by path", "For a device that is not in the list");
+        connect(path, &QPushButton::clicked, this, [this] {
+            bool ok = false;
+#ifdef Q_OS_MACOS
+            const QString example = "/dev/cu.";
+#else
+            const QString example = "/dev/";
+#endif
+            const QString p = QInputDialog::getText(this, "Add a device", "Path of the device:", QLineEdit::Normal, example, &ok).trimmed();
+            if (ok && !p.isEmpty() && p != example) deviceDialog({{"Id", p}, {"Title", p}, {"Here", true}});
+        });
+#ifdef Q_OS_MACOS
+        const QString none = "Plug in an Arduino, a Zigbee stick or another device with a serial port, and share it among containers. macOS does not let Cr8 pass on other USB devices.";
+#else
+        const QString none = "Plug in a USB device, and share it among as many containers as you like.";
+#endif
+        connect(&deviceTimer, &QTimer::timeout, this, [this] { if (page == Devices && !isMinimized()) askDevices(); });
+        deviceTimer.start(3000);
+        return stack({header(Devices, "Devices", {path, search(Devices, "Find a device")}), shelve(Devices, devices, new Empty("device", "Nothing is plugged in", none))});
+    }
+
+    void askDevices() {
+        get("/_cr8/devices", [this](const QJsonDocument &d) {
+            if (d.object() == deviceList) return;
+            deviceList = d.object();
+            showDevices();
+        }, [this](const QString &, int code) {
+            if (code == 404) shelf(Devices)->text->setText("This engine cannot hand devices to containers. The one of Cr8 can.");
+        });
+    }
+
+    void showDevices() {
+        QJsonArray all = deviceList["Devices"].toArray();
+        const auto mine = all.size();
+        for (const QJsonValue f : deviceList["Free"].toArray()) all << f;
+        fill(devices, all, [&](const QJsonObject &d) {
+            const bool taken = d.contains("Name"), here = !taken || d["Here"].toBool();
+            QStringList users;
+            for (const QJsonValue c : d["Containers"].toArray()) users << c["Name"].toString();
+            auto *row = new Row({taken ? d["Name"].toString() : d["Title"].toString(), !taken ? "Not shared" : users.isEmpty() ? "No container" : users.join(", ")});
+            List::height(row, 60);
+            row->setData(0, Qt::UserRole, d["Id"].toString());
+            row->setData(0, List::Glyph, "device");
+            row->setData(0, List::Pill, int(!here ? Tone::Plain : taken ? Tone::Accent : Tone::Plain));
+            QStringList about;
+            if (taken) about << d["Title"].toString();
+            if (!d["Kind"].toString().isEmpty()) about << d["Kind"].toString();
+            if (!here) about << "unplugged, comes back to its containers by itself";
+            row->setData(0, List::Sub, about.join(", "));
+            row->setData(1, List::Pill, int(!users.isEmpty() ? here ? Tone::Good : Tone::Plain : Tone::Plain));
+            if (taken) row->setData(2, List::Buttons, QStringList{"close|Let go of it", "network|Choose containers"});
+            else row->setData(2, List::Links, QStringList{"Share"});
+            return row;
+        });
+        nav[Devices]->setNote(mine ? QString::number(mine) : QString());
+        subtitle[Devices]->setText(mine ? plural(mine, "device") + " shared with containers" : " ");
+        shelves[Devices]->setCurrentIndex(all.isEmpty());
+        applyFilter();
+    }
+
+    void letGo(const QString &name) {
+        if (sure("Let go of " + name + "?", "It is taken from all containers. A drive can be unplugged after that.", "Let go")) act({{"DELETE", "/_cr8/devices/" + enc(name), {}}}, "Cr8 let go of " + name);
+    }
+
+    // Which containers have a device. One that Cr8 does not have yet is taken in first.
+    void deviceDialog(const QJsonObject &device) {
+        if (findChild<QDialog *>("device")) return;
+        const bool taken = device.contains("Name");
+        const QString title = device["Title"].toString(), known_ = device["Name"].toString();
+        auto *d = new QDialog(this);
+        d->setObjectName("device");
+        d->setAttribute(Qt::WA_DeleteOnClose);
+        d->setWindowTitle(taken ? known_ : "Share " + title);
+        d->resize(520, 460);
+        auto *l = new QVBoxLayout(d);
+        l->setContentsMargins(20, 16, 20, 16);
+        l->setSpacing(12);
+        l->addWidget(words("Every ticked container can use it, all at the same time. Those that run get it right away.", true));
+        auto *name = new QLineEdit;
+        name->setObjectName("name");
+        name->setPlaceholderText("Name, made from the device if left empty");
+        name->setVisible(!taken);
+        l->addWidget(name);
+        QSet<QString> had;
+        for (const QJsonValue c : device["Containers"].toArray()) had << c["Name"].toString();
+        QStringList all = had.values();
+        for (const auto &c : std::as_const(known)) if (!had.contains(nameOf(c))) all << nameOf(c);
+        all.sort();
+        auto *list = new List({"Container"});
+        list->setSelectionMode(QAbstractItemView::NoSelection);
+        for (const auto &c : std::as_const(all)) {
+            auto *row = new Row({c});
+            List::height(row, 36);
+            row->setData(0, Qt::UserRole, c);
+            row->setCheckState(0, had.contains(c) ? Qt::Checked : Qt::Unchecked);
+            list->addTopLevelItem(row);
+        }
+        l->addWidget(list, 1);
+        const bool drive = device["Kind"].toString() == "drive";
+        l->addWidget(words(QString(drive ? "In a container its files are at /media/%1." : "In a container it is at /dev/cr8/%1.").arg(taken ? known_ : "NAME") + (device["Kind"].toString() == "serial port" ? " What the device sends goes to every container. Let only one of them write at a time." : ""), true));
+        auto *state = words({});
+        state->setStyleSheet("color: " + Colors::now().red.name());
+        state->hide();
+        l->addWidget(state);
+        auto *yes = new Button(Button::Primary, "check", taken ? "Save" : "Share");
+        const auto failed = [=](const QString &e, int) {
+            state->setText(e);
+            state->show();
+            yes->setEnabled(true);
+        };
+        const auto connectAll = [=, this](const QString &n) {
+            QList<Call> calls;
+            for (int i = 0; i < list->topLevelItemCount(); i++) {
+                const QString c = list->topLevelItem(i)->text(0);
+                const bool on = list->topLevelItem(i)->checkState(0) == Qt::Checked;
+                if (on != had.contains(c)) calls << Call{"POST", "/_cr8/devices/" + enc(n) + (on ? "/connect" : "/disconnect") + "?container=" + enc(c), {}};
+            }
+            d->close();
+            if (calls.isEmpty()) good(taken ? "Nothing changed" : "Cr8 has it, as " + n), askDevices();
+            else act(calls, "Changed who has " + n);
+        };
+        connect(yes, &QPushButton::clicked, d, [=, this] {
+            if (taken) return connectAll(known_);
+            yes->setEnabled(false);
+            call("POST", "/_cr8/devices?id=" + enc(device["Id"].toString()) + "&name=" + enc(name->text().trimmed()), {}, [=, over = QPointer(d)](const QJsonDocument &made) { if (over) connectAll(made["Name"].toString()); }, [=, over = QPointer(d)](const QString &e, int code) { if (over) failed(e, code); });
+        });
+        auto *line = new QHBoxLayout;
+        line->addStretch();
+        line->addWidget(yes);
         l->addLayout(line);
         d->open();
     }

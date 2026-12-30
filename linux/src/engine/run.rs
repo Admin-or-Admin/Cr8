@@ -62,6 +62,8 @@ pub struct Setup {
     pub mounts: Vec<Mount>,
     /// Path here, path in the container.
     pub devices: Vec<(String, String)>,
+    /// What Cr8 hands out itself, by the path in the container.
+    pub gifts: std::collections::BTreeMap<String, super::devices::Gift>,
     pub shm: u64,
     pub settings: Vec<(String, String)>,
     pub read_only: bool,

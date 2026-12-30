@@ -42,6 +42,7 @@ These are problems people often report with Docker and Docker Desktop, and what 
 | To change a port or variable, the container has to be made again | Select it and press Change. What was saved inside stays |
 | Volumes cannot be renamed | `cr8 volume rename A B`, instantly |
 | Updating an image means making the container again, and there is no way back from a bad update | `cr8 upgrade NAME` keeps everything else, and goes back by itself when the new image does not run well. [How it works](#updates) |
+| [USB devices](https://github.com/orbstack/orbstack/issues/43) are hard to pass on, vanish when they are plugged in again, and belong to one container | Cr8 takes a device in and [shares it](#usb-and-other-devices) among several containers, also while they run. On a Mac: [serial ports](https://github.com/docker/for-mac/issues/900) only |
 | Volumes have no backups of their own, and people put together scripts | `cr8 backup on FOLDER` saves them every day, deletes the oldest, and [puts one back](#backups) with one command |
 | Small images have [no shell to look around with](https://edu.chainguard.dev/chainguard/containers/videos/debugging_distroless/) | `cr8 shell NAME` opens one [beside the container](#a-shell-for-every-container), with tools |
 | A container starts slowly, and you cannot see why | `cr8 why NAME` shows where the time goes |
@@ -90,6 +91,7 @@ Each has `--help`; [what they do not do](#command-line-limits) is listed below.
 | `cr8 logs --clear NAME` | deletes what a container has written so far; `cr8 compose logs --clear` does it for a whole project |
 | `cr8 snapshot save NAME` | keeps how a database or other volume is, to [go back to it](#snapshots) later |
 | `cr8 shell NAME` | opens a container's shell, or one [beside it](#a-shell-for-every-container) when its image has none |
+| `cr8 device` | [USB and other devices](#usb-and-other-devices): take one in, and connect it to as many containers as you like |
 | `cr8 backup on FOLDER` | saves every volume there each day, and deletes the [oldest backups](#backups) |
 | `cr8 upgrade` | shows which containers have a newer image; `cr8 upgrade NAME` [changes over to it](#updates), and `--undo` goes back |
 | `cr8 github run REPO` | clones a repository of yours, builds it and starts it, [all at once](#your-github-repositories) |
@@ -283,6 +285,29 @@ It sees the container's processes and network, and starts in `/proc/1/root`, whi
 if the container can reach the internet. When you leave, nothing stays behind. What you change below `/proc/1/root` is really changed.
 
 The container has to run for this. Windows containers have no such shell. `cr8 run --pid container:NAME` works too, as with Docker.
+
+## USB and other devices
+
+    cr8 device                                  # what is plugged in, and who shares what
+    cr8 device add usb:1a86:55d4:12345 --name zigbee
+    cr8 device connect zigbee homeassistant zigbee2mqtt
+    cr8 device disconnect zigbee homeassistant
+    cr8 device rm zigbee                        # a drive can be unplugged after this
+
+In the window it is the page **Devices**. Cr8 takes a device in under a name, and you connect it to any number of containers, before or while they
+run. No restart is needed, and no `--privileged`. A container that is made again under the same name, as Compose does, still has it.
+
+- In a container, the device is at `/dev/cr8/NAME`, which stays the same, and also at its usual place, like `/dev/ttyUSB0`.
+- A **drive** is mounted once, by Cr8, and every container sees its files at `/media/NAME`. It is not let go while a program still uses it.
+- After it was unplugged and plugged in again, the containers have it back within seconds. A program that had it open has to open it again.
+- Several containers can have a device open at once, but Cr8 cannot make a device do two things at a time. Many cameras only serve one program,
+  and what two programs write to one serial port gets mixed.
+- What is not USB can be added by its path: `cr8 device add /dev/ttyS0`.
+
+**On a Mac** this works for devices with a serial port: Arduinos, Zigbee and Z-Wave sticks, USB to serial cables. macOS only lets programs with a
+permission from Apple pass on whole USB devices, and Cr8 has none. What such a port sends goes to every container that has it, and the speed is
+the one that a container sets. The lines DTR and RTS are not passed on, so flashing a board that needs them to reset itself does not work from a
+container. **On Windows** this does not work yet.
 
 ## Backups
 

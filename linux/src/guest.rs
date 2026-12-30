@@ -118,9 +118,13 @@ pub fn listen(engine: &Arc<Engine>) -> Res<()> {
         let e = e.clone();
         serve_connection(io, move |req| e.clone().handle(req))
     }));
-    tokio::spawn(each(ports, |io| async move {
-        if let Err(e) = connect(io).await {
-            eprintln!("a published port: {e}");
+    let e = engine.clone();
+    tokio::spawn(each(ports, move |io| {
+        let e = e.clone();
+        async move {
+            if let Err(e) = connect(&e, io).await {
+                eprintln!("a line from outside: {e}");
+            }
         }
     }));
     Ok(())
@@ -164,18 +168,22 @@ fn accept(port: u32) -> Res<tokio::sync::mpsc::Receiver<OwnedFd>> {
     Ok(rx)
 }
 
-/// The Mac sends one line, "tcp 8080" or "udp 8080", and gets that port's connection. "at 10.210.0.2 80" leads to a container.
-async fn connect(mut io: Line) -> Res<()> {
+/// The Mac sends one line, "tcp 8080" or "udp 8080", and gets that port's connection. "at 10.210.0.2 80" leads to a container, and
+/// "serial NAME" is the line of a serial port of the Mac.
+async fn connect(engine: &Arc<Engine>, mut io: Line) -> Res<()> {
     let mut line = vec![];
     loop {
         match io.read_u8().await? {
             b'\n' => break,
-            b if line.len() < 32 => line.push(b),
+            b if line.len() < 64 => line.push(b),
             _ => return Err("not a port".into()),
         }
     }
     let line = String::from_utf8(line)?;
     let (kind, port) = line.split_once(' ').ok_or("not a port")?;
+    if kind == "serial" {
+        return engine.native().await?.serial_line(port, io).await;
+    }
     let (ip, port) = if kind == "at" { port.split_once(' ').ok_or("not an address")? } else { ("127.0.0.1", port) };
     let port: u16 = port.parse()?;
     if kind == "tcp" || kind == "at" {

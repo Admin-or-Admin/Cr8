@@ -226,6 +226,7 @@ impl Engine {
         }
         // The service in the machine knows the rest as well, and is next to the data.
         match self.machine().await {
+            Ok(Some(m)) if path.starts_with("/_cr8/devices") => Ok(crate::serial::handle(self, m, req, &path).await.unwrap_or_else(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))),
             Ok(Some(m)) => Ok(self.pass_machine(m, req, &path).await.unwrap_or_else(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))),
             Ok(None) => Err(req.into()),
             Err(e) => Ok(fail(StatusCode::BAD_GATEWAY, e)),

@@ -12,13 +12,13 @@ if [ -z "${CR8_INSIDE:-}" ]; then
   [ -n "${CR8_BIN:-}" ] || (cd "$src" && cargo build --release -q)
   cp --remove-destination "${CR8_BIN:-$src/target/release/cr8}" home/cr8
   set +e; pids=()
-  for part in ${@:-core run net files build compose watch github snapshot}; do
+  for part in ${@:-core run net files build compose watch github snapshot device}; do
     mkdir -p "$work/$part"
     CR8_INSIDE=$part systemd-run --user --scope -q -p Delegate=yes \
       unshare --user --map-root-user --map-auto --mount --cgroup timeout -k 5 "${LIMIT:-150}" bash "$(realpath "$src/tests/e2e.sh")" "$work" >"$work/$part.log" 2>&1 & pids+=($!)
   done
   failed=0; for p in "${pids[@]}"; do wait $p || failed=1; done
-  for part in ${@:-core run net files build compose watch github snapshot}; do sed "s/^/[$part] /" "$work/$part.log"; done
+  for part in ${@:-core run net files build compose watch github snapshot device}; do sed "s/^/[$part] /" "$work/$part.log"; done
   exit $failed
 fi
 
@@ -242,7 +242,8 @@ print(hashlib.md5(s.makefile("rb").read()).digest() == hashlib.md5(d).digest())'
   check "names and aliases stay" $cr8 run --rm --network one test:1 ping -c 1 -W 2 other; same "nothing is left of the move" "$($cr8 network ls -q | wc -l)" 5
   serve='while :; do printf "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nnamed\n" | nc -l -p 3000 >>/seen; done'
   $cr8 run -d --name By_Name --network one --label cr8.port=3000 test:1 sh -c "$serve" >/dev/null; $cr8 run -d --name mute --network one test:1 >/dev/null
-  by() { curl -s -m 8 -o body.txt -w '%{http_code}' "$@"; }
+  # nc serves one visitor and is gone for a moment before the next, so a 502 is asked again.
+  by() { local r; for _ in 1 2 3 4 5; do r=$(curl -s -m 8 -o body.txt -w '%{http_code}' "$@"); [ "$r" = 502 ] || break; sleep .2; done; printf %s "$r"; }
   same "names are off at first" "$(by http://127.0.0.1/)" 000; check "names on" $cr8 names on; has "lists them" "$(cat out.txt)" 'http://by-name.localhost +By_Name +3000'
   same "a container by its name, with no published port" "$(by -H 'Host: by-name.localhost' http://127.0.0.1/) $(cat body.txt)" "200 named"
   has "the program sees the name" "$($cr8 exec By_Name cat /seen)" 'by-name.localhost'
@@ -538,6 +539,36 @@ snapshot() {
   $cr8 rm -fv bk >/dev/null; $cr8 volume rm pg >/dev/null; $cr8 backup restore pg -y >/dev/null; same "brings a deleted volume back" "$($cr8 run --rm -v pg:/d test:1 cat /d/v)" one
   head -c 100 "saves/pg/$($cr8 backup ls -q pg | head -1)" >cut; cat cut >"saves/pg/pg 2030-01-01 00.00.00 UTC.tar.gz"; refuse "a damaged backup" $cr8 backup restore pg -y; same "changes nothing" "$($cr8 run --rm -v pg:/d test:1 cat /d/v)" one
   check "backups off" $cr8 backup off; has "the backups stay" "$($cr8 backup)" 'pg .* 3 '; $cr8 snapshot rm pg $($cr8 snapshot ls pg -q) >/dev/null; $cr8 volume rm pg unwanted >/dev/null; rm -r saves
+}
+
+device() {
+  $cr8 run -d --name aa test:1 >/dev/null; $cr8 run -d --name bb --user 1000 test:1 >/dev/null
+  check "Cr8 takes a device in" $cr8 device add /dev/full --name full; refuse "but not twice under other names" $cr8 device add /dev/full --name more
+  refuse "nor what is no device" $cr8 device add /dev/none; refuse "nor the memory" $cr8 device add /dev/mem; refuse "nor a strange name" $cr8 device add /dev/zero --name ../x
+  check "two running containers get it" $cr8 device connect full aa bb
+  for c in aa bb; do has "$c has it" "$($cr8 exec $c sh -c 'ls -l /dev/cr8/full; echo x >/dev/cr8/full' 2>&1)" 'No space left'; done
+  has "the list shows both" "$($cr8 device)" 'full .*plugged in .*aa, bb'
+  check "one gives it back" $cr8 device disconnect full aa; refuse "and has it no longer" $cr8 exec aa ls /dev/cr8/full; check "the other keeps it" $cr8 exec bb ls /dev/cr8/full
+  $cr8 restart -t 1 bb >/dev/null; check "still there after a restart" $cr8 exec bb ls /dev/cr8/full
+  $cr8 rename bb cc; $cr8 restart -t 1 cc >/dev/null; check "and after a rename" $cr8 exec cc ls /dev/cr8/full
+  $cr8 create --name early test:1 ls /dev/cr8/full >/dev/null; $cr8 device connect full early >/dev/null; has "there from the first moment" "$($cr8 start -a early 2>&1)" '^/dev/cr8/full'
+  $cr8 rm -f cc >/dev/null; $cr8 run -d --name cc test:1 >/dev/null; check "one that is made again has it" $cr8 exec cc ls /dev/cr8/full
+  refuse "no such container" $cr8 device connect full nobody; refuse "no such device" $cr8 device connect nothing aa
+  stop; start; until_ok $cr8 start aa; $cr8 start cc >/dev/null; check "still there after the engine was restarted" $cr8 exec cc ls /dev/cr8/full
+  check "Cr8 lets go of it" $cr8 device rm full; refuse "and nobody has it" $cr8 exec cc ls /dev/cr8/full
+  if mknod /dev/plug c 1 5 2>/dev/null; then
+    chmod 600 /dev/plug; $cr8 device add /dev/plug >/dev/null; $cr8 device connect dev-plug aa cc >/dev/null; number() { $cr8 exec $1 stat -c %t:%T /dev/cr8/dev-plug 2>&1; }
+    same "a program that is not root may use it" "$($cr8 exec --user 1000 aa head -c 3 /dev/cr8/dev-plug | wc -c)" 3
+    rm /dev/plug; sleep 3; has "gone when unplugged" "$(number aa)" 'No such file'; has "the list says so" "$($cr8 device)" 'dev-plug .*unplugged'
+    mknod /dev/plug c 1 7; sleep 3; same "back when plugged in, with its new number" "$(number aa) $(number cc)" "1:7 1:7"; $cr8 device rm dev-plug >/dev/null; rm /dev/plug
+  else echo "SKIP plugging in (needs full root)"; fi
+  truncate -s 8M disk.img; loop=$(losetup -f --show disk.img 2>/dev/null)
+  if [ -n "$loop" ] && mkfs.ext2 -q "$loop" 2>/dev/null; then
+    $cr8 device add "$loop" --name stick >/dev/null; check "a drive for two containers" $cr8 device connect stick aa cc; $cr8 exec aa sh -c 'echo hi >/media/stick/f'; same "both see its files" "$($cr8 exec cc cat /media/stick/f)" hi
+    $cr8 exec -d cc sh -c 'cd /media/stick; exec sleep 100'; sleep .3; has "not let go while in use" "$($cr8 device rm stick 2>&1)" 'still in use'
+    $cr8 rm -f cc >/dev/null; check "let go" $cr8 device rm stick; has "and unmounted" "$(grep -c "^$loop " /proc/self/mounts)" '^0'; refuse "the folder is gone" $cr8 exec aa ls /media/stick
+  else echo "SKIP a drive (needs full root)"; fi; [ -z "$loop" ] || losetup -d "$loop"
+  root=$(findmnt -no SOURCE /etc/hosts 2>/dev/null | sed 's/\[.*//'); if [ -b "$root" ]; then $cr8 device add "$root" --name own >/dev/null; has "never a drive of the computer itself" "$($cr8 device connect own aa 2>&1)" 'belongs to this computer itself'; $cr8 device rm own >/dev/null; fi
 }
 
 github() {

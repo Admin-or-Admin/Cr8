@@ -30,6 +30,7 @@ mod backend;
 mod install;
 mod machine;
 mod platform;
+mod serial;
 mod settings;
 mod volumes;
 

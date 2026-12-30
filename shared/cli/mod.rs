@@ -6,6 +6,7 @@ pub mod build;
 pub mod containers;
 mod debug;
 mod detect;
+mod device;
 mod format;
 mod github;
 mod images;
@@ -93,6 +94,7 @@ pub async fn main(args: &[String]) -> Res<u8> {
         "snapshot" | "snapshots" => snapshots::main(rest).await,
         "debug" => debug::debug(rest).await,
         "shell" => debug::shell(rest).await,
+        "device" | "devices" => device::main(rest).await,
         "backup" | "backups" => backup::main(rest).await,
         "upgrade" | "upgrades" => upgrade::main(rest).await,
         "names" => system::names(rest).await,

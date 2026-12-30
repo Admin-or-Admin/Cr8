@@ -9,7 +9,7 @@ use tokio::{
 };
 
 /// Where the guest listens for connections to published ports, see guest.rs.
-const PORTS: u32 = 2;
+pub const PORTS: u32 = 2;
 
 /// A connection to a container's own address, which only the machine knows the way to.
 pub async fn reach(m: &Machine, ip: &str, port: u16) -> crate::Res<impl Io + use<>> {

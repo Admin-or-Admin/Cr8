@@ -13,6 +13,7 @@ mod web;
 
 mod build;
 mod child;
+pub mod devices;
 mod images;
 mod netlink;
 mod push;
@@ -252,6 +253,7 @@ pub struct Native {
     /// Set while the engine shuts down, so nothing is restarted.
     closing: AtomicBool,
     nets: net::Nets,
+    devices: devices::Devices,
     cache: build::Cache,
     /// One snapshot at a time.
     snapping: tokio::sync::Mutex<()>,
@@ -265,7 +267,7 @@ impl Native {
     pub fn open(root: PathBuf, temp: Option<PathBuf>) -> Res<Arc<Self>> {
         setup::prepare(&root)?;
         // Loading these first gives a readable error instead of a crash on the first call.
-        for d in ["layers", "containers", "volumes", "downloads", "snapshots"] {
+        for d in ["layers", "containers", "volumes", "downloads", "snapshots", "devices"] {
             std::fs::create_dir_all(root.join(d))?;
         }
         snapshots::tidy(&root);
@@ -316,10 +318,11 @@ impl Native {
         }
         containers.sort_by_key(|c| c.meta.lock().unwrap().created);
         let nets = net::Nets::open(&root)?;
-        let n = Arc::new(Native { nets, cache: build::Cache::open(&root), root, temp, containers: Mutex::new(containers), images: Mutex::new(images), execs: Default::default(), past: Default::default(), events: broadcast::channel(256).0, pulling: Default::default(), arriving: Default::default(), arrived: Default::default(), closing: AtomicBool::new(false), snapping: Default::default() });
+        let n = Arc::new(Native { nets, devices: devices::Devices::open(&root), cache: build::Cache::open(&root), root, temp, containers: Mutex::new(containers), images: Mutex::new(images), execs: Default::default(), past: Default::default(), events: broadcast::channel(256).0, pulling: Default::default(), arriving: Default::default(), arrived: Default::default(), closing: AtomicBool::new(false), snapping: Default::default() });
         if n.root.join("images.json").exists() {
             n.forget_strays();
         }
+        n.watch_devices();
         for c in n.list() {
             let was_running = c.running();
             if was_running {
@@ -355,6 +358,7 @@ impl Native {
             all.spawn(async move { n.halt(&c, 10).await });
         }
         while all.join_next().await.is_some() {}
+        self.close_devices();
         self.nets.clear();
     }
 
@@ -970,9 +974,12 @@ impl Native {
         let spec = main_process(&m.config, &m.host);
         let doc = self.system_config(c, &m, &volume, address.as_ref());
         let volumes = if m.started == 0 || m.fill { m.mounts.clone() } else { vec![] };
+        let (n, c2, name) = (self.clone(), c.clone(), m.name.clone());
         let started = blocking(move || {
             setup::fill_volumes(&volumes, Path::new(&volume))?;
-            let system = System::start(&id, doc?)?;
+            let mut doc = doc?;
+            doc.setup.gifts = n.first_gifts(&c2, &name);
+            let system = System::start(&id, doc)?;
             let up = t0.elapsed();
             match system.run(&spec) {
                 Ok((process, pipes)) => Ok((system, process, pipes, up)),
@@ -1052,6 +1059,7 @@ impl Native {
             n.health = Value::Null;
         });
         *c.run.lock().unwrap() = Some(Run { system: system.clone(), process: process.clone(), helpers });
+        self.catch_up(c);
         self.touch_image(&m.image_id);
         self.container_event(c, "start", Value::Null);
         if has_health(&m.config) {

@@ -185,7 +185,7 @@ impl Native {
         }
         let settings = host["Sysctls"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_owned())).collect();
         let shm = host["ShmSize"].as_u64().filter(|n| *n > 0).unwrap_or(64 << 20);
-        let setup = Setup { root: root.into(), namespaces, network: None, processes: None, hostname, mounts, devices, shm, settings, read_only: host["ReadonlyRootfs"] == true, init: host["Init"] == true };
+        let setup = Setup { root: root.into(), namespaces, network: None, processes: None, hostname, mounts, devices, gifts: Default::default(), shm, settings, read_only: host["ReadonlyRootfs"] == true, init: host["Init"] == true };
         Ok(Plan { sandbox, setup, network: address.map(|a| a.space.clone()), processes, limits: run::limits(host) })
     }
 

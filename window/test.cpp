@@ -29,6 +29,8 @@ public:
     QStringList snapped{""};
     QStringList asked; // what was done to networks
     QStringList saves; // backups
+    QStringList plugged; // devices
+    QString whole; // the path with what follows it
     QStringList cleared; // logs
     QString named; // how names were turned on
     double said = 0; // what went between the containers
@@ -47,6 +49,7 @@ public:
                     sent = in.mid(end + 4, size);
                     in.remove(0, end + 4 + size);
                     if (line[1].startsWith("/_cr8/names?")) named = QString::fromUtf8(line[1]);
+                    whole = QString::fromUtf8(line[1]);
                     answer(s, line[0], QString::fromUtf8(line[1]).section('?', 0, 0), QUrlQuery(QString::fromUtf8(line[1]).section('?', 1)).queryItemValue("path", QUrl::FullyDecoded));
                 }
             });
@@ -78,6 +81,8 @@ private:
             stopped = true;
             return QTimer::singleShot(400, s, [=] { say(QJsonDocument(QJsonObject())); });
         }
+        if (path.startsWith("/_cr8/devices") && method != "GET") return plugged << method + ' ' + whole, object({{"Name", "arduino-uno"}});
+        if (path == "/_cr8/devices") return object({{"Devices", QJsonArray{QJsonObject{{"Id", "usb:1a86:55d4:1"}, {"Name", "zigbee"}, {"Title", "SONOFF Zigbee 3.0 USB Dongle Plus"}, {"Kind", "serial port"}, {"Here", true}, {"Containers", QJsonArray{QJsonObject{{"Name", "grafana"}}, QJsonObject{{"Name", "worker"}}}}}, QJsonObject{{"Id", "usb:0781:5567:2"}, {"Name", "photos"}, {"Title", "SanDisk Cruzer Blade"}, {"Kind", "drive"}, {"Here", false}, {"Containers", QJsonArray{QJsonObject{{"Name", "shop-web"}}}}}}}, {"Free", QJsonArray{QJsonObject{{"Id", "usb:2341:0043:3"}, {"Title", "Arduino Uno"}, {"Kind", "serial port"}}}}});
         if (path.startsWith("/_cr8/backups") && method != "GET") return saves << method + ' ' + path + ' ' + inside + ' ' + sent, object({});
         if (path == "/_cr8/backups/files") return list({QJsonObject{{"File", "shop_pgdata 2026-12-30 02.00.00 UTC.tar.gz"}, {"Size", 84e6}}, QJsonObject{{"File", "shop_pgdata 2026-12-29 02.00.00 UTC.tar.gz"}, {"Size", 82e6}}});
         if (path == "/_cr8/backups") return object({{"On", true}, {"Folder", "/Volumes/Backup"}, {"Every", 24}, {"Keep", 7}, {"Next", 1798682400}, {"Busy", ""}, {"Problem", ""}, {"Volumes", QJsonArray{QJsonObject{{"Name", "shop_pgdata"}, {"At", 1798596000}, {"Count", 7}, {"Size", 584e6}}, QJsonObject{{"Name", "grafana"}, {"Problem", "No space left on device"}, {"Count", 1}, {"Size", 2e6}, {"At", 1798509600}}, QJsonObject{{"Name", "old_backup"}, {"Skip", true}}}}});
@@ -678,6 +683,33 @@ int main(int argc, char **argv) {
         tried = "nameless\n";
         test("shop-web", "The internet");
         check(port->currentText() == "443" && waitFor([&] { return says(&w, "Its DNS server does not answer"); }), "explains when names do not work");
+    }
+    if (!real) {
+        w.go(Window::Devices);
+        check(waitFor([&] { return w.devices->topLevelItemCount() == 3; }) && find(w.devices, "zigbee")->text(1) == "grafana, worker" && find(w.devices, "photos")->data(0, List::Sub).toString().contains("unplugged"), "lists devices and who shares them");
+        shot("devices");
+        const auto dialog = [&](const char *row, const char *what) {
+            w.devices->hit(static_cast<Row *>(find(w.devices, row)), what);
+            return w.findChild<QDialog *>("device");
+        };
+        const auto press = [&](QDialog *d, const char *name) { for (auto *b : d->findChildren<QPushButton *>()) if (b->text() == name) b->click(); };
+        if (auto *d = dialog("zigbee", "network"); d) {
+            auto *list = static_cast<List *>(d->findChild<QTreeWidget *>());
+            waitFor([t = QDeadlineTimer(200)] { return t.hasExpired(); });
+            d->grab().save(out.filePath("device.png"));
+            find(list, "worker")->setCheckState(0, Qt::Unchecked);
+            find(list, "shop-web")->setCheckState(0, Qt::Checked);
+            press(d, "Save");
+            check(waitFor([&] { return service.plugged.size() == 2; }) && service.plugged.contains("POST /_cr8/devices/zigbee/connect?container=shop-web") && service.plugged.contains("POST /_cr8/devices/zigbee/disconnect?container=worker"), "changes which containers have a device");
+            waitFor([&] { return !w.findChild<QDialog *>("device"); });
+        }
+        service.plugged.clear();
+        if (auto *d = dialog("Arduino Uno", "link Share"); d) {
+            auto *list = static_cast<List *>(d->findChild<QTreeWidget *>());
+            for (const char *c : {"grafana", "shop-db"}) find(list, c)->setCheckState(0, Qt::Checked);
+            press(d, "Share");
+            check(waitFor([&] { return service.plugged.size() == 3; }) && service.plugged[0].startsWith("POST /_cr8/devices?id=usb%3A2341") && service.plugged.contains("POST /_cr8/devices/arduino-uno/connect?container=shop-db"), "takes a device in and gives it to two containers at once");
+        }
     }
     w.go(Window::Clean);
     check(waitFor([&] { return w.junk->topLevelItemCount(); }), "lists what can be deleted");

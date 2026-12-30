@@ -257,6 +257,7 @@ impl Machine {
         m.publish().await?;
         tokio::spawn(keep(Arc::downgrade(&m), m.full));
         tokio::spawn(follow(Arc::downgrade(&m)));
+        tokio::spawn(crate::serial::follow(Arc::downgrade(&m)));
         tokio::spawn(give_back(Arc::downgrade(&m), trims));
         tokio::spawn(tell_changes(Arc::downgrade(&m), changes));
         if tidy_days(cfg) > 0 {
