@@ -38,9 +38,7 @@ pub fn check(host: &Value) -> Api<()> {
     let text = |k: &str| host[k].as_str().unwrap_or("");
     let filled = |k: &str| host[k].as_array().is_some_and(|a| !a.is_empty());
     let sorry = |what: &str| Err(bad(format!("Cr8's Linux engine does not support {what} yet")));
-    if filled("DeviceRequests") {
-        return sorry("--gpus. For Intel and AMD graphics use --device /dev/dri");
-    }
+    devices::check_gpus(host).map_err(|e| bad(e.to_string()))?;
     for (key, what) in [("PidMode", "--pid"), ("IpcMode", "--ipc"), ("UTSMode", "--uts"), ("UsernsMode", "--userns"), ("CgroupnsMode", "--cgroupns")] {
         if key == "PidMode" && text(key).starts_with("container:") {
             continue;

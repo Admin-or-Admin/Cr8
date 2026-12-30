@@ -1,4 +1,4 @@
-//! `cr8 device`: USB and other devices that Cr8 takes in and shares among containers.
+//! `cr8 device`: USB devices, graphics cards and others that Cr8 takes in and shares among containers.
 use super::{args, format, terminal::{self, say}, *};
 use crate::Res;
 use hyper::Method;
@@ -6,12 +6,13 @@ use hyper::Method;
 const USAGE: &str = "Usage: cr8 device [COMMAND]
 
   cr8 device                          the devices Cr8 has, who uses them, and what else is plugged in
-  add DEVICE [--name NAME]            Cr8 takes it in. DEVICE is an ID from the list, or a path like /dev/ttyUSB0
+  add DEVICE [--name NAME]            Cr8 takes it in. DEVICE is an ID from the list, or a path like /dev/ttyS0
   connect NAME CONTAINER...           gives it to containers, as many as you like, also while they run
   disconnect NAME CONTAINER...        takes it away again
   rm NAME                             takes it from all of them and lets go of it. A drive can be unplugged after that
 
   In a container the device is at /dev/cr8/NAME, and also where it is on this computer. The files of a drive are at /media/NAME.
+  A graphics card comes with what NVIDIA's driver needs. For all cards from the start: cr8 run --gpus all
   After it was unplugged and plugged in again, the containers have it back by themselves.";
 
 pub async fn main(args: &[String]) -> Res<u8> {
@@ -86,7 +87,7 @@ fn show(v: &Value) -> Res<u8> {
         terminal::show(1, format!("{space}Plugged in. To share one: cr8 device add ID\n\n{all}").as_bytes());
     }
     if mine.is_empty() && free.is_empty() {
-        say(if v["SerialOnly"] == true { "No serial port is plugged in. On a Mac, containers can get serial ports, but no other USB devices" } else { "No USB device is plugged in. Others can be added by their path, see: cr8 device --help" });
+        say(if v["SerialOnly"] == true { "No serial port is plugged in. On a Mac, containers can get serial ports, but no other USB devices" } else { "No USB device is plugged in, and there is no graphics card. Others can be added by their path, see: cr8 device --help" });
     }
     Ok(0)
 }

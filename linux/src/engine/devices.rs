@@ -23,13 +23,22 @@ struct Found {
     nodes: Vec<(String, u32, u32)>,
     /// Its partitions, or the whole drive if there are none.
     drives: Vec<String>,
+    /// NVIDIA's own name for a card.
+    uuid: String,
+    /// What programs need besides: the path in the container, and the file here.
+    files: Vec<(String, PathBuf)>,
 }
 
 impl Found {
     /// The file that programs are usually told to open.
     fn main_file(&self) -> Option<&(String, u32, u32)> {
         let first = |p: &str| self.nodes.iter().find(|n| n.0.starts_with(p));
-        first("/dev/tty").or_else(|| first("/dev/video")).or_else(|| self.nodes.iter().find(|n| !n.0.starts_with("/dev/bus/"))).or(self.nodes.first())
+        first("/dev/tty").or_else(|| first("/dev/video")).or_else(|| first("/dev/dri/render")).or_else(|| self.nodes.iter().find(|n| !n.0.starts_with("/dev/bus/"))).or(self.nodes.first())
+    }
+
+    fn give_files(&self, out: &mut Gifts) {
+        out.extend(self.nodes.iter().map(|(path, major, minor)| (path.clone(), Gift::Node(*major, *minor))));
+        out.extend(self.files.iter().map(|(to, from)| (to.clone(), Gift::File(from.clone()))));
     }
 
     fn usb_kind(&self) -> &'static str {
@@ -68,6 +77,8 @@ pub enum Gift {
     Node(u32, u32),
     /// A file or folder of this computer.
     Place(PathBuf),
+    /// A file of this computer that containers may only read.
+    File(PathBuf),
 }
 type Gifts = BTreeMap<String, Gift>;
 
@@ -129,6 +140,129 @@ fn usb(sys: &Path) -> Vec<Found> {
     all
 }
 
+/// Graphics cards: AMD, Intel and others by what the kernel says about them, NVIDIA's also by what their own driver says.
+fn gpus(root: &Path) -> Vec<Found> {
+    let mut all: Vec<Found> = vec![];
+    let read = |p: PathBuf| std::fs::read_to_string(p).unwrap_or_default().trim().to_owned();
+    let node = |path: String| {
+        let m = std::fs::metadata(root.join(&path[1..])).ok().filter(|m| m.file_type().is_char_device())?;
+        Some((path, libc::major(m.rdev()), libc::minor(m.rdev())))
+    };
+    for d in std::fs::read_dir(root.join("proc/driver/nvidia/gpus")).into_iter().flatten().flatten() {
+        let about = read(d.path().join("information"));
+        let field = |k: &str| about.lines().find_map(|l| l.strip_prefix(k)).map(|v| v.trim().to_owned()).unwrap_or_default();
+        let mut f = Found { id: format!("gpu:{}", d.file_name().to_string_lossy().to_lowercase()), title: field("Model:"), kind: "graphics".into(), ..Default::default() };
+        f.nodes.extend(node(format!("/dev/nvidia{}", field("Device Minor:"))));
+        f.nodes.extend(["nvidiactl", "nvidia-uvm", "nvidia-uvm-tools", "nvidia-modeset"].iter().filter_map(|n| node(format!("/dev/{n}"))));
+        f.files = nvidia_files(root);
+        f.uuid = field("GPU UUID:");
+        all.push(f);
+    }
+    for d in std::fs::read_dir(root.join("sys/class/drm")).into_iter().flatten().flatten() {
+        let name = d.file_name().to_string_lossy().into_owned();
+        if !name.strip_prefix("card").is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())) {
+            continue; // the sockets of a card are in there as well
+        }
+        let Ok(dir) = d.path().join("device").canonicalize() else { continue };
+        let id = format!("gpu:{}", dir.file_name().unwrap_or_default().to_string_lossy().to_lowercase());
+        let mut nodes: Vec<_> = std::fs::read_dir(dir.join("drm")).into_iter().flatten().flatten().filter_map(|e| {
+            let text = read(e.path().join("dev"));
+            let (major, minor) = text.split_once(':')?;
+            Some((format!("/dev/dri/{}", e.file_name().to_string_lossy()), major.parse().ok()?, minor.parse().ok()?))
+        }).collect();
+        nodes.sort();
+        let vendor = read(dir.join("vendor"));
+        if vendor == "0x1002" {
+            nodes.extend(node("/dev/kfd".into())); // for ROCm
+        }
+        if let Some(f) = all.iter_mut().find(|f| f.id == id) {
+            f.nodes.extend(nodes);
+            continue;
+        }
+        let maker = match vendor.as_str() { "0x1002" => "AMD graphics", "0x8086" => "Intel graphics", "0x10de" => "NVIDIA graphics", _ => "Graphics" };
+        let model = pci_name(root, &vendor, &read(dir.join("device")));
+        all.push(Found { id, title: if model.is_empty() { maker.into() } else { format!("{maker}: {model}") }, kind: "graphics".into(), nodes, ..Default::default() });
+    }
+    all.sort_by(|a, b| a.id.cmp(&b.id));
+    all
+}
+
+/// The model by its numbers, if this computer has the usual list.
+fn pci_name(root: &Path, vendor: &str, device: &str) -> String {
+    let (vendor, device) = (vendor.trim_start_matches("0x"), device.trim_start_matches("0x"));
+    let list = ["usr/share/hwdata/pci.ids", "usr/share/misc/pci.ids"].iter().find_map(|p| std::fs::read(root.join(p)).ok()).unwrap_or_default();
+    let list = String::from_utf8_lossy(&list);
+    let mut lines = list.lines().skip_while(|l| vendor.is_empty() || !l.starts_with(vendor)).skip(1).take_while(|l| l.starts_with(['\t', '#']));
+    lines.find_map(|l| l.strip_prefix('\t')?.strip_prefix(device)?.strip_prefix("  ")).unwrap_or("").into()
+}
+
+/// NVIDIA's driver has a part that programs load, which must be exactly as old as the part in the kernel. So it comes from this computer.
+fn nvidia_files(root: &Path) -> Vec<(String, PathBuf)> {
+    const LIBRARIES: [&str; 9] = ["libcuda.so.1", "libcudadebugger.so.1", "libnvidia-ml.so.1", "libnvidia-ptxjitcompiler.so.1", "libnvidia-opencl.so.1", "libnvidia-encode.so.1", "libnvidia-opticalflow.so.1", "libnvcuvid.so.1", "libnvidia-nvvm.so.4"];
+    let folders = [format!("usr/lib/{}-linux-gnu", std::env::consts::ARCH), format!("usr/lib/{}-linux-gnu/nvidia/current", std::env::consts::ARCH), "usr/lib64".into(), "run/opengl-driver/lib".into(), "usr/lib".into()];
+    let mut out = vec![];
+    if let Some(dir) = folders.iter().map(|f| root.join(f)).find(|d| d.join("libcuda.so.1").exists()) {
+        out.extend(LIBRARIES.iter().filter_map(|l| Some((format!("{LIB}/{l}"), dir.join(l).canonicalize().ok()?))));
+        // This one is asked for by its full version.
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with("libnvidia-gpucomp.so.") && let Ok(p) = e.path().canonicalize() {
+                out.push((format!("{LIB}/{name}"), p));
+            }
+        }
+    }
+    let smi = ["usr/bin/nvidia-smi", "run/current-system/sw/bin/nvidia-smi"].iter().find_map(|p| root.join(p).canonicalize().ok());
+    out.extend(smi.map(|p| ("/usr/bin/nvidia-smi".into(), p)));
+    out
+}
+
+/// Stands for the folder where programs in a container look for libraries, which differs between Linux systems.
+const LIB: &str = "{lib}";
+
+/// Runs inside the container's own root.
+fn real_path(path: &str) -> PathBuf {
+    let Some(rest) = path.strip_prefix(LIB) else { return path.into() };
+    let folders = [format!("/usr/lib/{}-linux-gnu", std::env::consts::ARCH), "/usr/lib64".into(), "/usr/lib".into()];
+    let dir = folders.iter().find(|d| Path::new(d).is_dir()).map_or("/usr/lib", String::as_str);
+    format!("{dir}{rest}").into()
+}
+
+/// The cards that `--gpus` or a compose file asks for.
+fn wanted_gpus(requests: &Value) -> Res<Vec<Found>> {
+    let mut out: Vec<Found> = vec![];
+    for r in requests.as_array().into_iter().flatten() {
+        let nvidia = r["Driver"] == "nvidia";
+        let all: Vec<Found> = gpus(Path::new("/")).into_iter().filter(|g| !nvidia || !g.files.is_empty() || !g.uuid.is_empty()).collect();
+        pick(&all, r, &mut out)?;
+    }
+    Ok(out)
+}
+
+fn pick(all: &[Found], r: &Value, out: &mut Vec<Found>) -> Res<()> {
+    let mut add = |g: &Found| if !out.iter().any(|o| o.id == g.id) { out.push(g.clone()) };
+    let ids: Vec<&str> = r["DeviceIDs"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    for id in &ids {
+        let g = all.iter().enumerate().find(|(i, g)| i.to_string() == **id || g.uuid == **id || g.id == format!("gpu:{id}") || g.id == **id);
+        add(g.ok_or(format!("there is no graphics card {id}. See: cr8 device"))?.1);
+    }
+    if ids.is_empty() {
+        let count = r["Count"].as_i64().unwrap_or(-1);
+        if all.is_empty() {
+            return Err(if crate::guest::is_guest() { "containers cannot use the graphics card of this computer: the small Linux machine they run in has none" } else { "this computer has no graphics card that containers can use" }.into());
+        }
+        if count > all.len() as i64 {
+            return Err(format!("{count} graphics cards are wanted, but there {}", if all.len() == 1 { "is one".into() } else { format!("are {}", all.len()) }).into());
+        }
+        all.iter().take(if count < 0 { all.len() } else { count as usize }).for_each(add);
+    }
+    Ok(())
+}
+
+/// Says no before anything is made, when a container asks for a card that is not there.
+pub(super) fn check_gpus(host: &Value) -> Res<()> {
+    wanted_gpus(&host["DeviceRequests"]).map(drop)
+}
+
 /// Any device file by its path, for what is not USB.
 fn by_path(path: &str) -> Option<Found> {
     let m = std::fs::metadata(path).ok()?;
@@ -144,6 +278,7 @@ fn by_path(path: &str) -> Option<Found> {
 fn find_device(id: &str) -> Option<Found> {
     match id.split_once(':')? {
         ("usb", _) => usb(Path::new("/sys")).into_iter().find(|f| f.id == id),
+        ("gpu", _) => gpus(Path::new("/")).into_iter().find(|f| f.id == id),
         ("file", path) => by_path(path),
         _ => None,
     }
@@ -173,7 +308,7 @@ impl Native {
     /// What was taken in, and what else there is to take in.
     pub(super) fn show_devices(&self) -> Value {
         let list = self.devices.list.lock().unwrap().clone();
-        let here = usb(Path::new("/sys"));
+        let here: Vec<Found> = usb(Path::new("/sys")).into_iter().chain(gpus(Path::new("/"))).collect();
         let open: Vec<String> = self.devices.lines.lock().unwrap().keys().cloned().collect();
         let containers = self.list();
         let about = |f: &Found| json!({ "Id": f.id, "Title": f.title, "Kind": f.kind, "Files": f.nodes.iter().map(|n| &n.0).chain(&f.drives).collect::<Vec<_>>() });
@@ -342,7 +477,7 @@ impl Native {
     }
 
     /// Everything a container of this name gets now, and what went wrong with it.
-    pub(super) fn gifts(&self, container: &str) -> (Gifts, Vec<(String, String)>) {
+    pub(super) fn gifts(&self, container: &str, host: &Value) -> (Gifts, Vec<(String, String)>) {
         let (mut out, mut problems) = (Gifts::new(), vec![]);
         let list = self.devices.list.lock().unwrap().clone();
         for d in list.iter().filter(|d| d.containers.iter().any(|c| c == container)) {
@@ -356,9 +491,7 @@ impl Native {
                 continue;
             }
             let Some(f) = find_device(&d.id) else { continue }; // comes when it is plugged in
-            for (path, major, minor) in &f.nodes {
-                out.insert(path.clone(), Gift::Node(*major, *minor));
-            }
+            f.give_files(&mut out);
             // The same file under a name that stays, whatever number the device gets next time.
             if let Some((_, major, minor)) = f.main_file() {
                 out.insert(format!("/dev/cr8/{}", d.name), Gift::Node(*major, *minor));
@@ -370,13 +503,17 @@ impl Native {
                 }
             }
         }
+        match wanted_gpus(&host["DeviceRequests"]) {
+            Ok(all) => all.iter().for_each(|g| g.give_files(&mut out)),
+            Err(e) => problems.push(("--gpus".into(), e.to_string())),
+        }
         (out, problems)
     }
 
     /// What a container starts with, so that its program finds the devices from its first moment on.
     pub(super) fn first_gifts(&self, c: &Container, name: &str) -> Gifts {
         let _one = self.devices.busy.lock().unwrap();
-        let (gifts, problems) = self.gifts(name);
+        let (gifts, problems) = self.gifts(name, &c.meta().host);
         for (_, p) in problems {
             eprintln!("{name}: {p}");
         }
@@ -401,7 +538,7 @@ impl Native {
             let Some(system) = c.run.lock().unwrap().as_ref().map(|r| r.system.clone()) else { continue };
             let Ok(main) = system.main() else { continue };
             let have = self.devices.given.lock().unwrap().get(&c.id).cloned().unwrap_or_default();
-            let (want, wrong) = self.gifts(&name);
+            let (want, wrong) = self.gifts(&name, &c.meta().host);
             problems.extend(wrong.into_iter().map(|(d, p)| (name.clone(), d, p)));
             if have == want {
                 continue;
@@ -613,7 +750,7 @@ fn hand_over(main: &OwnedFd, have: &Gifts, want: &Gifts) -> Res<()> {
             }
         }
         for (path, g, _) in gone {
-            let path = Path::new(path);
+            let path = &real_path(path);
             unmount(path); // only device files made by hand are no mounts
             if let Gift::Place(_) = g {
                 let _ = std::fs::remove_dir(path);
@@ -621,7 +758,7 @@ fn hand_over(main: &OwnedFd, have: &Gifts, want: &Gifts) -> Res<()> {
             let _ = std::fs::remove_file(path);
         }
         for (path, g, tree) in &new {
-            give(Path::new(path), g, tree.as_ref()).map_err(|e| format!("{path}: {e}"))?;
+            give(path, g, tree.as_ref()).map_err(|e| format!("{path}: {e}"))?;
         }
         Ok(())
     })
@@ -632,13 +769,19 @@ fn hand_over(main: &OwnedFd, have: &Gifts, want: &Gifts) -> Res<()> {
 pub(super) fn open_gift(path: &str, g: &Gift) -> Res<Option<OwnedFd>> {
     Ok(match g {
         Gift::Place(from) => Some(tree(from)?),
+        Gift::File(from) => {
+            let t = tree(from)?;
+            restrict(t.as_raw_fd(), "", READ_ONLY | NO_DEVICES, libc::MS_PRIVATE, false)?;
+            Some(t)
+        }
         Gift::Node(..) if rootless() && Path::new(path).exists() => Some(tree(Path::new(path))?),
         Gift::Node(..) => None,
     })
 }
 
 /// Puts one of them at its place. Runs inside the container's own root.
-pub(super) fn give(path: &Path, g: &Gift, tree: Option<&OwnedFd>) -> Res<()> {
+pub(super) fn give(path: &str, g: &Gift, tree: Option<&OwnedFd>) -> Res<()> {
+    let path = &real_path(path);
     match (g, tree) {
         (Gift::Node(major, minor), None) => {
             if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_char_device() && (libc::major(m.rdev()), libc::minor(m.rdev())) == (*major, *minor)) {
@@ -658,7 +801,7 @@ pub(super) fn give(path: &Path, g: &Gift, tree: Option<&OwnedFd>) -> Res<()> {
             child::spot(path, child::is_folder(tree)?)?;
             place(tree, path)
         }
-        (Gift::Place(_), None) => Ok(()),
+        (Gift::Place(_) | Gift::File(_), None) => Ok(()),
     }
 }
 
@@ -690,6 +833,41 @@ mod tests {
         assert_eq!(all.iter().map(|f| (f.id.as_str(), f.title.as_str(), f.kind.as_str())).collect::<Vec<_>>(), [("usb:2341:0043:A1B2", "Arduino Uno", "serial port"), ("usb:0781:5567@1-2", "USB device 0781:5567", "drive")]);
         assert_eq!(all[0].nodes, [("/dev/bus/usb/001/005".to_owned(), 189, 4), ("/dev/ttyACM0".to_owned(), 166, 0)]);
         assert_eq!((all[0].main_file().unwrap().0.as_str(), &all[1].drives), ("/dev/ttyACM0", &vec!["/dev/sda1".to_owned()]));
+    }
+
+    #[test]
+    fn finds_graphics_cards() {
+        let root = std::env::temp_dir().join(format!("cr8-gpu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let put = |path: &str, text: &str| {
+            std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            std::fs::write(root.join(path), text).unwrap();
+        };
+        for (pci, vendor, device, n) in [("0000:03:00.0", "0x1002", "0x744c", 0), ("0000:01:00.0", "0x10de", "0x2684", 1)] {
+            put(&format!("pci/{pci}/vendor"), vendor);
+            put(&format!("pci/{pci}/device"), device);
+            put(&format!("pci/{pci}/drm/card{n}/dev"), &format!("226:{n}\n"));
+            put(&format!("pci/{pci}/drm/renderD{}/dev", 128 + n), &format!("226:{}\n", 128 + n));
+            std::fs::create_dir_all(root.join(format!("sys/class/drm/card{n}-DP-1"))).unwrap();
+            std::fs::create_dir_all(root.join(format!("sys/class/drm/card{n}"))).unwrap();
+            std::os::unix::fs::symlink(root.join("pci").join(pci), root.join(format!("sys/class/drm/card{n}/device"))).unwrap();
+        }
+        put("usr/share/hwdata/pci.ids", "# list\n0e11  Compaq\n\t744c  Not this one\n1002  AMD\n\t744b  Other\n\t744c  Navi 31 [Radeon RX 7900 XTX]\n\t\t1002 0e3b  Sub\n");
+        put("proc/driver/nvidia/gpus/0000:01:00.0/information", "Model: \t\t NVIDIA GeForce RTX 4090\nGPU UUID: \t GPU-abc\nDevice Minor: \t 0\n");
+        put("usr/lib64/libcuda.so.570.1", "x");
+        std::os::unix::fs::symlink("libcuda.so.570.1", root.join("usr/lib64/libcuda.so.1")).unwrap();
+        put("usr/lib64/libnvidia-gpucomp.so.570.1", "x");
+        let all = gpus(&root);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(all.iter().map(|g| (g.id.as_str(), g.title.as_str())).collect::<Vec<_>>(), [("gpu:0000:01:00.0", "NVIDIA GeForce RTX 4090"), ("gpu:0000:03:00.0", "AMD graphics: Navi 31 [Radeon RX 7900 XTX]")]);
+        assert_eq!(all[1].nodes, [("/dev/dri/card0".to_owned(), 226, 0), ("/dev/dri/renderD128".to_owned(), 226, 128)]);
+        assert_eq!((all[1].main_file().unwrap().2, all[0].nodes.len()), (128, 2));
+        assert_eq!(all[0].files.iter().map(|f| f.0.as_str()).collect::<Vec<_>>(), ["{lib}/libcuda.so.1", "{lib}/libnvidia-gpucomp.so.570.1"]);
+        let ask = |r: Value| { let mut out = vec![]; pick(&all, &r, &mut out).map(|()| out.iter().map(|g| g.id[4..].to_owned()).collect::<Vec<_>>()) };
+        assert_eq!(ask(json!({ "Count": -1 })).unwrap().len(), 2);
+        assert_eq!(ask(json!({ "Count": 1 })).unwrap(), ["0000:01:00.0"]);
+        assert_eq!(ask(json!({ "Count": 0, "DeviceIDs": ["1", "GPU-abc"] })).unwrap(), ["0000:03:00.0", "0000:01:00.0"]);
+        assert!(ask(json!({ "Count": 3 })).is_err() && ask(json!({ "DeviceIDs": ["7"] })).is_err());
     }
 
     #[test]

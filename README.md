@@ -43,6 +43,7 @@ These are problems people often report with Docker and Docker Desktop, and what 
 | Volumes cannot be renamed | `cr8 volume rename A B`, instantly |
 | Updating an image means making the container again, and there is no way back from a bad update | `cr8 upgrade NAME` keeps everything else, and goes back by itself when the new image does not run well. [How it works](#updates) |
 | [USB devices](https://github.com/orbstack/orbstack/issues/43) are hard to pass on, vanish when they are plugged in again, and belong to one container | Cr8 takes a device in and [shares it](#usb-and-other-devices) among several containers, also while they run. On a Mac: [serial ports](https://github.com/docker/for-mac/issues/900) only |
+| [Graphics cards](https://github.com/docker/compose/issues/6691) need a toolkit of their own and changes to the engine's settings | On Linux, `--gpus` and compose files [work without setup](#graphics-cards), for AMD, Intel and NVIDIA. A running container can get a card as well |
 | Volumes have no backups of their own, and people put together scripts | `cr8 backup on FOLDER` saves them every day, deletes the oldest, and [puts one back](#backups) with one command |
 | Small images have [no shell to look around with](https://edu.chainguard.dev/chainguard/containers/videos/debugging_distroless/) | `cr8 shell NAME` opens one [beside the container](#a-shell-for-every-container), with tools |
 | A container starts slowly, and you cannot see why | `cr8 why NAME` shows where the time goes |
@@ -91,7 +92,7 @@ Each has `--help`; [what they do not do](#command-line-limits) is listed below.
 | `cr8 logs --clear NAME` | deletes what a container has written so far; `cr8 compose logs --clear` does it for a whole project |
 | `cr8 snapshot save NAME` | keeps how a database or other volume is, to [go back to it](#snapshots) later |
 | `cr8 shell NAME` | opens a container's shell, or one [beside it](#a-shell-for-every-container) when its image has none |
-| `cr8 device` | [USB and other devices](#usb-and-other-devices): take one in, and connect it to as many containers as you like |
+| `cr8 device` | [USB devices and graphics cards](#usb-and-other-devices): take one in, and connect it to as many containers as you like |
 | `cr8 backup on FOLDER` | saves every volume there each day, and deletes the [oldest backups](#backups) |
 | `cr8 upgrade` | shows which containers have a newer image; `cr8 upgrade NAME` [changes over to it](#updates), and `--undo` goes back |
 | `cr8 github run REPO` | clones a repository of yours, builds it and starts it, [all at once](#your-github-repositories) |
@@ -309,6 +310,21 @@ permission from Apple pass on whole USB devices, and Cr8 has none. What such a p
 the one that a container sets. The lines DTR and RTS are not passed on, so flashing a board that needs them to reset itself does not work from a
 container. **On Windows** this does not work yet.
 
+### Graphics cards
+
+    cr8 run --gpus all ollama/ollama            # or a number, or '"device=0"'
+    cr8 device add gpu:0000:01:00.0 --name card
+    cr8 device connect card ollama jellyfin     # also while they run
+
+On Linux, cards are in the same list. Any number of containers can use a card at the same time, and share its memory. Compose files that ask for one,
+with `gpus: all` or below `deploy`, work as they are.
+
+- **AMD and Intel** need nothing else. For AMD's ROCm, `/dev/kfd` comes along.
+- **NVIDIA** needs its driver on this computer, but no Container Toolkit: Cr8 gives the container the driver's files for CUDA, video and `nvidia-smi`, which
+  it can only read. Those for drawing (OpenGL, Vulkan) are not among them, and images built on Alpine cannot use them. A program that already runs
+  has to start again to see the card.
+- **On a Mac and on Windows** containers cannot use the graphics card. They run in a small Linux machine that has none.
+
 ## Backups
 
 Snapshots are on the same disk as the volumes. For the day that disk breaks, Cr8 also saves volumes to a folder of your choice, best on another drive:
@@ -450,7 +466,7 @@ An image must be made for your Windows version or a compatible older one.
   `RUN --mount=type=cache|bind|tmpfs|secret|ssh` work, also build secrets in compose files. Images for other processors do not.
 - Networks are bridges with IPv4 inside. No overlay, macvlan or IPv6 networks. Published ports do listen on IPv6.
 - Connections through localhost to a published port come from the network's gateway, as with Docker.
-- No GPUs, plugins, Swarm, or `exec --privileged`. AppArmor and SELinux profiles are not applied; containers are held
+- No plugins, Swarm, or `exec --privileged`. AppArmor and SELinux profiles are not applied; containers are held
   in by namespaces, dropped rights, a system call filter and hidden kernel files.
 - Stopping the service stops the containers. Those with a restart policy come back with it.
 

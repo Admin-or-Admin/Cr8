@@ -2272,9 +2272,9 @@ private:
             if (ok && !p.isEmpty() && p != example) deviceDialog({{"Id", p}, {"Title", p}, {"Here", true}});
         });
 #ifdef Q_OS_MACOS
-        const QString none = "Plug in an Arduino, a Zigbee stick or another device with a serial port, and share it among containers. macOS does not let Cr8 pass on other USB devices.";
+        const QString none = "Plug in an Arduino, a Zigbee stick or another device with a serial port, and share it among containers. macOS does not let Cr8 pass on other USB devices or the graphics card.";
 #else
-        const QString none = "Plug in a USB device, and share it among as many containers as you like.";
+        const QString none = "Plug in a USB device, and share it like a graphics card among as many containers as you like.";
 #endif
         connect(&deviceTimer, &QTimer::timeout, this, [this] { if (page == Devices && !isMinimized()) askDevices(); });
         deviceTimer.start(3000);
@@ -2359,7 +2359,8 @@ private:
         }
         l->addWidget(list, 1);
         const bool drive = device["Kind"].toString() == "drive";
-        l->addWidget(words(QString(drive ? "In a container its files are at /media/%1." : "In a container it is at /dev/cr8/%1.").arg(taken ? known_ : "NAME") + (device["Kind"].toString() == "serial port" ? " What the device sends goes to every container. Let only one of them write at a time." : ""), true));
+        const bool card = device["Kind"].toString() == "graphics";
+        l->addWidget(words(QString(card ? "In a container it is at its usual place, like /dev/dri or /dev/nvidia0, and at /dev/cr8/%1. What NVIDIA's driver needs comes with it." : drive ? "In a container its files are at /media/%1." : "In a container it is at /dev/cr8/%1.").arg(taken ? known_ : "NAME") + (device["Kind"].toString() == "serial port" ? " What the device sends goes to every container. Let only one of them write at a time." : ""), true));
         auto *state = words({});
         state->setStyleSheet("color: " + Colors::now().red.name());
         state->hide();

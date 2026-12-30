@@ -568,6 +568,20 @@ device() {
     $cr8 exec -d cc sh -c 'cd /media/stick; exec sleep 100'; sleep .3; has "not let go while in use" "$($cr8 device rm stick 2>&1)" 'still in use'
     $cr8 rm -f cc >/dev/null; check "let go" $cr8 device rm stick; has "and unmounted" "$(grep -c "^$loop " /proc/self/mounts)" '^0'; refuse "the folder is gone" $cr8 exec aa ls /media/stick
   else echo "SKIP a drive (needs full root)"; fi; [ -z "$loop" ] || losetup -d "$loop"
+  has "no graphics card here" "$($cr8 create --gpus 'device=GPU-none' test:1 2>&1)" 'there is no graphics card GPU-none'
+  # A card that only looks like one: what NVIDIA's driver says, and its files.
+  if [ ! -e /dev/nvidia0 ] && mount -t tmpfs none /proc/driver 2>/dev/null && mknod /dev/nvidia0 c 1 5 2>/dev/null; then
+    mkdir -p /proc/driver/nvidia/gpus/0000:01:00.0 /run/opengl-driver/lib; printf 'Model: \t Test Card\nGPU UUID: \t GPU-one\nDevice Minor: \t 0\n' >/proc/driver/nvidia/gpus/0000:01:00.0/information
+    echo library >/run/opengl-driver/lib/libcuda.so.1.0; ln -s libcuda.so.1.0 /run/opengl-driver/lib/libcuda.so.1
+    has "a graphics card is listed" "$($cr8 device)" 'gpu:0000:01:00.0 +Test Card +graphics'
+    same "--gpus all" "$($cr8 run --rm --gpus all test:1 sh -c 'stat -c %t:%T /dev/nvidia0; cat /usr/lib/libcuda.so.1')" "$(printf '1:5\nlibrary')"
+    same "by its own name" "$($cr8 run --rm --gpus '"device=GPU-one"' test:1 cat /usr/lib/libcuda.so.1)" library; has "not more than there are" "$($cr8 create --gpus 2 test:1 2>&1)" 'there is one'
+    refuse "nobody changes the driver's files" $cr8 run --rm --gpus all test:1 sh -c 'echo x >/usr/lib/libcuda.so.1'; same "which are as before" "$(cat /run/opengl-driver/lib/libcuda.so.1)" library
+    $cr8 device add gpu:0000:01:00.0 --name card >/dev/null; $cr8 run -d --name dd test:1 >/dev/null; check "two running containers share it" $cr8 device connect card aa dd
+    same "both have it" "$($cr8 exec aa cat /usr/lib/libcuda.so.1) $($cr8 exec dd head -c 1 /dev/cr8/card | wc -c)" "library 1"; $cr8 device rm card >/dev/null; refuse "and give it back" $cr8 exec aa ls /usr/lib/libcuda.so.1; refuse "all of it" $cr8 exec dd ls /dev/nvidia0
+    mkdir -p gp; printf 'services:\n  ai:\n    image: test:1\n    command: cat /usr/lib/libcuda.so.1\n    deploy: {resources: {reservations: {devices: [{driver: nvidia, count: 1, capabilities: [gpu]}]}}}\n' >gp/compose.yml
+    has "a compose file asks for one" "$($cr8 compose -f gp/compose.yml up 2>&1)" library; $cr8 compose -f gp/compose.yml down >/dev/null 2>&1; umount /proc/driver; rm /dev/nvidia0
+  else echo "SKIP a graphics card (needs full root)"; fi
   root=$(findmnt -no SOURCE /etc/hosts 2>/dev/null | sed 's/\[.*//'); if [ -b "$root" ]; then $cr8 device add "$root" --name own >/dev/null; has "never a drive of the computer itself" "$($cr8 device connect own aa 2>&1)" 'belongs to this computer itself'; $cr8 device rm own >/dev/null; fi
 }
 

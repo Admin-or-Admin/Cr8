@@ -330,8 +330,10 @@ impl Run {
             push(&mut h["SecurityOpt"], json!(security(&s)?));
         }
         if let Some(g) = a.get("gpus") {
-            let count = if g == "all" { json!(-1) } else { json!(g.trim_start_matches("count=").parse::<i64>().map_err(|_| format!("--gpus is all or a number, not {g:?}"))?) };
-            h["DeviceRequests"] = json!([{ "Driver": "", "Count": count, "Capabilities": [["gpu"]] }]);
+            // As Docker has it: all, a number, or "device=0,1" for certain ones.
+            let ids: Vec<&str> = g.trim_matches('"').strip_prefix("device=").map(|d| d.split(',').collect()).unwrap_or_default();
+            let count = if !ids.is_empty() { json!(0) } else if g == "all" { json!(-1) } else { json!(g.trim_start_matches("count=").parse::<i64>().map_err(|_| format!("--gpus is all or a number, not {g:?}"))?) };
+            h["DeviceRequests"] = json!([{ "Driver": "", "Count": count, "DeviceIDs": ids, "Capabilities": [["gpu"]] }]);
         }
         if !a.all("sysctl").is_empty() {
             h["Sysctls"] = pairs(&a.all("sysctl"));

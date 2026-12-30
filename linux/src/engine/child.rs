@@ -192,7 +192,7 @@ fn prepare(s: &Setup, files: Files, privileged: bool) -> Res<()> {
         put_mount(m, file.as_ref())?;
     }
     for ((path, g), file) in s.gifts.iter().zip(&files.gifts) {
-        super::devices::give(Path::new(path), g, file.as_ref()).map_err(|e| format!("{path}: {e}"))?;
+        super::devices::give(path, g, file.as_ref()).map_err(|e| format!("{path}: {e}"))?;
     }
     drop(files);
     for (key, value) in &s.settings {
