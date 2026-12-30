@@ -176,6 +176,9 @@ impl Engine {
             }
             return Err(e);
         }
+        if starts {
+            m.room();
+        }
         let (mut head, body) = req.into_parts();
         let body = if method == Method::POST && parts == ["containers", "create"] {
             let raw = Limited::new(body, 16 << 20).collect().await?.to_bytes();

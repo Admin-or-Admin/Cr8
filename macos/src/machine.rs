@@ -9,7 +9,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     os::{fd::{AsRawFd, FromRawFd, OwnedFd}, unix::fs::MetadataExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, Weak, atomic::{AtomicBool, Ordering::SeqCst}},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -114,6 +114,9 @@ pub struct Machine {
     files: mpsc::UnboundedSender<String>,
     /// Keeps a second service from using the same disk.
     lock: Mutex<Option<std::fs::File>>,
+    /// The most memory it may use, and whether it just got all of it.
+    full: u64,
+    roomy: AtomicBool,
 }
 
 fn log_file() -> PathBuf {
@@ -238,7 +241,7 @@ impl Machine {
         rx.await?.map_err(|e| format!("the Linux machine could not start: {e}"))?;
         let (trim, trims) = mpsc::channel(1);
         let (files, changes) = mpsc::unbounded_channel();
-        let m = Arc::new(Machine { vm: vm.ok_or("the Linux machine could not start")?, temp, ports: Default::default(), trim, watch: Default::default(), files, lock: Some(lock).into() });
+        let m = Arc::new(Machine { vm: vm.ok_or("the Linux machine could not start")?, temp, ports: Default::default(), trim, watch: Default::default(), files, lock: Some(lock).into(), full: memory(cfg), roomy: Default::default() });
         let begin = Instant::now();
         while !matches!(tokio::time::timeout(Duration::from_secs(2), m.call(Method::GET, "/_ping")).await, Ok(Ok(_))) {
             let log = std::fs::read(log_file()).unwrap_or_default();
@@ -252,7 +255,7 @@ impl Machine {
         }
         m.tick().await?;
         m.publish().await?;
-        tokio::spawn(keep(Arc::downgrade(&m), memory(cfg)));
+        tokio::spawn(keep(Arc::downgrade(&m), m.full));
         tokio::spawn(follow(Arc::downgrade(&m)));
         tokio::spawn(give_back(Arc::downgrade(&m), trims));
         tokio::spawn(tell_changes(Arc::downgrade(&m), changes));
@@ -291,11 +294,19 @@ impl Machine {
         Ok(serde_json::from_slice(&body).unwrap_or_default())
     }
 
-    /// Sets the machine's clock and returns how much of its memory is in use.
-    async fn tick(&self) -> Res<u64> {
+    /// Gives the machine all its memory back at once, because something is about to need it.
+    pub fn room(&self) {
+        self.roomy.store(true, SeqCst);
+        // SAFETY: the machine lives as long as `self`.
+        unsafe { cr8_vm_memory(self.vm.0, self.full) };
+    }
+
+    /// Sets the machine's clock and returns how much of its memory is in use, and how much it had to read from the disk again so far.
+    async fn tick(&self) -> Res<(u64, u64)> {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs_f64();
         let m = self.call(Method::POST, &format!("/_vm/clock?now={now}")).await?;
-        Ok(m["total"].as_u64().unwrap_or(0).saturating_sub(m["available"].as_u64().unwrap_or(0)))
+        let n = |k: &str| m[k].as_u64().unwrap_or(0);
+        Ok((n("total").saturating_sub(n("available")), n("reread")))
     }
 
     /// Something was deleted, so its space can go back to the Mac soon.
@@ -436,15 +447,23 @@ fn bind_udp(s: OwnedFd, at: SocketAddr) -> std::io::Result<UdpSocket> {
 
 /// Keeps the clock right, and takes back memory that containers no longer use.
 async fn keep(m: Weak<Machine>, full: u64) {
-    let (mut target, mut calm) = (full, 0);
+    let (mut target, mut calm, mut before) = (full, 0, 0);
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
         let Some(m) = m.upgrade() else { return };
-        let Ok(Ok(outside)) = tokio::time::timeout(Duration::from_secs(5), m.tick()).await else { continue };
+        let Ok(Ok((outside, reread))) = tokio::time::timeout(Duration::from_secs(5), m.tick()).await else { continue };
         // What the balloon holds counts as used in there.
         let used = outside.saturating_sub(full - target);
         // Some room to grow until we look again. Linux also takes memory back by itself before a program runs out.
         let wanted = (used + (used / 4).max(512 << 20)).min(full);
+        // Too little memory shows as files that are read again right after they were dropped. That costs far more than the memory.
+        let starved = reread.saturating_sub(std::mem::replace(&mut before, reread)) > 32 << 20;
+        if m.roomy.swap(false, SeqCst) || starved {
+            (target, calm) = (full, -24); // two minutes
+            // SAFETY: the machine lives as long as `m`.
+            unsafe { cr8_vm_memory(m.vm.0, full) };
+            continue;
+        }
         calm = if wanted + (128 << 20) < target { calm + 1 } else { 0 };
         if wanted > target || calm >= 6 {
             (target, calm) = (wanted, 0);
