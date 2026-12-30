@@ -58,7 +58,7 @@ fn address(ip: &str) -> String {
 
 // ---- what `run` and `create` take ----
 
-const RUN: Spec = &[
+pub const RUN: Spec = &[
     "d,detach", "i,interactive", "t,tty", ",rm", ",init", ",privileged", ",read-only", "P,publish-all", "q,quiet", ",no-healthcheck", ",oom-kill-disable", ",sig-proxy",
     "a,attach=", "e,env=", ",env-file=", "p,publish=", ",expose=", "v,volume=", ",mount=", ",volumes-from=", "w,workdir=", "u,user=", "l,label=", ",label-file=", "h,hostname=", ",domainname=", ",name=",
     ",network=", ",net=network", ",network-alias=", ",net-alias=network-alias", ",ip=", ",ip6=", ",mac-address=", ",link=", ",dns=", ",dns-option=", ",dns-search=", ",add-host=", ",entrypoint=", ",restart=", ",platform=", ",pull=",
@@ -68,11 +68,11 @@ const RUN: Spec = &[
 ];
 
 #[derive(Debug)]
-struct Run {
-    body: Value,
-    name: String,
-    platform: String,
-    pull: String,
+pub struct Run {
+    pub body: Value,
+    pub name: String,
+    pub platform: String,
+    pub pull: String,
     detach: bool,
     quiet: bool,
     file: Option<String>,
@@ -235,7 +235,7 @@ pub fn push(list: &mut Value, v: Value) {
 }
 
 impl Run {
-    fn read(command: &str, args: &[String]) -> Res<Run> {
+    pub fn read(command: &str, args: &[String]) -> Res<Run> {
         let a = args::read(command, args, RUN, false)?;
         let (image, rest) = a.rest.split_first().ok_or_else(|| format!("which image? For example: cr8 {command} nginx"))?;
         let (detach, stdin, tty) = (a.on("detach") || command == "create", a.on("interactive"), a.on("tty"));
@@ -460,6 +460,17 @@ fn complain(e: &crate::Error) -> u8 {
 }
 
 pub async fn create(args: &[String]) -> Res<u8> {
+    // For the window: every option with what it does, and one request made from its fields, which come as JSON.
+    // They come through standard input, because every program can see what is on a command line.
+    let answer = match args {
+        [a] if a == "--options" => Some(options::list()),
+        [a] if a == "--print" => Some(options::combine(&serde_json::from_reader(std::io::stdin())?)?),
+        _ => None,
+    };
+    if let Some(v) = answer {
+        say(&v.to_string());
+        return Ok(0);
+    }
     let r = Run::read("create", args)?;
     let id = make(&r.body, &r.name, &r.platform, &r.pull, r.quiet).await?;
     write_id(&r, &id)?;

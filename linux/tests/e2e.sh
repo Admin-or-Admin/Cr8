@@ -83,6 +83,9 @@ Y
   echo "RAM service, engine included: $(awk '/VmRSS/{print $2/1024" MB"}' /proc/$daemon/status)"
   $cr8 run --rm -v old:/d test:1 sh -c 'echo keep > /d/f'; check "volume rename" $cr8 volume rename old new
   same "data survives the rename" "$($cr8 run --rm -v new:/d test:1 cat /d/f)" keep
+  $cr8 run --rm -v new:/d test:1 sh -c 'mkdir "/d/a b"; echo deep >"/d/a b/g"; ln -s /etc /d/out; mkfifo /d/pipe'; files() { curl -s -m 10 --unix-socket $CR8_SOCKET "http://x/_cr8/volumes/$1?name=new&path=${2:-}"; }
+  has "files in a volume" "$(files files)" '"Kind":"folder".*"Name":"a b"'; same "a file in it, or its start" "$(files file a%20b/g) $(files file 'f&limit=2')" "deep ke"
+  has "no way out of a volume" "$(files files out)$(files file out/passwd)$(files file ../volume.json)$(files file pipe)" '^(\{"message":[^}]*\}){4}$'
   check "volume export" $cr8 volume export new v.gz.out; check "volume import" $cr8 volume import copy v.gz.out
   same "data survives export and import" "$($cr8 run --rm -v copy:/d test:1 cat /d/f)" keep
   refuse "export never overwrites" $cr8 volume export new v.gz.out

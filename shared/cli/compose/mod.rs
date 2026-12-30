@@ -3,7 +3,7 @@
 //! so while someone works on it. page.rs reloads the browser.
 mod body;
 mod env;
-mod file;
+pub mod file;
 mod page;
 mod up;
 mod watch;

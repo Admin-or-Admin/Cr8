@@ -7,6 +7,9 @@ inline QString sizeText(double n) {
     return n >= 1e9 ? QString::number(n / 1e9, 'f', 2) + " GB" : QString::number(n / 1e6, 'f', n >= 1e7 ? 0 : 1) + " MB";
 }
 
+// Single files are often too small for sizeText.
+inline QString fileSize(double n) { return n < 1000 ? QString("%1 B").arg(n) : n < 1e6 ? QString::number(n / 1e3, 'f', n < 1e4 ? 1 : 0) + " KB" : sizeText(n); }
+
 inline QString nameOf(const QJsonObject &c) {
     const QString name = c["Names"][0].toString();
     return name.isEmpty() ? c["Id"].toString().left(12) : name.mid(name.startsWith('/'));

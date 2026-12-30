@@ -58,6 +58,8 @@ impl Engine {
             ("GET", "/_cr8/junk") => insight::find_junk(true, true).await.map_or_else(|e| fail(StatusCode::BAD_GATEWAY, e), |j| reply(&json!(j))),
             ("POST", "/_cr8/junk") => remove_junk(req).await.unwrap_or_else(|e| fail(StatusCode::BAD_REQUEST, e)),
             ("GET", "/_cr8/volumes/export") => self.volume_export(req.uri()).await.unwrap_or_else(|e| fail(StatusCode::CONFLICT, e)),
+            ("GET", "/_cr8/volumes/files") => self.volume_files(req.uri()).await.map_or_else(|e| fail(StatusCode::CONFLICT, e), |v| reply(&v)),
+            ("GET", "/_cr8/volumes/file") => self.volume_file(req.uri()).await.unwrap_or_else(|e| fail(StatusCode::CONFLICT, e)),
             _ => self.pass(req, &path).await.unwrap_or_else(|e| fail(StatusCode::BAD_GATEWAY, e)),
         }
     }
@@ -133,6 +135,16 @@ async fn remove_junk(req: Request<Incoming>) -> Res<Response<Body>> {
 fn valid_volume(name: &str) -> Res<()> {
     let ok = name.starts_with(|c: char| c.is_ascii_alphanumeric()) && name.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c));
     if ok { Ok(()) } else { Err(format!("{name:?} is not a valid volume name").into()) }
+}
+
+/// No more files of one folder than this are listed.
+pub const MOST_FILES: usize = 10_000;
+
+/// Takes a path in a volume apart. What is left cannot lead out of it, except through links, which the caller must not follow.
+pub fn path_parts(path: &str) -> Res<Vec<String>> {
+    let parts: Vec<String> = path.split('/').filter(|p| !p.is_empty()).map(str::to_owned).collect();
+    let bad = |p: &String| p == "." || p == ".." || p.contains('\0') || cfg!(windows) && p.contains(['\\', ':']);
+    if parts.iter().any(bad) { Err(format!("{path:?} is not a path in a volume").into()) } else { Ok(parts) }
 }
 
 /// Container creation, for API versions that know StartInterval (1.44 and later).
@@ -266,6 +278,12 @@ mod tests {
         for bad in ["", "../etc", "a/b", ".x", "a b"] {
             assert!(valid_volume(bad).is_err(), "{bad}");
         }
+        assert_eq!(path_parts("/a//b c/").unwrap(), ["a", "b c"]);
+        assert!(path_parts("").unwrap().is_empty());
+        for bad in ["..", "a/../b", "./a", "a\0b"] {
+            assert!(path_parts(bad).is_err(), "{bad}");
+        }
+        assert_eq!(path_parts(r"C:\Windows").is_err(), cfg!(windows));
         let nasty = "a b&c=d/ü%";
         assert_eq!(query(&format!("/x?name={}&z=1", enc(nasty)).parse().unwrap(), "name"), nasty);
     }

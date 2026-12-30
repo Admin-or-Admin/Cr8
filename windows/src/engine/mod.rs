@@ -2,7 +2,7 @@
 //! and Windows itself isolates the processes.
 //! `api.rs` answers in the Docker Engine format, so docker, compose and the window all work with it.
 mod api;
-mod layer;
+pub mod layer;
 #[path = "../../../shared/log.rs"]
 mod log;
 mod net;

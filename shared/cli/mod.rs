@@ -1,13 +1,14 @@
 //! The command line: every command people know from Docker, answered by talking to the engine directly.
 //! Nothing here starts a program that comes from Docker.
 mod args;
-mod build;
+pub mod build;
 pub mod containers;
 mod detect;
 mod format;
 mod github;
 mod images;
 mod login;
+mod options;
 mod progress;
 mod secrets;
 mod snapshots;

@@ -42,7 +42,7 @@ public:
                     const auto line = in.left(in.indexOf("\r\n")).split(' ');
                     sent = in.mid(end + 4, size);
                     in.remove(0, end + 4 + size);
-                    answer(s, line[0], QString::fromUtf8(line[1]).section('?', 0, 0));
+                    answer(s, line[0], QString::fromUtf8(line[1]).section('?', 0, 0), QUrlQuery(QString::fromUtf8(line[1]).section('?', 1)).queryItemValue("path", QUrl::FullyDecoded));
                 }
             });
         });
@@ -59,7 +59,7 @@ private:
     }
     static QJsonObject junk(const char *kind, const char *name, double size, int days = 0) { return {{"kind", kind}, {"id", name}, {"name", name}, {"size", size}, {"used", days ? QDateTime::currentSecsSinceEpoch() - days * 86400 : 0}}; }
 
-    void answer(QLocalSocket *s, const QByteArray &method, const QString &path) {
+    void answer(QLocalSocket *s, const QByteArray &method, const QString &path, const QString &inside) {
         const auto say = [s](const QJsonDocument &d, int code = 200) {
             const auto body = d.toJson(QJsonDocument::Compact);
             s->write("HTTP/1.1 " + QByteArray::number(code) + " X\r\nContent-Length: " + QByteArray::number(body.size()) + "\r\n\r\n" + body);
@@ -81,6 +81,18 @@ private:
             container("grafana", "grafana/grafana:12.1.0", stopped ? "exited" : "running", stopped ? "Exited (0) 1 second ago" : "Up 3 days", stopped ? 0 : 3001, "", "grafana"), container("cache", "redis:8", "running", "Up 9 seconds (health: starting)", 6379)});
         if (path == "/images/json") return list({image("shop/frontend:2.4", 412e6, 0), image("shop/api:2.4", 268e6, 0), image("postgres:17-alpine", 278e6, 20), image("grafana/grafana:12.1.0", 733e6, 45), image("redis:8", 71e6, 200), image("", 1.31e9, 3)});
         if (path == "/volumes") return object({{"Volumes", QJsonArray{QJsonObject{{"Name", "shop_pgdata"}}, QJsonObject{{"Name", "grafana"}}, QJsonObject{{"Name", "old_backup"}}}}});
+        if (path == "/_cr8/volumes/files") {
+            const auto now = QDateTime::currentSecsSinceEpoch();
+            const auto file = [&](const char *name, const char *kind, double size, int minutes, const char *link = "") { return QJsonObject{{"Name", name}, {"Kind", kind}, {"Size", size}, {"Changed", now - minutes * 60}, {"Link", link}}; };
+            if (inside == "base & more") return object({{"Files", QJsonArray()}, {"More", false}});
+            if (!inside.isEmpty()) return object({{"message", "gone: No such file or directory"}}, 409);
+            return object({{"More", false}, {"Files", QJsonArray{file("postgresql.conf", "file", 29841, 9000), file("base & more", "folder", 4096, 20), file("PG_VERSION", "file", 3, 90000), file("pg_wal", "folder", 4096, 2), file("current", "link", 7, 90, "../../etc/passwd"), file("dump.bin", "file", 48.2e6, 700), file(".s.PGSQL.5432", "other", 0, 5)}}});
+        }
+        if (path == "/_cr8/volumes/file") {
+            const QByteArray body = inside == "dump.bin" ? QByteArray("a\0b", 3) : "# " + inside.toUtf8() + "\nmax_connections = 100\nshared_buffers = 128MB\n";
+            s->write("HTTP/1.1 200 OK\r\nContent-Length: " + QByteArray::number(body.size()) + "\r\n\r\n" + body);
+            return;
+        }
         if (path == "/version") return object({{"Version", "29.10.2"}, {"Os", "linux"}});
         if (path == "/_cr8/ready") return object({{QString(QByteArray("shop-web").toHex()).leftJustified(64, '0'), 4200}});
         if (path == "/_cr8/junk") return list({junk("image", "untagged image", 1.31e9, 45), junk("build cache", "everything not in use", 2.87e9, 2), junk("volume", "old_backup", 640e6), junk("container", "shop-worker", 88e6, 12)});
@@ -171,6 +183,7 @@ int main(int argc, char **argv) {
             return QTimer::singleShot(20, &w, [=, &github] { done(true, all.contains("repos") ? QJsonDocument(list).toJson() : QJsonDocument(github).toJson()); });
         }
         if (!all.contains("--status")) ran << all;
+        if (all == "create --options") return QTimer::singleShot(20, &w, [=] { done(true, R"([{"Group":"General","Option":"-i, --interactive","About":"Keeps the input open","Engines":"linux windows"},{"Group":"General","Option":"-t, --tty","About":"Gives the program a terminal","Engines":"linux windows"},{"Group":"Memory and processors","Option":"-m, --memory 512m","About":"The most memory it may use","Engines":"linux windows"},{"Group":"Memory and processors","Option":"--gpus all","About":"Gives it graphics cards","Engines":""}])"); });
         if (args[0] == "init") return QTimer::singleShot(20, &w, [=] { done(true, all.contains("--print") ? "Found Node.js in server.\n\n---- server/Dockerfile ----\nFROM node:22\n" : "Wrote server/Dockerfile, compose.yaml\n"); });
         if (all.contains(" -d ")) reload = {{"Project", "shop"}, {"On", true}, {"Every", args[args.indexOf("--every") + 1].chopped(1).toDouble()}, {"Last", "web is new in 380 ms"}, {"At", 1798452000}, {"Error", ""}, {"Page", QJsonArray{"3000"}}, {"Pages", QJsonArray{"http://localhost:13000"}}, {"Services", QJsonArray{"web"}}};
         if (all.contains("--stop")) reload["On"] = false;
@@ -224,11 +237,40 @@ int main(int argc, char **argv) {
         waitFor([t = QDeadlineTimer(100)] { return t.hasExpired(); });
         d->grab().save(out.filePath("change.png"));
         d->findChild<QWidget *>("ports")->findChildren<QLineEdit *>()[0]->setText("3005");
-        for (auto *b : d->findChildren<QPushButton *>()) if (b->text() == "Save") b->click();
-        check(waitFor([&] { return !service.edited.isNull(); }), "saves the change");
+        QStringList asked; // what the warnings said
+        const auto save = [&](const QString &button) {
+            QTimer::singleShot(300, &w, [&, button] {
+                auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                if (!box) return;
+                asked << box->text() + '\n' + box->informativeText();
+                if (box->parentWidget() != w.findChild<QDialog *>("run")) asked << "not over the dialog";
+                for (auto *b : box->findChildren<QPushButton *>()) if (b->text() == button) return b->click();
+                box->reject();
+            });
+            for (auto *b : w.findChild<QDialog *>("run")->findChildren<QPushButton *>()) if (b->text() == "Save") b->click();
+            waitFor([t = QDeadlineTimer(400)] { return t.hasExpired(); }); // also when nothing asks
+        };
+        save("Cancel");
+        check(asked.size() == 1 && asked[0].startsWith("Restart shop-web?") && asked[0].contains("stopped and started again"), "warns before it restarts a running container");
+        check(service.edited.isNull() && d == w.findChild<QDialog *>("run") && d->isVisible() && fields("ports").startsWith("3005 3000"), "changes nothing after Cancel, and keeps what was typed");
+        save("Save and restart");
+        check(asked.size() == 2 && waitFor([&] { return !service.edited.isNull(); }), "saves the change");
         const auto want = QJsonDocument::fromJson(R"({"PortBindings":{"3000/tcp":[{"HostIp":"","HostPort":"3005"}],"9229/tcp":[{"HostIp":"127.0.0.1","HostPort":"9229"}]}})");
         check(service.edited == want, "sends only what was changed");
         check(waitFor([&] { return !w.findChild<QDialog *>("run"); }), "closes after saving");
+        const auto change = [&](const char *name) {
+            w.containers->clearSelection();
+            find(w.containers, name)->setSelected(true);
+            service.edited = {};
+            return waitFor([&] { return press("Change…"); }) && waitFor([&] { return w.findChild<QDialog *>("run"); });
+        };
+        if (change("web")) save("Cancel");
+        check(asked.size() == 2 && service.edited.isNull() && waitFor([&] { return !w.findChild<QDialog *>("run"); }), "does not ask when nothing was changed");
+        // The sample service calls every container running when asked for one, so this is also about what the list says now.
+        if (change("worker")) w.findChild<QDialog *>("run")->findChild<QWidget *>("ports")->findChildren<QLineEdit *>()[0]->setText("3006"), save("Cancel");
+        check(asked.size() == 2 && waitFor([&] { return !service.edited.isNull() && !w.findChild<QDialog *>("run"); }), "changes a stopped container without asking");
+        w.containers->clearSelection();
+        find(w.containers, "web")->setSelected(true);
     }
 #ifndef Q_OS_LINUX
     if (!real) {
@@ -293,9 +335,42 @@ int main(int argc, char **argv) {
         image->setText("redis:8");
         emit image->editingFinished();
         check(waitFor([&] { return d->findChild<QWidget *>("ports")->findChildren<QLineEdit *>()[0]->text() == "8080"; }), "suggests the ports of an image");
-        for (auto *b : d->findChildren<QPushButton *>()) if (b->text().startsWith("Environment")) b->click();
+        const auto tab = [&](const char *name) { for (auto *b : d->findChildren<QPushButton *>()) if (b->isCheckable() && b->text().startsWith(name)) return b; return static_cast<QPushButton *>(nullptr); };
+        const auto field = [&](const char *name) { return d->findChild<QWidget *>(name); };
+        check(field("command")->isVisible() && !field("ports")->isVisible() && tab("Network")->text() == "Network (1)" && tab("Environment")->text() == "Environment", "starts with the general tab, and counts what is in the others");
+        for (const char *name : {"Network", "Environment", "Volumes"}) {
+            tab(name)->click();
+            waitFor([t = QDeadlineTimer(50)] { return t.hasExpired(); });
+            d->grab().save(out.filePath(QString("run-%1.png").arg(QString(name).toLower())));
+        }
+        check(!field("command")->isVisible() && !field("ports")->isVisible(), "shows one tab at a time");
+        auto *port = field("ports")->findChildren<QLineEdit *>()[0];
+        port->setText("nonsense");
+        for (auto *b : d->findChildren<QPushButton *>()) if (b->text() == "Run") b->click();
+        check(field("ports")->isVisible() && says(d, "Ports are numbers"), "opens the tab with the mistake");
+        for (auto *b : field("ports")->findChildren<QPushButton *>()) if (b->accessibleName() == "Remove") b->click();
+        check(tab("Network")->text() == "Network", "counts a removed row no longer");
+        tab("General")->click();
         waitFor([t = QDeadlineTimer(100)] { return t.hasExpired(); });
         d->grab().save(out.filePath("run.png"));
+        d->findChild<QPushButton *>("help")->click();
+        auto *help = d->findChild<QDialog *>("parameters");
+        check(help && waitFor([&] { return says(help, "--interactive") && says(help, "cannot do this here yet"); }), "explains all parameters");
+        help->findChild<QLineEdit *>()->setText("memory it");
+        const auto visible = [&](const char *text) { for (auto *l : help->findChildren<QLabel *>()) if (l->text().contains(text) && l->isVisible()) return true; return false; };
+        check(visible("--memory") && visible("Memory and processors") && !visible("--tty") && !visible("General"), "searches in them");
+        help->close();
+        d->findChild<QLineEdit *>("options")->setText("-it -e SECRET=x --platform linux/arm64");
+        d->findChild<QLineEdit *>("command")->setText("sh -c 'echo hi'");
+        const auto start = [&] { for (auto *b : d->findChildren<QPushButton *>()) if (b->text() == "Run") b->click(); };
+        start();
+        const auto asked = QJsonDocument::fromJson(typed);
+        check(ran.last() == "create --print" && asked["Options"] == "-it -e SECRET=x --platform linux/arm64" && asked["Command"] == "sh -c 'echo hi'" && asked["Body"]["Image"] == "redis:8", "hands over the parameters and the command, not on a command line");
+        end(false, "cr8: unknown option --nope. Press ? to see all of them.\n");
+        check(says(d, "unknown option --nope"), "says what is wrong with a parameter");
+        start();
+        end(true, R"({"Body":{"Image":"redis:8","Tty":true,"Cmd":["sh"]},"Name":"n","Platform":"linux/arm64","Pull":"missing"})");
+        check(waitFor([&] { return QJsonDocument::fromJson(service.sent)["Cmd"][0] == "sh"; }), "creates the container with them");
         d->reject();
         w.containers->clearSelection();
     } else if (d) {
@@ -357,6 +432,31 @@ int main(int argc, char **argv) {
         check(waitFor([&] { return find(w.volumes, "shop_pgdata")->data(0, List::Sub).toString().startsWith("2 snapshots, the last 2 hours"); }) && find(w.volumes, "grafana")->data(2, List::Buttons).toStringList().contains("camera|Save a snapshot"), "shows which volumes have snapshots");
         w.volumes->hit(static_cast<Row *>(find(w.volumes, "grafana")), "camera");
         check(waitFor([&] { return service.snapped.contains("POST /_cr8/snapshots"); }), "saves one with one click");
+        clickInRow(w.volumes, find(w.volumes, "shop_pgdata"), 0);
+        check(waitFor([&] { return w.files->isVisible() && w.files->topLevelItemCount() == 7; }) && says(&w, "7 items"), "shows the files in a volume");
+        check(w.files->topLevelItem(0)->text(0) == "base & more" && w.files->topLevelItem(1)->text(0) == "pg_wal" && w.files->topLevelItem(2)->text(0) != "pg_wal", "folders first");
+        w.files->sortByColumn(2, Qt::DescendingOrder);
+        check(w.files->topLevelItem(1)->data(0, List::Glyph) == "folder" && w.files->topLevelItem(2)->text(0) == "dump.bin", "also when sorted by size");
+        w.files->sortByColumn(0, Qt::AscendingOrder);
+        shot("files");
+        w.files->setCurrentItem(find(w.files, "postgresql.conf"));
+        check(waitFor([&] { return w.preview->isVisible() && w.preview->toPlainText().contains("max_connections"); }), "shows what is in a file");
+        shot("files-preview");
+        QString asked;
+        w.pickFile = [&](const QString &, const QString &name, const QString &) { return asked = name, out.filePath("copied.conf"); };
+        w.files->hit(static_cast<Row *>(find(w.files, "postgresql.conf")), "save");
+        const auto copied = [&] { QFile f(out.filePath("copied.conf")); return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray(); };
+        check(waitFor([&] { return copied().startsWith("# postgresql.conf\nmax"); }) && asked == "postgresql.conf", "saves a copy of it");
+        w.files->setCurrentItem(find(w.files, "dump.bin"));
+        check(waitFor([&] { return w.preview->toPlainText().contains("not a text file"); }), "does not show binary files as text");
+        w.files->hit(static_cast<Row *>(find(w.files, "base & more")), "right");
+        check(waitFor([&] { return says(&w, "This folder is empty"); }) && says(&w, "/base & more") && !w.preview->isVisible(), "opens a folder in it");
+        for (auto *b : w.findChildren<QPushButton *>()) if (b->text() == "Up" && b->isVisible()) b->click();
+        check(waitFor([&] { return find(w.files, "pg_wal"); }), "goes up again");
+        w.files->hit(static_cast<Row *>(find(w.files, "pg_wal")), "right");
+        check(waitFor([&] { return says(&w, "No such file or directory"); }), "says why a folder cannot be shown");
+        w.go(Window::Volumes);
+        check(w.volumes->isVisible() && !w.files->isVisible(), "goes back to the volumes");
         w.volumes->hit(static_cast<Row *>(find(w.volumes, "shop_pgdata")), "back");
         auto *d = w.findChild<QDialog *>("snapshots");
         auto *all = static_cast<List *>(d->findChild<QTreeWidget *>());
@@ -376,6 +476,19 @@ int main(int argc, char **argv) {
         check(picked == QStringList{"untagged image"}, "ticks by age");
     }
     shot("clean");
+    if (!real) {
+        const auto press = [&](const char *name) { for (auto *b : w.findChildren<QPushButton *>()) if (b->text() == name) return b->click(); };
+        const auto tickedRows = [&] {
+            int n = 0;
+            for (int i = 0; i < w.junk->topLevelItemCount(); i++) n += w.junk->topLevelItem(i)->checkState(0) == Qt::Checked;
+            return n;
+        };
+        press("Select all");
+        const int all = tickedRows();
+        shot("clean-all");
+        press("Select none");
+        check(all == w.junk->topLevelItemCount() && !tickedRows(), "selects everything, and nothing again");
+    }
     if (!real) {
         w.go(Window::GitHub);
         auto *link = w.findChild<QPushButton *>("connect");

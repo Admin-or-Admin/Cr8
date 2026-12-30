@@ -57,6 +57,10 @@ $cr8 compose -f c/compose.yaml down -t 1 >/dev/null 2>&1; same "compose down" "$
 $cr8 run --rm -v va:/d alpine:3.25 sh -c 'echo keep > /d/f; chown 999 /d'
 $cr8 volume rename va vb && same "volume rename" "$($cr8 run --rm -v vb:/d alpine:3.25 cat /d/f)" keep
 rm -f v.gz; $cr8 volume export vb v.gz && $cr8 volume import vc v.gz && same "volume export and import" "$($cr8 run --rm -v vc:/d alpine:3.25 sh -c 'cat /d/f; stat -c %u /d' | tr '\n' ' ')" "keep 999 "
+files() { curl -s -m 10 --unix-socket $CR8_SOCKET "http://d/_cr8/volumes/$1?name=vb&path=${2:-}"; }
+$cr8 run --rm -v vb:/d alpine:3.25 sh -c 'mkdir "/d/a b"; echo deep >"/d/a b/g"; ln -s /etc /d/out; mkfifo /d/pipe'; has "files in a volume" "$(files files)" '"Kind":"folder".*"Name":"a b"'
+same "a file in it, or its start" "$(files file a%20b/g) $(files file 'f&limit=2')" "deep ke"
+has "no way out of a volume" "$(files files out)$(files file out/passwd)$(files file ../volume.json)$(files file pipe)" '^(\{"message":[^}]*\}){4}$'
 $cr8 run -d --name keep --restart always alpine:3.25 sleep 9999 >/dev/null
 has "window data" "$(curl -s --unix-socket $CR8_SOCKET http://d/_cr8/status)" '"Attached":false,.*"EngineRunning":true'
 before=$(machines); $cr8 engine stop; same "stops" "$($cr8 engine status | cut -c1-7)" stopped; sleep 1; same "the machine is gone" "$(machines)" $((before-1))
