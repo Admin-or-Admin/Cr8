@@ -103,6 +103,12 @@ impl System {
         operate("reading the container's state failed", 10, None, |op| unsafe { HcsGetComputeSystemProperties(self.0, op, q.as_ptr()) })
     }
 
+    /// Whether it runs, and what Windows knows it by.
+    pub fn state(&self) -> Res<Value> {
+        // SAFETY: the handle is valid; without a query Windows gives the basic facts.
+        operate("reading the machine's state failed", 10, None, |op| unsafe { HcsGetComputeSystemProperties(self.0, op, null()) })
+    }
+
     pub fn statistics(&self) -> Res<Value> {
         Ok(self.query("Statistics")?["Statistics"].take())
     }

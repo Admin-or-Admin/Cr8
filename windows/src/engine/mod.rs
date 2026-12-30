@@ -11,13 +11,14 @@ mod registry;
 mod run;
 mod web;
 
-pub use net::remove_network;
+pub use net::{Address, dns_servers, machine_address, remove_network};
+pub use run::System;
 
 use crate::{Res, platform};
 use hyper::{StatusCode, body::Bytes};
 use log::Log;
 use registry::{Ref, Registry, hex};
-use run::{Process, Spec, System};
+use run::{Process, Spec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};

@@ -1,13 +1,17 @@
 #!/bin/sh
 # The first program. The system is on a disk that is only read; what changes in it stays in memory.
 /bin/busybox mount -t devtmpfs dev /dev
-exec >/dev/hvc0 2>&1
+exec >/dev/console 2>&1
 b=/bin/busybox
 $b mount -t sysfs sys /sys
 while read -r m; do $b insmod "$m"; done < /modules
 $b mkdir /changes
-for d in /sys/block/vd*; do
-  [ "$($b cat "$d/serial")" = root ] && $b mount -t squashfs -o ro "/dev/${d##*/}" /new && found=1
+# A Mac names its disks; on Windows this is the first one, and Linux finds it a moment later.
+for i in $($b seq 500); do
+  for d in /sys/block/vd* /sys/block/sd*; do
+    case "$($b cat "$d/serial" 2>/dev/null)$($b readlink "$d/device")" in root*|*:0:0:0) $b mount -t squashfs -o ro "/dev/${d##*/}" /new 2>/dev/null && found=1 && break 2;; esac
+  done
+  $b usleep 10000
 done
 [ -n "$found" ] || { echo "cr8: FAILED the system's disk is missing"; $b sleep 1; $b poweroff -f; }
 $b mount -t tmpfs -o size=512m,mode=755 changes /changes

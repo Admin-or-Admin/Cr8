@@ -70,7 +70,7 @@ jobs:
           compression-level: 0 # it is packed already
 
   windows:
-    needs: version
+    needs: [version, machine-windows]
     env:
       VERSION: ${{ needs.version.outputs.version }}
     runs-on: windows-latest
@@ -101,11 +101,15 @@ jobs:
           cmake -S window -B windows/target/window
           cmake --build windows/target/window --config Release --parallel
           ctest --test-dir windows/target/window -C Release --output-on-failure
+      - uses: actions/download-artifact@v4
+        with:
+          name: machine-windows
+          path: windows/target/release/vm
       - name: Pack
         run: |
           name=cr8-$VERSION-windows-x86_64
           mkdir "$name"
-          cp -r windows/target/release/cr8.exe windows/target/release/window window/qt-license LICENSE TRADEMARK.md README.md "$name"
+          cp -r windows/target/release/cr8.exe windows/target/release/vm windows/target/release/window window/qt-license LICENSE TRADEMARK.md README.md "$name"
           # The window and Qt need Microsoft's C++ runtime, which not every Windows has.
           # Several versions can be installed. The newest one also works for programs made with an older one.
           runtime=$(ls -d "$(cygpath "$(vswhere -latest -property installationPath)")"/VC/Redist/MSVC/14.*/x64/Microsoft.VC*.CRT | sort -V | tail -1)
@@ -117,6 +121,24 @@ jobs:
           name: cr8-windows
           path: ${{ env.FILE }}
           compression-level: 0 # it is packed already
+
+  machine-windows: # the same for Windows Home
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: linux
+          shared-key: linux
+      - name: Build it with Cr8 itself
+        run: |
+          (cd linux && cargo build --release)
+          sudo linux/target/release/cr8 install --owner "$(id -u)"
+          CR8=linux/target/release/cr8 SYSTEM=windows macos/vm/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: machine-windows
+          path: windows/target/release/vm
 
   machine: # the Linux that runs the containers, with the engine from `linux`
     runs-on: ubuntu-24.04-arm

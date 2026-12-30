@@ -34,6 +34,8 @@ fn main() -> ExitCode {
     match args.first().map_or("", String::as_str) {
         // The engine starts this same program for these two.
         "__container" => ExitCode::from(engine::container_main(&args[1..])),
+        // The Linux machine on Windows uses this for the drives there.
+        "__share" => guest::share(&args[1..]).map_or_else(|e| { eprintln!("{e}"); ExitCode::FAILURE }, |()| ExitCode::SUCCESS),
         "__fetch" => ExitCode::from(engine::fetch_main()),
         _ => app::main(),
     }

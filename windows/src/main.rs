@@ -1,4 +1,5 @@
 //! Cr8 for Windows: runs Windows containers directly on the Windows kernel, no virtual machine.
+//! Windows Home cannot do that, so there it runs Linux containers in a small Linux machine, with the engine from `linux`.
 //! This folder has everything that is only for Windows. The files from `shared` are the same on every system.
 #![recursion_limit = "256"] // for one large json!
 #[path = "../../shared/app.rs"]
@@ -15,13 +16,19 @@ mod http;
 mod insight;
 #[path = "../../shared/install.rs"]
 mod install;
+#[path = "../../shared/lines.rs"]
+mod lines;
 #[path = "../../shared/mcp.rs"]
 mod mcp;
 #[path = "../../shared/service.rs"]
 mod service;
 
+#[path = "native.rs"]
 mod engine;
+mod machine;
 mod platform;
+#[path = "engine/mod.rs"]
+mod windows_engine;
 
 use app::*;
 use std::process::ExitCode;

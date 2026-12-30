@@ -1,6 +1,6 @@
 //! The small Linux machine that Cr8's own engine lives in on a Mac, because Linux containers need a Linux kernel.
 //! Everything it keeps is in one file, in the folder the user chose. What gets deleted inside is given back to the Mac.
-use crate::{Config, Res, http::*, install_dir};
+use crate::{Config, Res, http::*, install_dir, lines::*};
 use hyper::Method;
 use serde_json::Value;
 use std::{
@@ -13,7 +13,6 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, UdpSocket, UnixStream},
     sync::{mpsc, oneshot},
     task::AbortHandle,
@@ -102,7 +101,6 @@ pub const DISK: &str = "cr8.img";
 const TEMP: &str = "cr8-temp.img";
 /// Where the guest listens, see guest.rs.
 const API: u32 = 1;
-const PORTS: u32 = 2;
 
 /// (tcp or udp, address, number)
 type Port = (String, IpAddr, u16);
@@ -269,7 +267,7 @@ impl Machine {
         unsafe { cr8_vm_running(self.vm.0) != 0 }
     }
 
-    async fn connect(&self, port: u32) -> Res<UnixStream> {
+    pub async fn connect(&self, port: u32) -> Res<UnixStream> {
         let rx = {
             let (context, rx) = asking();
             // SAFETY: as above.
@@ -409,27 +407,7 @@ fn open(m: Weak<Machine>, (kind, ip, port): &Port) -> Res<AbortHandle> {
         return Ok(tokio::spawn(serve_udp(m, Arc::new(s), port)).abort_handle());
     }
     let l = listener(at)?;
-    let task = tokio::spawn(async move {
-        let mut open = tokio::task::JoinSet::new();
-        loop {
-            while open.try_join_next().is_some() {}
-            let Ok((visitor, from)) = l.accept().await else {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
-            };
-            let Some(m) = m.upgrade() else { return };
-            open.spawn(async move {
-                let Some(mut visitor) = crate::detour::lead(visitor, from, port).await else { return };
-                let _ = visitor.set_nodelay(true);
-                let Ok(mut io) = m.connect(PORTS).await else { return };
-                drop(m);
-                if io.write_all(format!("tcp {port}\n").as_bytes()).await.is_ok() {
-                    let _ = tokio::io::copy_bidirectional_with_sizes(&mut visitor, &mut io, 65536, 65536).await;
-                }
-            });
-        }
-    });
-    Ok(task.abort_handle())
+    Ok(tokio::spawn(serve_tcp(m, l, port)).abort_handle())
 }
 
 fn bind_udp(s: OwnedFd, at: SocketAddr) -> std::io::Result<UdpSocket> {
@@ -456,52 +434,6 @@ fn bind_udp(s: OwnedFd, at: SocketAddr) -> std::io::Result<UdpSocket> {
     UdpSocket::from_std(s)
 }
 
-/// Every visitor gets a line of its own into the machine, so that answers find their way back. A silent one ends after a minute.
-async fn serve_udp(m: Weak<Machine>, socket: Arc<UdpSocket>, port: u16) {
-    let mut visitors: HashMap<SocketAddr, mpsc::Sender<Vec<u8>>> = HashMap::new();
-    let mut lines = tokio::task::JoinSet::new();
-    let mut data = vec![0; 65536];
-    loop {
-        let Ok((n, from)) = socket.recv_from(&mut data).await else { continue };
-        while lines.try_join_next().is_some() {}
-        visitors.retain(|_, tx| !tx.is_closed());
-        let tx = visitors.entry(from).or_insert_with(|| {
-            let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
-            let (m, socket) = (m.clone(), socket.clone());
-            lines.spawn(async move {
-                let Some(m) = m.upgrade() else { return };
-                let Ok(mut io) = m.connect(PORTS).await else { return };
-                drop(m);
-                if io.write_all(format!("udp {port}\n").as_bytes()).await.is_err() {
-                    return;
-                }
-                let (mut back, mut into) = io.into_split();
-                let answers = async {
-                    while let Ok(n) = back.read_u16().await {
-                        let mut d = vec![0; n as usize];
-                        if back.read_exact(&mut d).await.is_err() {
-                            break;
-                        }
-                        let _ = socket.send_to(&d, from).await;
-                    }
-                };
-                let questions = async {
-                    while let Ok(Some(d)) = tokio::time::timeout(Duration::from_secs(60), rx.recv()).await {
-                        let mut line = (d.len() as u16).to_be_bytes().to_vec();
-                        line.extend(d);
-                        if into.write_all(&line).await.is_err() {
-                            break;
-                        }
-                    }
-                };
-                tokio::select! { () = answers => {}, () = questions => {} }
-            });
-            tx
-        });
-        let _ = tx.try_send(data[..n].to_vec());
-    }
-}
-
 /// Keeps the clock right, and takes back memory that containers no longer use.
 async fn keep(m: Weak<Machine>, full: u64) {
     let (mut target, mut calm) = (full, 0);
@@ -519,24 +451,6 @@ async fn keep(m: Weak<Machine>, full: u64) {
             // SAFETY: the machine lives as long as `m`.
             unsafe { cr8_vm_memory(m.vm.0, target) };
         }
-    }
-}
-
-/// Ports change when containers do.
-async fn follow(m: Weak<Machine>) {
-    loop {
-        let Some(now) = m.upgrade() else { return };
-        let events = async { checked(send(now.dial().await?, request(Method::GET, &format!("/events?filters={}", enc(r#"{"type":["container"]}"#)), empty())?).await?).await };
-        let events = tokio::time::timeout(Duration::from_secs(5), events).await;
-        drop(now);
-        if let Ok(Ok(events)) = events {
-            let mut body = events.into_body();
-            while let Some(Ok(_)) = http_body_util::BodyExt::frame(&mut body).await {
-                let Some(m) = m.upgrade() else { return };
-                let _ = tokio::time::timeout(Duration::from_secs(5), m.publish()).await;
-            }
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
@@ -577,18 +491,6 @@ async fn tell_changes(m: Weak<Machine>, mut changes: mpsc::UnboundedReceiver<Str
         let body = serde_json::json!(tell).to_string();
         let sent = async { checked(send(m.dial().await?, request(Method::POST, "/_vm/touched", full(body))?).await?).await };
         let _ = tokio::time::timeout(Duration::from_secs(10), sent).await;
-    }
-}
-
-async fn give_back(m: Weak<Machine>, mut wanted: mpsc::Receiver<()>) {
-    // Once an hour as well, for what containers delete themselves.
-    while !matches!(tokio::time::timeout(Duration::from_secs(3600), wanted.recv()).await, Ok(None)) {
-        tokio::time::sleep(Duration::from_secs(5)).await; // often more follows
-        while wanted.try_recv().is_ok() {}
-        let Some(m) = m.upgrade() else { return };
-        if let Err(e) = m.call(Method::POST, "/_vm/trim").await {
-            eprintln!("giving space back: {e}");
-        }
     }
 }
 
