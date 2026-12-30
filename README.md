@@ -82,6 +82,12 @@ Each has `--help`; [what they do not do](#command-line-limits) is listed below.
 | `cr8 settings` | on a Mac and Windows Home: how much containers may use, and on a Mac where things are kept |
 | `cr8 doctor 5432` | says what is using or blocking a port |
 
+When you run an image from the window, **Parameters** takes the same options as `cr8 run`, such as `-it --memory 512m`, and the button beside it
+explains them all. **Command** is what the container runs when it starts, instead of the image's own command.
+
+To see what is in a volume, open Volumes in the window and press the folder in its row. You can look at text files there, and save a copy of any file.
+Nothing can be changed there. When Cr8 controls another engine on a Mac, a large folder takes a while, because that engine hands out all of it.
+
 With Cr8's own engine, so not when it controls another one:
 
 - The window can change a container's ports, folders, variables and restarts: select it and press Change. The container
@@ -442,13 +448,13 @@ What we found, for anyone who builds something similar:
 
 | | Tests | Run |
 |---|---|---|
-| Linux engine with real containers: networks, volumes, builds, compose, hot reload, restarts, GitHub, snapshots | 347 checks | on every change to it |
+| Linux engine with real containers: networks, volumes, builds, compose, hot reload, restarts, GitHub, snapshots | 350 checks | on every change to it |
 | Rust code | 63 tests on Linux, 52 on Windows, 47 on macOS | on every change |
 | Windows engine with real containers: the command line, volumes, compose, hot reload | 34 checks | on every change to it |
 | The window, against sample data | 50 checks on each system, 53 on macOS | on every change to it |
 | Real images on Linux: nginx, Postgres, Redis, Python, Debian, hello-world | 16 checks | by hand |
 | The window against the real Windows engine | 20 checks | by hand |
-| The engine on a Mac: ports, shared folders, volumes, snapshots, builds, compose, sleep | 30 checks | by hand |
+| The engine on a Mac: ports, shared folders, volumes, snapshots, builds, compose, sleep | 33 checks | by hand |
 
 Not tested on Windows yet: recovery after a crash, interactive terminals and UDP traffic.
 Known there: `cr8 stats` always shows 0 for the network. On macOS, the automatic checks build the Linux machine but cannot start it.

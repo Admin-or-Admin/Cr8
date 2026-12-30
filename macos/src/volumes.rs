@@ -1,10 +1,11 @@
 //! Reaching volumes, which are inside the engine's virtual machine and so not in a folder we can open.
-use crate::{Res, http::*, service::Engine};
+use crate::{Res, cli::build::Reader, http::*, service::{Engine, MOST_FILES}};
 use http_body_util::{BodyExt, channel::Channel};
-use hyper::{Method, body::Incoming};
+use hyper::{Method, Response, body::Incoming};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    io::Read,
     process::Stdio,
     sync::Arc,
 };
@@ -47,6 +48,12 @@ impl Helper {
     async fn read(&self, inside: bool) -> Res<Incoming> {
         let path = format!("/containers/{}/archive?path=/{FOLDER}{}", self.id, if inside { "/." } else { "" });
         Ok(self.engine.call(Method::GET, &path, Value::Null).await?.into_body())
+    }
+
+    /// One file or folder of the volume as an archive, in which names start with its own.
+    async fn part(&self, parts: &[String]) -> Res<Response<Incoming>> {
+        let path: String = parts.iter().map(|p| format!("/{p}")).collect();
+        self.engine.call(Method::GET, &format!("/containers/{}/archive?path={}", self.id, enc(&format!("/{FOLDER}{path}"))), Value::Null).await
     }
 
     async fn write(&self, to: &str, tar: Body) -> Res<()> {
@@ -153,6 +160,89 @@ pub async fn export_volume(engine: &Arc<Engine>, name: &str) -> Res<Body> {
     Ok(body.boxed_unsync())
 }
 
+/// What is in one folder of a volume. The engine only hands out a folder with everything below it, so large ones take a while.
+pub async fn list_files(engine: &Arc<Engine>, name: &str, parts: &[String]) -> Res<Value> {
+    let helper = Helper::new(engine, name).await?;
+    let work = async {
+        let from = Reader::new(helper.part(parts).await?);
+        tokio::task::spawn_blocking(move || list_archive(from)).await?
+    };
+    let result = work.await;
+    helper.remove().await;
+    result
+}
+
+fn list_archive(from: impl Read) -> Res<Value> {
+    let (mut files, mut more) = (vec![], false);
+    for (n, entry) in tar::Archive::new(from).entries()?.enumerate() {
+        let entry = entry?;
+        let (path, head) = (entry.path()?, entry.header());
+        let kind = head.entry_type();
+        if n == 0 {
+            if !kind.is_dir() {
+                return Err("this is not a folder".into());
+            }
+            continue;
+        }
+        if path.components().count() != 2 {
+            continue;
+        }
+        if files.len() == MOST_FILES {
+            more = true;
+            break;
+        }
+        files.push(json!({
+            "Name": path.file_name().map(|n| n.to_string_lossy()),
+            // Another name of a file that came before says nothing about its size.
+            "Size": if kind.is_hard_link() { None } else { Some(entry.size()) },
+            "Kind": if kind.is_symlink() { "link" } else if kind.is_dir() { "folder" } else if kind.is_file() || kind.is_hard_link() { "file" } else { "other" },
+            "Changed": head.mtime().ok(),
+            "Link": if kind.is_symlink() { entry.link_name()?.map(|l| l.to_string_lossy().into_owned()) } else { None },
+        }));
+    }
+    Ok(json!({ "Files": files, "More": more }))
+}
+
+/// One file of a volume, or only its first bytes.
+pub async fn read_file(engine: &Arc<Engine>, name: &str, parts: &[String], most: u64) -> Res<Body> {
+    let helper = Helper::new(engine, name).await?;
+    let from = match helper.part(parts).await {
+        Ok(answer) => Reader::new(answer),
+        Err(e) => {
+            helper.remove().await;
+            return Err(e);
+        }
+    };
+    let (mut tx, body) = Channel::<_, crate::Error>::new(4);
+    let (found, is_file) = tokio::sync::oneshot::channel();
+    let here = tokio::runtime::Handle::current();
+    tokio::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut archive = tar::Archive::new(from);
+            let first = archive.entries().ok().and_then(|mut e| e.next()).and_then(Result::ok).filter(|e| e.header().entry_type().is_file());
+            let _ = found.send(first.is_some());
+            let Some(file) = first else { return };
+            let mut file = file.take(most);
+            loop {
+                let mut buf = vec![0; 65536];
+                match file.read(&mut buf) {
+                    Ok(0) => return,
+                    Ok(n) => {
+                        buf.truncate(n);
+                        if here.block_on(tx.send_data(buf.into())).is_err() {
+                            return;
+                        }
+                    }
+                    Err(_) => return tx.abort("the file could not be read to its end".into()),
+                }
+            }
+        })
+        .await;
+        helper.remove().await;
+    });
+    if is_file.await.unwrap_or(false) { Ok(body.boxed_unsync()) } else { Err("this is not a file".into()) }
+}
+
 /// Unpacks a .tar.gz into a new, empty volume.
 pub async fn import_volume(engine: &Arc<Engine>, name: &str, mut file: Incoming) -> Res<()> {
     let helper = Helper::new(engine, name).await?;
@@ -228,6 +318,27 @@ fn root_entry(block: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_one_folder_of_an_archive() {
+        let mut t = tar::Builder::new(vec![]);
+        for (name, kind, text) in [("d/", tar::EntryType::Directory, ""), ("d/a", tar::EntryType::Regular, "hi"), ("d/sub/", tar::EntryType::Directory, ""), ("d/sub/deep", tar::EntryType::Regular, "no"), ("d/l", tar::EntryType::Symlink, "")] {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(kind);
+            h.set_size(text.len() as u64);
+            h.set_mtime(7);
+            if kind.is_symlink() {
+                h.set_link_name("/etc/passwd").unwrap();
+            }
+            t.append_data(&mut h, name, text.as_bytes()).unwrap();
+        }
+        let raw = t.into_inner().unwrap();
+        let list = list_archive(&raw[..]).unwrap();
+        let of = |k: &str| list["Files"].as_array().unwrap().iter().map(|f| f[k].clone()).collect::<Vec<_>>();
+        assert_eq!((of("Name"), of("Kind")), (vec![json!("a"), json!("sub"), json!("l")], vec![json!("file"), json!("folder"), json!("link")]));
+        assert_eq!((&list["Files"][0]["Size"], &list["Files"][0]["Changed"], &list["Files"][2]["Link"], &list["More"]), (&json!(2), &json!(7), &json!("/etc/passwd"), &json!(false)));
+        assert!(list_archive(&raw[512..]).is_err(), "a file is not a folder");
+    }
 
     #[test]
     fn top_folder_of_an_archive() {

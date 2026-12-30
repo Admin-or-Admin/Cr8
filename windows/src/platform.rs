@@ -46,6 +46,7 @@ pub fn default_install_dir() -> PathBuf {
 pub fn default_data() -> PathBuf {
     r"C:\ProgramData\Cr8".into()
 }
+pub use crate::windows_engine::layer::{file_inside, folder_inside};
 pub fn hide_window(cmd: &mut tokio::process::Command) {
     cmd.creation_flags(CREATE_NO_WINDOW);
 }

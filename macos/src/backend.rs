@@ -1,6 +1,6 @@
 //! Our own engine, which lives in a small Linux machine because macOS has no containers of its own.
 //! Or an engine that already runs does the work, when the user chose that.
-use crate::{Config, Res, http::*, machine::{self, Machine}, platform, service::Engine, settings, volumes};
+use crate::{Config, Res, http::*, machine::{self, Machine}, platform, service::{Engine, path_parts}, settings, volumes};
 use http_body_util::{BodyExt, Limited};
 use hyper::{Method, Request, Response, StatusCode, Uri, body::Incoming, header};
 use serde_json::{Value, json};
@@ -239,6 +239,19 @@ impl Engine {
         let name = query(uri, "name");
         self.local_volume(&name, false).await?;
         Ok(Response::new(volumes::export_volume(self, &name).await?))
+    }
+
+    pub async fn volume_files(self: &Arc<Self>, uri: &Uri) -> Res<Value> {
+        let name = query(uri, "name");
+        self.local_volume(&name, false).await?;
+        volumes::list_files(self, &name, &path_parts(&query(uri, "path"))?).await
+    }
+
+    pub async fn volume_file(self: &Arc<Self>, uri: &Uri) -> Res<Response<Body>> {
+        let name = query(uri, "name");
+        self.local_volume(&name, false).await?;
+        let most = query(uri, "limit").parse().unwrap_or(u64::MAX);
+        Ok(Response::new(volumes::read_file(self, &name, &path_parts(&query(uri, "path"))?, most).await?))
     }
 
     pub async fn volume_import(self: &Arc<Self>, req: Request<Incoming>) -> Res<()> {

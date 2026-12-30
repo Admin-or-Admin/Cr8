@@ -69,6 +69,7 @@ public:
     }
 
     void go(Page p) {
+        if (p == Volumes && page == Volumes) closeFiles();
         page = p;
         nav[p]->setChecked(true);
         if (pages->currentIndex() != Offline) pages->setCurrentIndex(p);
@@ -84,7 +85,8 @@ public:
         showDetails(true);
     }
 
-    List *containers, *images, *volumes, *junk, *repos;
+    List *containers, *images, *volumes, *files, *junk, *repos;
+    QPlainTextEdit *preview;
     QPlainTextEdit *log;
     QWidget *startup, *settings;
     QPushButton *prefs = nullptr;
@@ -93,6 +95,7 @@ public:
     // The same for what takes long: gives it an input, hears every line at once, and returns how to stop it.
     using Line = std::function<void(const QString &)>;
     std::function<std::function<void()>(const QStringList &, const QByteArray &, Line, Ran)> streamer = [this](const QStringList &args, const QByteArray &input, Line line, Ran done) { return stream(args, input, line, done); };
+    std::function<QString(const QString &, const QString &, const QString &)> pickFile = [this](const QString &title, const QString &name, const QString &kinds) { return QFileDialog::getSaveFileName(this, title, QDir::home().filePath(name), kinds); };
     std::function<QString()> pickFolder = [this] { return QFileDialog::getExistingDirectory(this, "Choose the folder that your repositories go into", QDir::homePath()); };
 
 protected:
@@ -154,7 +157,7 @@ private:
     Toast *toast;
     QStackedWidget *pages, *views, *shelves[6]; // each page shows its list, or a word about why it is empty
     Empty *offline, *noMatch, *gitLink, *gitWait;
-    Button *nav[6], *gitToken, *gitCancel, *gitFolder, *segments[3], *cleanButton, *newest, *detailStart, *detailStop;
+    Button *nav[6], *gitToken, *gitCancel, *gitFolder, *segments[3], *allButton, *cleanButton, *newest, *detailStart, *detailStop;
     QLabel *subtitle[6], *engine, *detailName, *detailState, *found;
     QLineEdit *filters[6] = {}, *finder;
     QWidget *details, *bulk, *logTools, *gitTools;
@@ -183,6 +186,14 @@ private:
     bool reposAsked = false;
     QJsonArray imageList, volumeList, repoList, snapshotList;
     bool snapshots = false;
+    QStackedWidget *volumeViews, *fileShelf; // the list of volumes, or the files in one
+    Empty *noFiles;
+    QLabel *filesTitle, *filesAbout, *filesPath, *previewName, *previewAbout;
+    QLineEdit *fileFilter;
+    Button *filesUp;
+    QWidget *previewPanel;
+    QString browsed, folder;              // the open volume and the folder in it, like "a/b"
+    int filesAsked = 0, previewAsked = 0; // answers to earlier questions do not count
     QString shown, os = "linux";
     bool ownEngine = false; // not Docker's, so it can do more
     QWidget *ages;
@@ -255,14 +266,17 @@ private:
     void good(const QString &text) { toast->say(text, Tone::Good, 4000); }
     void warn(const QString &text) { toast->say(text, Tone::Bad, 0); }
 
-    bool sure(const QString &title, const QString &text, const QString &button) {
-        QMessageBox box(QMessageBox::Warning, "Cr8", title, QMessageBox::Cancel, this);
-        box.setTextFormat(Qt::PlainText);
-        box.setInformativeText(text);
-        auto *yes = box.addButton(button, QMessageBox::DestructiveRole);
-        box.setDefaultButton(QMessageBox::Cancel);
-        box.exec();
-        return box.clickedButton() == yes;
+    // `over` is the dialog that asks, if it is not the window itself.
+    bool sure(const QString &title, const QString &text, const QString &button, QWidget *over = nullptr) {
+        const QPointer box(new QMessageBox(QMessageBox::Warning, "Cr8", title, QMessageBox::Cancel, over ? over : this)); // goes away with that dialog
+        box->setTextFormat(Qt::PlainText);
+        box->setInformativeText(text);
+        auto *yes = box->addButton(button, QMessageBox::DestructiveRole);
+        box->setDefaultButton(QMessageBox::Cancel);
+        box->exec();
+        const bool is = box && box->clickedButton() == yes;
+        delete box;
+        return is;
     }
 
     // ---- live updates ----
@@ -490,9 +504,12 @@ private:
         const auto key = [this](const QKeySequence &k, auto run) { connect(new QShortcut(k, this), &QShortcut::activated, this, run); };
         for (int i = 0; i < Offline; i++) key(QKeySequence(Qt::CTRL | Qt::Key(Qt::Key_1 + i)), [=, this] { go(Page(i)); });
         key(QKeySequence::New, [this] { runDialog(); });
-        key(QKeySequence::Refresh, [this] { refresh(); });
+        key(QKeySequence::Refresh, [this] {
+            refresh();
+            if (page == Volumes && !browsed.isEmpty()) openFolder(folder);
+        });
         key(QKeySequence::Find, [this] {
-            auto *f = page == Containers && details->isVisible() && view == Log && details->isAncestorOf(QApplication::focusWidget()) ? finder : filters[page];
+            auto *f = page == Volumes && !browsed.isEmpty() ? fileFilter : page == Containers && details->isVisible() && view == Log && details->isAncestorOf(QApplication::focusWidget()) ? finder : filters[page];
             if (!f) return;
             f->setFocus(Qt::ShortcutFocusReason);
             f->selectAll();
@@ -1558,18 +1575,24 @@ private:
             if (ok && !to.isEmpty() && to != from) act({{"POST", "/_cr8/volumes/rename?from=" + enc(from) + "&to=" + enc(to), {}}}, "Renamed to " + to);
         };
         const auto picked = [this] { return volumes->selectedItems().isEmpty() ? QString() : volumes->selectedItems().first()->text(0); };
+        auto *look = action(volumes, "folder", "Browse files", [=, this] { if (!picked().isEmpty()) browseVolume(picked()); });
+        connect(volumes, &QTreeWidget::itemDoubleClicked, look, &QAction::trigger);
         action(volumes, "camera", "Save a snapshot", [=, this] { if (!picked().isEmpty()) snap(picked()); });
         action(volumes, "back", "Snapshots…", [=, this] { if (!picked().isEmpty()) snapshotDialog(picked()); });
         action(volumes, "save", "Back up…", [=, this] { if (!picked().isEmpty()) backUp(picked()); });
         action(volumes, "rename", "Rename…", [=] { if (!picked().isEmpty()) rename(picked()); });
         volumes->hit = [=, this](Row *row, const QString &what) {
-            if (what == "save") backUp(row->id());
+            if (what == "folder") browseVolume(row->id());
+            else if (what == "save") backUp(row->id());
             else if (what == "rename") rename(row->id());
             else if (what == "camera") snap(row->id());
             else if (what == "back") snapshotDialog(row->id());
         };
         auto *top = header(Volumes, "Volumes", {search(Volumes, "Find a volume")});
-        return stack({top, shelve(Volumes, volumes, new Empty("volume", "No volumes yet", "Volumes keep data when a container is deleted. They show up here once a container uses one."))});
+        volumeViews = new QStackedWidget;
+        volumeViews->addWidget(stack({top, shelve(Volumes, volumes, new Empty("volume", "No volumes yet", "Volumes keep data when a container is deleted. They show up here once a container uses one."))}));
+        volumeViews->addWidget(filesPage());
+        return volumeViews;
     }
 
     void showVolumes() {
@@ -1594,6 +1617,7 @@ private:
             buttons << "save|Back up";
             if (snapshots && !saved.isEmpty()) buttons << "back|Go back to a snapshot";
             if (snapshots) buttons << "camera|Save a snapshot";
+            buttons << "folder|Browse files";
             row->setData(2, List::Buttons, buttons);
             return row;
         });
@@ -1601,6 +1625,236 @@ private:
         subtitle[Volumes]->setText(volumeList.isEmpty() ? " " : plural(volumeList.size(), "volume"));
         shelves[Volumes]->setCurrentIndex(volumeList.isEmpty());
         applyFilter();
+        // Someone may have deleted or renamed the one that is open.
+        if (!browsed.isEmpty() && std::none_of(volumeList.begin(), volumeList.end(), [this](const auto &v) { return v.toObject()["Name"] == browsed; })) closeFiles();
+    }
+
+    // ---- files in a volume ----
+
+    // Folders stay on top, whichever way the list is sorted.
+    struct FileRow : Row {
+        using Row::Row;
+        bool isFolder() const { return data(0, List::Glyph) == "folder"; }
+        bool operator<(const QTreeWidgetItem &other) const override {
+            const auto &o = static_cast<const FileRow &>(other);
+            if (isFolder() == o.isFolder()) return Row::operator<(other);
+            return isFolder() == (!treeWidget() || treeWidget()->header()->sortIndicatorOrder() == Qt::AscendingOrder);
+        }
+    };
+
+    QWidget *filesPage() {
+        auto *top = new QWidget;
+        auto *l = new QHBoxLayout(top);
+        l->setContentsMargins(14, 16, 20, 8);
+        l->setSpacing(8);
+        auto *leave = new Button(Button::Ghost, "back", {}, "All volumes");
+        connect(leave, &QPushButton::clicked, this, [this] { closeFiles(); });
+        l->addWidget(leave);
+        auto *words = new QVBoxLayout;
+        words->setSpacing(2);
+        words->addWidget(filesTitle = label(" ", 1.6, QFont::DemiBold));
+        words->addWidget(filesAbout = label(" ", 1, QFont::Normal, true));
+        for (auto *w : {filesTitle, filesAbout}) w->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred); // names can be long
+        l->addLayout(words, 1);
+        fileFilter = new QLineEdit;
+        fileFilter->setPlaceholderText("Find in this folder");
+        fileFilter->setClearButtonEnabled(true);
+        fileFilter->addAction(lineIcon("search"), QLineEdit::LeadingPosition);
+        fileFilter->setFixedWidth(220);
+        fileFilter->setToolTip(keyName(QKeySequence::Find));
+        connect(fileFilter, &QLineEdit::textChanged, this, [this] { filterFiles(); });
+        l->addWidget(fileFilter);
+        auto *again = new Button(Button::Plain, "restart", {}, "Read it again");
+        connect(again, &QPushButton::clicked, this, [this] { openFolder(folder); });
+        l->addWidget(again);
+
+        auto *where = new QWidget;
+        auto *line = new QHBoxLayout(where);
+        line->setContentsMargins(14, 0, 20, 8);
+        line->addWidget(filesUp = new Button(Button::Ghost, "folder", "Up", "The folder above this one"));
+        connect(filesUp, &QPushButton::clicked, this, [this] { folderUp(); });
+        line->addWidget(filesPath = label(" ", 1, QFont::Normal, true), 1);
+        filesPath->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+
+        files = new List({"Name", "Changed", "Size", ""});
+        files->setObjectName("files");
+        files->widths({150, 100, 90});
+        files->numbers({2});
+        files->setSelectionMode(QAbstractItemView::SingleSelection);
+        const auto enter = [this](QTreeWidgetItem *i) { if (i && static_cast<FileRow *>(i)->isFolder()) openFolder(inFolder(i->text(0))); };
+        const auto picked = [this] { return files->selectedItems().value(0); };
+        auto *open = action(files, "folder", "Open", [=] { enter(picked()); });
+        open->setShortcuts({Qt::Key_Return, Qt::Key_Enter});
+        auto *up = action(files, "back", "Up", [this] { folderUp(); });
+        up->setShortcut(Qt::Key_Backspace);
+        auto *save = action(files, "save", "Save a copy…", [=, this] { if (picked()) saveFile(inFolder(picked()->text(0))); });
+        for (auto *a : {open, up}) a->setShortcutContext(Qt::WidgetShortcut);
+        open->setEnabled(false);
+        save->setEnabled(false);
+        connect(files, &QTreeWidget::itemDoubleClicked, this, enter);
+        connect(files, &QTreeWidget::itemSelectionChanged, this, [=, this] {
+            auto *i = static_cast<FileRow *>(picked());
+            const bool file = i && i->data(0, List::Glyph) == "file";
+            open->setEnabled(i && i->isFolder());
+            save->setEnabled(file);
+            if (file) showFile(i);
+            else hideFile();
+        });
+        files->hit = [=, this](Row *row, const QString &what) {
+            if (what == "right") enter(row);
+            else if (what == "save") saveFile(inFolder(row->text(0)));
+        };
+
+        previewPanel = new QWidget;
+        auto *all = new QVBoxLayout(previewPanel);
+        all->setContentsMargins(0, 0, 0, 0);
+        all->setSpacing(0);
+        auto *head = new QHBoxLayout;
+        head->setContentsMargins(20, 8, 14, 6);
+        head->setSpacing(10);
+        head->addWidget(previewName = label({}, 1.15, QFont::DemiBold), 1);
+        previewName->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        head->addWidget(previewAbout = label({}, 0.92, QFont::Normal, true));
+        head->addWidget(bound(save, Button::Plain, "save", "Save a copy"));
+        auto *close = new Button(Button::Ghost, "close", {}, "Close");
+        connect(close, &QPushButton::clicked, files, &QTreeWidget::clearSelection);
+        head->addWidget(close);
+        all->addLayout(head);
+        preview = new QPlainTextEdit;
+        preview->setReadOnly(true);
+        preview->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+        preview->setFrameShape(QFrame::NoFrame);
+        preview->setLineWrapMode(QPlainTextEdit::NoWrap);
+        preview->document()->setDocumentMargin(14);
+        all->addWidget(preview, 1);
+        previewPanel->hide();
+
+        fileShelf = new QStackedWidget;
+        fileShelf->addWidget(files);
+        fileShelf->addWidget(noFiles = new Empty("folder", {}, {}));
+        auto *both = new QSplitter(Qt::Vertical);
+        both->setHandleWidth(7);
+        both->addWidget(fileShelf);
+        both->addWidget(previewPanel);
+        both->setSizes({360, 320});
+        both->setChildrenCollapsible(false);
+        return stack({top, where, both});
+    }
+
+    QString inFolder(const QString &name) const { return folder.isEmpty() ? name : folder + '/' + name; }
+    QString filePath(const QString &what, const QString &path) const { return "/_cr8/volumes/" + what + "?name=" + enc(browsed) + "&path=" + enc(path); }
+
+    void browseVolume(const QString &name) {
+        browsed = name;
+        filesTitle->setText(name);
+        volumeViews->setCurrentIndex(1);
+        openFolder({});
+    }
+
+    void closeFiles() {
+        filesAsked++;
+        browsed.clear();
+        hideFile();
+        files->clear();
+        volumeViews->setCurrentIndex(0);
+    }
+
+    void folderUp() { if (!folder.isEmpty()) openFolder(folder.contains('/') ? folder.section('/', 0, -2) : QString()); }
+
+    void openFolder(const QString &path) {
+        const int asked = ++filesAsked;
+        folder = path;
+        hideFile();
+        files->clear();
+        fileFilter->clear();
+        filesUp->setEnabled(!path.isEmpty());
+        const QString full = '/' + path;
+        filesPath->setText(full.size() > 80 ? "…" + full.right(79) : full);
+        filesAbout->setText("Reading");
+        say("Reading the folder", "In a large volume of another engine this can take a while.");
+        get(filePath("files", path), [=, this](const QJsonDocument &d) { if (asked == filesAsked) showFiles(d); }, [=, this](const QString &e, int code) {
+            if (asked != filesAsked) return;
+            filesAbout->setText(" ");
+            say("This folder cannot be shown", code == 404 ? "The engine that runs is older than this window and cannot show files yet. Update or restart Cr8." : e);
+        });
+    }
+
+    void say(const QString &title, const QString &text) {
+        noFiles->title->setText(title);
+        noFiles->text->setText(text);
+        fileShelf->setCurrentIndex(1);
+    }
+
+    void showFiles(const QJsonDocument &d) {
+        QList<QTreeWidgetItem *> rows;
+        for (const QJsonValue v : d["Files"].toArray()) {
+            const QString kind = v["Kind"].toString();
+            auto *row = new FileRow;
+            row->setText(0, v["Name"].toString());
+            List::height(row, 44);
+            row->setData(0, List::Glyph, kind == "folder" ? "folder" : kind == "file" ? "file" : kind == "link" ? "right" : "settings");
+            row->setData(0, List::Pill, int(kind == "folder" ? Tone::Accent : Tone::Plain));
+            if (kind == "link") row->setData(0, List::Sub, "Link to " + v["Link"].toString());
+            if (kind == "other") row->setData(0, List::Sub, "A socket, pipe or device");
+            if (v["Changed"].isDouble()) row->number(1, ago(qMax(0LL, QDateTime::currentSecsSinceEpoch() - v["Changed"].toInteger())), v["Changed"].toDouble());
+            if (kind == "file" && v["Size"].isDouble()) row->number(2, fileSize(v["Size"].toDouble()), v["Size"].toDouble());
+            row->setTextAlignment(2, Qt::AlignRight | Qt::AlignVCenter);
+            if (kind == "folder") row->setData(3, List::Buttons, QStringList{"right|Open"});
+            if (kind == "file") row->setData(3, List::Buttons, QStringList{"save|Save a copy"});
+            rows << row;
+        }
+        files->addTopLevelItems(rows);
+        files->scrollToTop();
+        filesAbout->setText(d["More"].toBool() ? "More than " + plural(rows.size(), "item") + ", and not all are shown" : plural(rows.size(), "item"));
+        filterFiles();
+        if (rows.isEmpty()) say("Nothing in here", folder.isEmpty() ? "This volume is empty." : "This folder is empty.");
+        else if (page == Volumes) files->setFocus();
+    }
+
+    void filterFiles() {
+        const QString want = fileFilter->text().trimmed();
+        int visible = 0;
+        for (int i = 0; i < files->topLevelItemCount(); i++) {
+            const bool hide = !files->topLevelItem(i)->text(0).contains(want, Qt::CaseInsensitive);
+            files->topLevelItem(i)->setHidden(hide);
+            visible += !hide;
+        }
+        if (!files->topLevelItemCount()) return;
+        if (visible) fileShelf->setCurrentIndex(0);
+        else say("No file matches", "Nothing in this folder is called " + want + ".");
+    }
+
+    void hideFile() {
+        previewAsked++;
+        previewPanel->hide();
+        preview->clear();
+    }
+
+    void showFile(Row *row) {
+        constexpr int most = 256 << 10;
+        const int asked = ++previewAsked;
+        const QString name = row->text(0);
+        previewName->setText(name);
+        previewAbout->setText(row->text(2));
+        preview->setPlainText("Reading");
+        previewPanel->show();
+        // One byte more than is shown tells whether there is more.
+        auto *r = send("GET", filePath("file", inFolder(name)) + "&limit=" + QString::number(most + 1));
+        connect(r, &QNetworkReply::finished, this, [=, this] {
+            if (asked != previewAsked) return;
+            const QByteArray data = r->readAll();
+            if (r->error() != QNetworkReply::NoError) return preview->setPlainText(errorOf(r, data));
+            if (data.isEmpty()) return preview->setPlainText("This file is empty.");
+            if (data.contains('\0')) return preview->setPlainText("This is not a text file. Save a copy to open it with another program.");
+            if (data.size() > most) previewAbout->setText("The first 256 KB of " + previewAbout->text());
+            preview->setPlainText(QString::fromUtf8(data.left(most)));
+        });
+    }
+
+    void saveFile(const QString &path) {
+        const QString name = path.section('/', -1);
+        const QString to = pickFile("Save a copy of " + name, name, {});
+        if (!to.isEmpty()) download(filePath("file", path), to, "Saving " + name, "The copy failed: ");
     }
 
     // Newest first.
@@ -1669,23 +1923,27 @@ private:
     }
 
     void backUp(const QString &name) {
-        const QString path = QFileDialog::getSaveFileName(this, "Back up " + name, QDir::home().filePath(name + ".tar.gz"), "Archives (*.tar.gz)");
+        const QString path = pickFile("Back up " + name, name + ".tar.gz", "Archives (*.tar.gz)");
         if (path.isEmpty()) return;
-        // QSaveFile only puts the file in place when all of it was written, so half a backup never looks like a whole one.
+        download("/_cr8/volumes/export?name=" + enc(name), path, "Backing up " + name, "The backup failed: ");
+    }
+
+    void download(const QString &from, const QString &path, const QString &doing, const QString &failed) {
+        // QSaveFile only puts the file in place when all of it was written, so half a file never looks like a whole one.
         auto file = std::make_shared<QSaveFile>(path);
         if (!file->open(QIODevice::WriteOnly)) return warn(path + ": " + file->errorString());
-        auto *r = send("GET", "/_cr8/volumes/export?name=" + enc(name));
+        auto *r = send("GET", from);
         auto refused = std::make_shared<QByteArray>();
         connect(r, &QNetworkReply::readyRead, this, [=, this] {
             const QByteArray data = r->readAll();
             if (r->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() != 200) *refused += data;
             else if (file->write(data) != data.size()) return r->abort();
-            toast->say(QString("Backing up %1, %2 so far").arg(name, sizeText(file->pos())), Tone::Plain, 0);
+            toast->say(QString("%1, %2 so far").arg(doing, sizeText(file->pos())), Tone::Plain, 0);
         });
         connect(r, &QNetworkReply::finished, this, [=, this] {
-            if (file->error() != QFileDevice::NoError) return warn("The backup failed: " + file->errorString());
-            if (r->error() != QNetworkReply::NoError) return warn("The backup failed: " + errorOf(r, *refused));
-            if (!file->commit()) return warn("The backup failed: " + file->errorString());
+            if (file->error() != QFileDevice::NoError) return warn(failed + file->errorString());
+            if (r->error() != QNetworkReply::NoError) return warn(failed + errorOf(r, *refused));
+            if (!file->commit()) return warn(failed + file->errorString());
             good("Saved " + path);
         });
     }
@@ -1700,6 +1958,8 @@ private:
         junk->setSelectionMode(QAbstractItemView::NoSelection);
         cleanButton = new Button(Button::Danger, "trash", "Delete");
         connect(cleanButton, &QPushButton::clicked, this, [this] { clean(); });
+        allButton = new Button(Button::Plain, {}, "Select all");
+        connect(allButton, &QPushButton::clicked, this, [this] { tickAll(); });
         connect(junk, &QTreeWidget::itemChanged, this, [this] { countJunk(); });
         shares = new ShareBar;
         auto *bar = new QWidget;
@@ -1720,7 +1980,7 @@ private:
         old->addStretch();
         l->addWidget(ages);
         auto *list = stack({bar, junk});
-        auto *top = header(Clean, "Free up space", {cleanButton});
+        auto *top = header(Clean, "Free up space", {allButton, cleanButton});
         auto *page = stack({top, shelve(Clean, list, new Empty("check", "Nothing to delete", "Everything stored here is in use."))});
         shelves[Clean]->addWidget(new Empty("clean", "Adding up sizes", "This can take a moment."));
         shelves[Clean]->setCurrentIndex(2);
@@ -1746,10 +2006,23 @@ private:
         }
     }
 
+    // Ticks everything, or nothing once everything is ticked.
+    void tickAll() {
+        const auto to = pickedJunk().size() == junk->topLevelItemCount() ? Qt::Unchecked : Qt::Checked;
+        {
+            const QSignalBlocker quiet(junk); // count once, not for every row
+            for (int i = 0; i < junk->topLevelItemCount(); i++) junk->topLevelItem(i)->setCheckState(0, to);
+        }
+        countJunk();
+    }
+
     void countJunk() {
         const auto picked = pickedJunk();
         double bytes = 0;
         for (const QJsonValue j : picked) bytes += j["size"].toDouble();
+        allButton->setVisible(junk->topLevelItemCount());
+        allButton->setText(picked.size() == junk->topLevelItemCount() ? "Select none" : "Select all");
+        allButton->updateGeometry();
         cleanButton->setVisible(junk->topLevelItemCount());
         cleanButton->setEnabled(!picked.isEmpty());
         cleanButton->setText(picked.isEmpty() ? "Nothing ticked" : QString("Delete %1, %2").arg(plural(picked.size(), "item"), sizeText(bytes)));
@@ -2341,26 +2614,72 @@ private:
             title("Image", {}, all, image);
             title("Name", {}, all, name);
         }
-        title("Ports", {}, all, ports);
-        all->addWidget(open);
-        auto *more = new QWidget;
-        auto *extra = new QVBoxLayout(more);
-        extra->setContentsMargins(0, 0, 0, 0);
-        extra->setSpacing(6);
-        title("Environment", {}, extra, env);
-        title("Folders and volumes", "What the container saves there stays when it is deleted. End the right side with :ro if it may only read.", extra, binds);
-        extra->addWidget(mine);
-        title("Restart it", {}, extra, restart);
-        extra->addWidget(sick);
+        // The tabs are as tall as the tallest, so that nothing jumps when changing between them.
+        auto *tabs = new QWidget;
+        auto *heads = new QHBoxLayout(tabs);
+        heads->setContentsMargins(0, 0, 0, 0);
+        heads->setSpacing(4);
+        auto *pages = new QStackedWidget;
+        enum Tab { General, Network, Environment, Volumes };
+        const auto tab = [&](const QString &text) {
+            auto *b = new Button(Button::Segment, {}, text);
+            auto *page = new QWidget;
+            auto *l = new QVBoxLayout(page);
+            l->setContentsMargins(0, 0, 0, 0);
+            l->setSpacing(6);
+            const int n = pages->addWidget(page);
+            connect(b, &QPushButton::toggled, pages, [=](bool on) { if (on) pages->setCurrentIndex(n); });
+            heads->addWidget(b);
+            return std::pair(b, l);
+        };
+        const auto [generalTab, general] = tab("General");
+        const auto [networkTab, network] = tab("Network");
+        const auto [environmentTab, environment] = tab("Environment");
+        const auto [volumesTab, volume] = tab("Volumes");
+        heads->addStretch();
+        const QList<QPushButton *> tabButtons{generalTab, networkTab, environmentTab, volumesTab};
+        const auto show = [=](Tab t) { tabButtons[t]->setChecked(true); };
+        all->addSpacing(12);
+        all->addWidget(tabs);
+        all->addWidget(pages);
+
+        auto *options = new QLineEdit, *command = new QLineEdit;
+        options->setObjectName("options"), command->setObjectName("command");
+        if (change) {
+            options->setParent(form), command->setParent(form);
+            options->hide(), command->hide();
+        } else {
+            options->setPlaceholderText("Optional, like -it --memory 512m");
+            command->setPlaceholderText(win ? "Optional, like cmd /c dir" : "Optional, like sh -c \"echo hello && sleep 60\"");
+            title("Command", "Runs when the container starts, instead of the image's own command.", general, command);
+            title("Parameters", "The same options as for cr8 run. They are added to what the other fields say.", general, options);
+            auto *help = new Button(Button::Ghost, "help", {}, "Show all parameters");
+            help->setObjectName("help");
+            connect(help, &QPushButton::clicked, d, [=, this] { optionsDialog(d); });
+            auto *line = new QHBoxLayout;
+            general->removeWidget(options);
+            line->addWidget(options, 1);
+            line->addWidget(help);
+            general->addLayout(line);
+        }
+        title("Restart it", {}, general, restart);
+        general->addWidget(sick);
+        title("Ports", {}, network, ports);
+        network->addWidget(open);
+        title("Variables", {}, environment, env);
+        title("Folders and volumes", "What the container saves there stays when it is deleted. End the right side with :ro if it may only read.", volume, binds);
+        volume->addWidget(mine);
+        for (auto *l : {general, network, environment, volume}) l->addStretch();
         mine->setVisible(ownEngine && !win);
         sick->setVisible(ownEngine);
-        if (!change) more->hide();
-        auto *toggle = new Button(Button::Ghost, "right", "Environment, folders and restarts");
-        connect(toggle, &QPushButton::clicked, d, [=] { more->show(), toggle->hide(); });
-        all->addSpacing(6);
-        all->addWidget(toggle, 0, Qt::AlignLeft);
-        all->addWidget(more);
-        if (change) toggle->hide();
+        // How much is filled in, also while another tab is open.
+        for (const auto &[rows, button] : {std::pair(ports, networkTab), std::pair(env, environmentTab), std::pair(binds, volumesTab)}) {
+            rows->changed = [rows = rows, button = button, name = button->text()] {
+                const auto n = rows->values().size();
+                button->setText(n ? QString("%1 (%2)").arg(name).arg(n) : name);
+            };
+        }
+        show(change ? Network : General);
         ports->setObjectName("ports");
         env->setObjectName("env");
         for (const auto &[rows, list] : {std::pair(ports, now.ports), std::pair(env, now.env), std::pair(binds, now.folders)}) {
@@ -2432,13 +2751,13 @@ private:
         const auto wasPorts = ports->values(), wasEnv = env->values(), wasFolders = binds->values();
         const auto wasSick = sick->isChecked(), wasMine = mine->isChecked();
         const QString wasPolicy = policy->checkedButton()->property("policy").toString();
-        connect(run, &QPushButton::clicked, d, [=, this] {
+        connect(run, &QPushButton::clicked, d, [=, this, asker = QPointer(d)] {
             QJsonObject exposed, bindings;
             for (auto [here, inside] : ports->values()) {
                 if (here.isEmpty()) here = inside.section('/', 0, 0);
                 if (inside.isEmpty()) inside = here;
                 auto p = parsePort(here + ':' + inside);
-                if (!p) return say("Ports are numbers, like 8080 here and 80 in the container. Check " + here + " and " + inside + ".", 0, true);
+                if (!p) return show(Network), say("Ports are numbers, like 8080 here and 80 in the container. Check " + here + " and " + inside + ".", 0, true);
                 if (open->isChecked() && !here.contains(':')) p->ip = now.everyone;
                 exposed[p->inside] = QJsonObject();
                 auto list = bindings[p->inside].toArray();
@@ -2447,12 +2766,12 @@ private:
             }
             QJsonArray variables, folders;
             for (const auto &[key, value] : env->values()) {
-                if (key.isEmpty()) return say("The value " + value + " needs a name.", 0, true);
+                if (key.isEmpty()) return show(Environment), say("The value " + value + " needs a name.", 0, true);
                 const auto kept = wasEnv.indexOf(std::pair(key, value)); // spaces around it are not in the field
                 variables << key + '=' + (kept < 0 ? value : now.env[kept].second);
             }
             for (const auto &[here, inside] : binds->values()) {
-                if (here.isEmpty() || inside.isEmpty()) return say("A folder needs both sides: where it is here, and where the container sees it.", 0, true);
+                if (here.isEmpty() || inside.isEmpty()) return show(Volumes), say("A folder needs both sides: where it is here, and where the container sees it.", 0, true);
                 folders << here + ':' + inside;
             }
             const QString from = image->text().trimmed(), called = name->text().trimmed();
@@ -2470,6 +2789,10 @@ private:
                 if (again["Name"] != wasPolicy) body["RestartPolicy"] = again;
                 if (!marks.isEmpty()) body["Labels"] = marks;
                 if (body.isEmpty()) return d->accept();
+                // Any change restarts one that runs. It may have started or stopped since this dialog opened. With --rm the engine refuses, and says why.
+                const bool up = this->known.contains(id) ? isUp(this->known[id]) : container["State"]["Running"].toBool();
+                if (up && !container["HostConfig"]["AutoRemove"].toBool() && !sure("Restart " + known + "?", "It is running. To use the new settings it is stopped and started again, which interrupts what it is doing and closes its connections. What it only has in memory is lost. Files saved inside it stay.", "Save and restart", d)) return;
+                if (!asker) return;
                 say("Saving", -1, false);
                 return call("POST", "/_cr8/containers/" + id + "/edit", QJsonDocument(body).toJson(), [=, this, d = QPointer(d)](auto &) {
                     if (d) d->accept();
@@ -2479,17 +2802,109 @@ private:
             }
             const QJsonObject body{{"Image", from}, {"Env", variables}, {"ExposedPorts", exposed}, {"Labels", marks},
                 {"HostConfig", QJsonObject{{"PortBindings", bindings}, {"Binds", folders}, {"RestartPolicy", again}}}};
-            create(d, say, from, called.isEmpty() ? QString() : "?name=" + enc(called), QJsonDocument(body).toJson(), true);
+            const QString typed = options->text().trimmed(), starts = command->text().trimmed();
+            if (typed.isEmpty() && starts.isEmpty()) return create(d, say, from, called.isEmpty() ? QString() : "?name=" + enc(called), QJsonDocument(body).toJson(), true);
+            // The command line knows all options, so it puts the request together.
+            say("Reading the parameters", -1, false);
+            const QJsonObject all{{"Options", typed}, {"Command", starts}, {"Name", called}, {"Os", os}, {"Body", body}};
+            streamer({"create", "--print"}, QJsonDocument(all).toJson(), [](auto &) {}, [=, this, d = QPointer(d)](bool ok, const QByteArray &out) {
+                if (!d) return;
+                const auto r = QJsonDocument::fromJson(out);
+                if (!ok || !r.isObject()) return show(General), say(lastWords(out), 0, true);
+                const QString platform = r["Platform"].toString(), pulls = r["Pull"].toString();
+                const auto make = [=, this](bool mayPull) { create(d, say, from, "?name=" + enc(r["Name"].toString()) + "&platform=" + enc(platform), QJsonDocument(r["Body"].toObject()).toJson(), mayPull, platform); };
+                if (pulls == "always") pull(d, say, from, platform, [=] { make(false); });
+                else make(pulls != "never");
+            });
         });
         (change ? ports->findChild<QLineEdit *>() : image)->setFocus();
         d->open();
+    }
+
+    // Everything that can go into the field for parameters, with a search.
+    void optionsDialog(QDialog *over) {
+        if (over->findChild<QDialog *>("parameters")) return;
+        auto *d = new QDialog(over);
+        d->setObjectName("parameters");
+        d->setAttribute(Qt::WA_DeleteOnClose);
+        d->setWindowTitle("Parameters");
+        d->resize(640, 560);
+        auto *l = new QVBoxLayout(d);
+        l->setContentsMargins(20, 16, 20, 16);
+        l->setSpacing(12);
+        l->addWidget(words("Write them one after the other, with quotes around a value that has spaces: -it --memory 512m -e \"NAME=two words\"", true));
+        auto *find = new QLineEdit;
+        find->setPlaceholderText("Search");
+        find->setClearButtonEnabled(true);
+        find->addAction(lineIcon("search"), QLineEdit::LeadingPosition);
+        l->addWidget(find);
+        auto *area = new QScrollArea;
+        area->setFrameShape(QFrame::NoFrame);
+        area->setWidgetResizable(true);
+        area->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        l->addWidget(area, 1);
+        auto *close = new Button(Button::Plain, {}, "Close");
+        close->setAutoDefault(false);
+        connect(close, &QPushButton::clicked, d, &QDialog::accept);
+        l->addWidget(close, 0, Qt::AlignRight);
+        d->open();
+        runner({"create", "--options"}, [=, this, d = QPointer(d)](bool ok, const QByteArray &out) {
+            if (!d) return;
+            const auto all = QJsonDocument::fromJson(out);
+            if (!ok || !all.isArray()) return area->setWidget(words(lastWords(out)));
+            auto *page = new QWidget;
+            auto *rows = new QVBoxLayout(page);
+            rows->setContentsMargins(0, 0, 12, 0); // room for the scroll bar
+            rows->setSpacing(10);
+            QHash<QString, QWidget *> groups;
+            QList<std::pair<QWidget *, QString>> lines; // each with what the search looks at
+            QStringList groupOf;
+            for (const QJsonValue o : all.array()) {
+                const QString group = o["Group"].toString(), option = o["Option"].toString();
+                if (!groups.contains(group)) rows->addWidget(groups[group] = label(group, 1.15, QFont::DemiBold));
+                QString about = o["About"].toString() + '.';
+                if (ownEngine && !o["Engines"].toString().split(' ').contains(os)) about += " Cr8's own engine cannot do this here yet.";
+                auto *line = new QWidget;
+                auto *two = new QVBoxLayout(line);
+                two->setContentsMargins(0, 0, 0, 0);
+                two->setSpacing(1);
+                auto *name = words(option);
+                name->setTextFormat(Qt::PlainText);
+                name->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+                two->addWidget(name);
+                two->addWidget(words(about, true));
+                rows->addWidget(line);
+                lines << std::pair(line, group + ' ' + option + ' ' + about);
+                groupOf << group;
+            }
+            auto *none = words("No parameter matches.", true);
+            none->hide();
+            rows->addWidget(none);
+            rows->addStretch();
+            page->setAutoFillBackground(false);
+            area->setWidget(page);
+            page->setAutoFillBackground(false);
+            area->viewport()->setAutoFillBackground(false);
+            const auto filter = [=] {
+                QSet<QString> left;
+                for (qsizetype i = 0; i < lines.size(); i++) {
+                    const bool fits = lines[i].second.contains(find->text().trimmed(), Qt::CaseInsensitive);
+                    lines[i].first->setVisible(fits);
+                    if (fits) left << groupOf[i];
+                }
+                for (auto it = groups.begin(); it != groups.end(); ++it) it.value()->setVisible(left.contains(it.key()));
+                none->setVisible(left.isEmpty());
+            };
+            connect(find, &QLineEdit::textChanged, page, filter);
+            filter();
+        });
     }
 
     // What to show, how much is done (below 0: unknown), and whether it went wrong.
     using Progress = std::function<void(const QString &, double, bool)>;
 
     // Creates and starts the container, downloading the image first if it is not here. Closing the dialog stops the chain.
-    void create(QPointer<QDialog> d, Progress say, const QString &image, const QString &query, const QByteArray &body, bool mayPull) {
+    void create(QPointer<QDialog> d, Progress say, const QString &image, const QString &query, const QByteArray &body, bool mayPull, const QString &platform = {}) {
         say("Creating the container", -1, false);
         call("POST", "/containers/create" + query, body, [=, this](const QJsonDocument &made) {
             const QString id = made["Id"].toString();
@@ -2510,14 +2925,14 @@ private:
             });
         }, [=, this](const QString &e, int code) {
             if (code != 404 || !mayPull || !d) return say(e, 0, true);
-            pull(d, say, image, [=, this] { create(d, say, image, query, body, false); });
+            pull(d, say, image, platform, [=, this] { create(d, say, image, query, body, false); });
         });
     }
 
-    void pull(QDialog *d, Progress say, const QString &image, std::function<void()> done) {
+    void pull(QDialog *d, Progress say, const QString &image, const QString &platform, std::function<void()> done) {
         say("Looking up the image", -1, false);
         const bool tagged = image.contains('@') || image.section('/', -1).contains(':');
-        auto *r = send("POST", "/images/create?fromImage=" + enc(image) + (tagged ? "" : "&tag=latest"));
+        auto *r = send("POST", "/images/create?fromImage=" + enc(image) + (tagged ? "" : "&tag=latest") + (platform.isEmpty() ? "" : "&platform=" + enc(platform)));
         connect(d, &QDialog::finished, r, &QNetworkReply::abort);
         struct State {
             QByteArray rest;
