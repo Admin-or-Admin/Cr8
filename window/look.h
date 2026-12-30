@@ -70,6 +70,8 @@ inline int motion(int ms) { return QApplication::style()->styleHint(QStyle::SH_W
 inline void drawIcon(QPainter *p, const QString &name, const QRectF &box, const QColor &color) {
     static const QHash<QString, QString> shapes{
         {"container", "M12 3L20 7.5L20 16.5L12 21L4 16.5L4 7.5ZM4 7.5L12 12L20 7.5M12 12L12 21"},
+        {"heart", "M12 20C7 16 3.5 13 3.5 9C3.5 6.2 5.6 4.5 7.8 4.5C9.6 4.5 11.1 5.5 12 7C12.9 5.5 14.4 4.5 16.2 4.5C18.4 4.5 20.5 6.2 20.5 9C20.5 13 17 16 12 20Z"},
+        {"map", "E5.5 12 2.5 2.5E18.5 5.5 2.5 2.5E18.5 18.5 2.5 2.5M7.8 10.9L16.2 6.6M7.8 13.1L16.2 17.4"},
         {"image", "M12 4L21 9L12 14L3 9ZM3 14L12 19L21 14"},
         {"volume", "E12 6 7.5 3M4.5 6L4.5 18M19.5 6L19.5 18A12 18 7.5 3 180 180A12 12 7.5 3 180 180"},
         {"clean", "M10 5L12 11L18 13L12 15L10 21L8 15L2 13L8 11ZM19 3L19 8M16.5 5.5L21.5 5.5"},

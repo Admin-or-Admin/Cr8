@@ -271,6 +271,10 @@ impl Native {
             ("GET", ["images", name @ .., "get"]) => self.save_archive(vec![name.join("/")]),
             ("POST", ["images", "load"]) => self.load(req).await,
             ("POST", ["images", name @ .., "push"]) => self.push(&name.join("/"), &q("tag"), login_in(&req)?),
+            ("GET", ["_cr8", "traffic"]) => {
+                let n = self.clone();
+                Ok(reply(&json!(blocking(move || n.traffic()).await?)))
+            }
             ("GET", ["_cr8", "snapshots"]) => Ok(reply(&json!(self.snapshots()))),
             ("POST", ["_cr8", "snapshots"]) => Ok(created(&self.save_snapshot(&q("volume"), &q("name")).await?)),
             ("POST", ["_cr8", "snapshots", volume, "rename"]) => self.move_snapshots(volume, &q("to")).await.map(|()| reply(&json!("ok"))),

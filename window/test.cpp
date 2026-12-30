@@ -27,6 +27,7 @@ public:
     QByteArray sent; // the body of the last request
     QJsonDocument edited, changed;
     QStringList snapped{""};
+    double said = 0; // what went between the containers
     FakeService() {
         listen(QString("cr8-window-test-%1").arg(QCoreApplication::applicationPid()));
         connect(this, &QLocalServer::newConnection, this, [this] {
@@ -84,6 +85,11 @@ private:
         if (path == "/_cr8/ready") return object({{QString(QByteArray("shop-web").toHex()).leftJustified(64, '0'), 4200}});
         if (path == "/_cr8/junk") return list({junk("image", "untagged image", 1.31e9, 45), junk("build cache", "everything not in use", 2.87e9, 2), junk("volume", "old_backup", 640e6), junk("container", "shop-worker", 88e6, 12)});
         if (path == "/_cr8/why") return object({{"phases", QJsonArray{QJsonArray{310, "from created to started"}, QJsonArray{12400, "from started to healthy"}}}, {"gaps", QJsonArray{QJsonArray{8200, "npm install", "added 212 packages"}}}, {"findings", QJsonArray{"It installs packages every time it starts."}}});
+        if (path == "/_cr8/traffic") {
+            const auto id = [](const char *name) { return QString(QByteArray(name).toHex()).leftJustified(64, '0'); };
+            said += 4000;
+            return list({QJsonArray{id("shop-web"), "10.0.0.2:4000", id("shop-api"), 8080, said, said * 9}, QJsonArray{id("shop-api"), "10.0.0.3:4000", id("shop-db"), 5432, said, 100}});
+        }
         if (path == "/_cr8/status") return object({{"Attached", false}});
         if (path.endsWith("/stats")) return object({{"cpu_stats", QJsonObject{{"cpu_usage", QJsonObject{{"total_usage", 5e7}}}, {"system_cpu_usage", 1e9}, {"online_cpus", 4}}}, {"memory_stats", QJsonObject{{"usage", 182e6}}}});
         if (path.startsWith("/containers/") && path.endsWith("/json")) return object({{"Id", path.section('/', 2, 2)}, {"Name", "/shop-web"}, {"Image", "sha256:1"}, {"Path", "node"}, {"Args", QJsonArray{"server.js"}},
@@ -312,6 +318,35 @@ int main(int argc, char **argv) {
     shot("stopped");
     if (real) confirm("Delete");
     if (real) check(press("Delete") && waitFor([&] { return !find(w.containers, mine); }), "deletes a container after asking");
+    if (!real) {
+        w.containers->hit(static_cast<Row *>(find(w.containers, "api")->parent()), "map");
+        const double before = service.said;
+        check(waitFor([&] { return service.said >= before + 8000; }), "asks what flows between containers while the map is open");
+        w.containers->clearSelection();
+        find(w.containers, "api")->setSelected(true);
+        waitFor([t = QDeadlineTimer(300)] { return t.hasExpired(); });
+        shot("map");
+        for (auto *b : w.findChildren<QPushButton *>()) if (b->text() == "All containers") b->click();
+        w.containers->clearSelection();
+    }
+    if (!real) {
+        QUrl opened;
+        w.openLink = [&](const QUrl &link) { opened = link; };
+        w.go(Window::Community);
+        auto *form = w.findChild<QStackedWidget *>("letters")->currentWidget();
+        auto *send = w.findChild<QPushButton *>("send");
+        send->click();
+        check(opened.isEmpty(), "does not send an empty form");
+        form->findChildren<QLineEdit *>()[0]->setText("It & breaks");
+        for (auto *f : form->findChildren<QPlainTextEdit *>()) f->setPlainText("one\ntwo +#");
+        shot("community");
+        send->click();
+        const QUrlQuery q(opened);
+        check(q.queryItemValue("template") == "bug.yml" && q.queryItemValue("title", QUrl::FullyDecoded) == "It & breaks" && q.queryItemValue("steps", QUrl::FullyDecoded) == "one\ntwo +#", "without a login, opens GitHub's form filled in");
+        for (auto *f : form->findChildren<QPlainTextEdit *>()) f->setPlainText(QString(9000, 'x'));
+        send->click();
+        check(opened.toEncoded().size() < 7000, "keeps the link short enough for GitHub");
+    }
     w.go(Window::Images);
     check(waitFor([&] { return w.images->topLevelItemCount(); }), "lists images");
     shot("images");

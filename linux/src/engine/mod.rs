@@ -1217,18 +1217,22 @@ impl Native {
         let (grace, first) = (nanos("StartPeriod", 0), nanos("StartInterval", 5 * SECOND));
         let retries = h["Retries"].as_u64().filter(|n| *n > 0).unwrap_or(3);
         let command = health_command(&h, &c.meta().config);
-        let begin = Instant::now();
+        // Until it is healthy for the first time, others may wait for it. So it is asked often, however long it takes, but
+        // that does not make it unhealthy any earlier: then a failure only counts once per interval.
+        let (mut pause, mut counted) = (Duration::from_millis(100), Instant::now() + grace);
         let (mut failures, mut healthy, mut history) = (0u64, false, VecDeque::new());
         c.change(|m| m.health = json!({ "Status": "starting", "FailingStreak": 0, "Log": [] }));
         loop {
-            let starting = !healthy && begin.elapsed() < grace;
-            tokio::time::sleep(if starting { first.min(interval) } else { interval }).await;
+            let starting = !healthy && failures < retries;
+            tokio::time::sleep(if starting { pause.min(interval) } else { interval }).await;
             let meta = c.meta();
             if meta.paused {
                 continue;
             }
             let start = now();
+            let asked = Instant::now();
             let (code, text) = self.probe(&system, &meta.config, &command, timeout).await;
+            pause = (asked.elapsed() * 4).max(Duration::from_millis(100)).min(first); // a check that is much work gets more rest
             history.push_back(json!({ "Start": stamp(start), "End": stamp(now()), "ExitCode": code, "Output": text }));
             if history.len() > 5 {
                 history.pop_front();
@@ -1236,8 +1240,9 @@ impl Native {
             let old = meta.health["Status"].as_str().unwrap_or("").to_owned();
             if code == 0 {
                 (failures, healthy) = (0, true);
-            } else if healthy || begin.elapsed() >= grace {
+            } else if !starting || counted.elapsed() >= interval {
                 failures += 1;
+                counted = Instant::now();
             }
             let status = if code == 0 { "healthy" } else if failures >= retries { "unhealthy" } else { old.as_str() };
             c.change(|m| m.health = json!({ "Status": status, "FailingStreak": failures, "Log": history }));

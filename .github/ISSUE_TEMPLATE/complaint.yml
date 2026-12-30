@@ -1,0 +1,19 @@
+name: Complaint
+description: Something about Cr8 or this project that bothers you, without being a bug
+labels: [complaint]
+body:
+  - type: textarea
+    id: text
+    attributes:
+      label: What bothers you?
+    validations:
+      required: true
+  - type: textarea
+    id: better
+    attributes:
+      label: What would make it right?
+  - type: input
+    id: version
+    attributes:
+      label: Versions
+      description: Of your system, and of Cr8

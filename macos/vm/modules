@@ -28,4 +28,5 @@ xt_nat
 xt_addrtype
 xt_comment
 xt_multiport
+tcp_diag
 binfmt_misc

@@ -641,6 +641,33 @@ impl Native {
         Ok(())
     }
 
+    /// The TCP connections between containers: who opened it, its address, to whom, the port there, and the bytes sent and received.
+    pub(super) fn traffic(&self) -> Res<Vec<Value>> {
+        let owners: HashMap<Ipv4Addr, String> = self.nets.leases.lock().unwrap().iter().map(|((_, ip), c)| (*ip, c.clone())).collect();
+        let mut out = vec![];
+        for id in owners.values().collect::<HashSet<_>>() {
+            let Some(space) = self.find(id).ok().and_then(|c| c.run.lock().unwrap().as_ref().and_then(|r| r.system.network())) else { continue };
+            let all = in_space(&space, || Ok(netlink::tcp()?))?;
+            let served: HashSet<u16> = all.iter().filter(|t| t.listens).map(|t| t.here.1).collect();
+            for t in all.iter().filter(|t| !t.listens) {
+                // Some stop listening once someone is there. The end that opened it has one of the high ports Linux gives out.
+                let serves = served.contains(&t.here.1) || t.here.1 < 32768 && t.there.1 >= 32768;
+                // Both ends know an open connection, so the one that opened it tells. Only the end that closed it remembers it.
+                if serves && t.bytes.is_some() {
+                    continue;
+                }
+                let (from, to) = if serves { (t.there, t.here) } else { (t.here, t.there) };
+                if let (Some(a), Some(b)) = (owners.get(&from.0), owners.get(&to.0))
+                    && a != b
+                {
+                    let (sent, received) = t.bytes.unwrap_or_default();
+                    out.push(json!([a, format!("{}:{}", from.0, from.1), b, to.1, sent, received]));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub(super) fn network_disconnect(&self, key: &str, c: &Container) -> Api<()> {
         let net = self.nets.find(key)?;
         if !c.meta().nets.contains_key(&net.name) {
