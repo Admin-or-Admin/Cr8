@@ -27,6 +27,7 @@ public:
     QByteArray sent; // the body of the last request
     QJsonDocument edited, changed;
     QStringList snapped{""};
+    QStringList asked; // what was done to networks
     double said = 0; // what went between the containers
     FakeService() {
         listen(QString("cr8-window-test-%1").arg(QCoreApplication::applicationPid()));
@@ -50,8 +51,11 @@ public:
 
 private:
     static QJsonObject container(const char *name, const char *image, const char *state, const char *status, int port, const char *project = "", const char *volume = "") {
-        return {{"Id", QString(QByteArray(name).toHex()).leftJustified(64, '0')}, {"Names", QJsonArray{QString("/") + name}}, {"Image", image}, {"ImageID", QString("sha256:") + image}, {"State", state}, {"Status", status},
-            {"Ports", port ? QJsonArray{QJsonObject{{"PublicPort", port}, {"Type", "tcp"}}} : QJsonArray()}, {"Mounts", *volume ? QJsonArray{QJsonObject{{"Name", volume}}} : QJsonArray()},
+        const QString n = name, short_ = n.section('-', 1), ip = n == "shop-web" ? "10.210.1.2" : n == "shop-api" ? "10.210.1.3" : n == "shop-db" ? "10.210.1.4" : n == "grafana" ? "10.210.0.2" : n == "cache" ? "10.210.0.3" : "";
+        const int inside = n == "shop-db" ? 5432 : n == "cache" ? 6379 : port;
+        const QJsonObject nets{{*project ? "shop_default" : "bridge", QJsonObject{{"IPAddress", ip}, {"Aliases", *project ? QJsonArray{n, short_} : QJsonArray()}}}};
+        return {{"HostConfig", QJsonObject{{"NetworkMode", *project ? "shop_default" : "default"}}}, {"NetworkSettings", QJsonObject{{"Networks", nets}}}, {"Id", QString(QByteArray(name).toHex()).leftJustified(64, '0')}, {"Names", QJsonArray{QString("/") + name}}, {"Image", image}, {"ImageID", QString("sha256:") + image}, {"State", state}, {"Status", status},
+            {"Ports", port ? QJsonArray{QJsonObject{{"IP", n == "shop-web" ? "127.0.0.1" : "0.0.0.0"}, {"PrivatePort", inside}, {"PublicPort", port}, {"Type", "tcp"}}} : QJsonArray()}, {"Mounts", *volume ? QJsonArray{QJsonObject{{"Name", volume}}} : QJsonArray()},
             {"Labels", *project ? QJsonObject{{"com.docker.compose.project", project}, {"com.docker.compose.service", QString(name).section('-', 1)}, {"com.docker.compose.project.working_dir", QString("/home/me/code/") + project}} : QJsonObject()}};
     }
     static QJsonObject image(const char *name, double size, int days) {
@@ -74,6 +78,11 @@ private:
         if (path == "/_cr8/snapshots") return list({QJsonObject{{"Id", "20261229140000"}, {"Name", "before the migration"}, {"Volume", "shop_pgdata"}, {"Created", QDateTime::currentSecsSinceEpoch() * 1e9 - 7200e9}, {"Size", 612e6}, {"New", 9.4e6}}, QJsonObject{{"Id", "20261228090000"}, {"Name", ""}, {"Volume", "shop_pgdata"}, {"Created", QDateTime::currentSecsSinceEpoch() * 1e9 - 100000e9}, {"Size", 598e6}, {"New", 598e6}}});
         if (path == "/_cr8/settings" && method == "POST") return changed = QJsonDocument::fromJson(sent), object({});
         if (path == "/_cr8/settings") return object({{"storage", "/Volumes/SSD/Cr8"}, {"temp", QJsonValue()}, {"folders", QJsonArray{"/Users", "/Volumes"}}, {"memory", 4294967296.0}, {"macMemory", 17179869184.0}, {"cpus", 6}, {"macCpus", 8}, {"used", 21.4e9}, {"free", 310e9}});
+        if ((path.startsWith("/networks/") || path == "/_cr8/networks/move") && method != "GET") return asked << method + ' ' + path + ' ' + sent, object({{"Id", "new"}}, path.endsWith("/create") ? 201 : 200);
+        if (path == "/networks") {
+            const auto net = [](const char *name, const char *subnet, bool closed = false, const char *project = "") { return QJsonObject{{"Name", name}, {"Id", QString("id-") + name}, {"Driver", "bridge"}, {"Internal", closed}, {"IPAM", QJsonObject{{"Config", *subnet ? QJsonArray{QJsonObject{{"Subnet", subnet}}} : QJsonArray()}}}, {"Labels", *project ? QJsonObject{{"com.docker.compose.project", project}} : QJsonObject()}}; };
+            return list({net("bridge", "10.210.0.0/24"), net("host", ""), net("none", ""), net("shop_default", "10.210.1.0/24", false, "shop"), net("old_default", "10.210.2.0/24"), net("vault", "10.210.3.0/24", true)});
+        }
         if (path.endsWith("/edit")) return edited = QJsonDocument::fromJson(sent), object({});
         if (method != "GET") return object({{"message", "the sample service cannot do that"}}, 500);
         if (path == "/containers/json") return list({container("shop-web", "shop/frontend:2.4", "running", "Up 2 hours (healthy)", 3000, "shop"), container("shop-api", "shop/api:2.4", "running", "Up 2 hours (unhealthy)", 8080, "shop"),
@@ -122,6 +131,14 @@ int main(int argc, char **argv) {
     const auto p = parsePort("0.0.0.0:53:54/udp");
     check(p && p->ip == "0.0.0.0" && p->host == "53" && p->inside == "54/udp" && parsePort("1:2")->ip == "127.0.0.1" && !parsePort("80") && !parsePort("a:b") && parsePort("[::1]:80:80")->ip == "::1", "ports");
     check(sinceOf({{"Status", "Up 2 hours (healthy)"}}) == "2 hours" && sinceOf({{"Status", "Exited (0) 3 days ago"}}) == "3 days ago" && sinceOf({{"Status", "Created"}}).isEmpty(), "how long ago");
+    const auto range = [](const char *s) { return *parseRange(s); };
+    check(range("10.5.3.9/16").text() == "10.5.0.0/16" && range("10.0.0.0/8").overlaps(range("10.210.0.0/24")) && !range("10.210.0.0/24").overlaps(range("10.210.1.0/24")) && !parseRange("10.0.0.0") && !parseRange("10.0.0/24") && !parseRange("10.0.0.0/33") && !parseRange("300.0.0.0/8"), "address ranges");
+    const auto ways = [](const char *text) { QStringList out; for (const auto &r : routesIn(text)) out << r.text() + ' ' + r.from; return out.join(", "); };
+    check(ways("Routing tables\n\nInternet:\nDestination        Gateway            Flags               Netif Expire\n0/1                10.8.0.1           UGScg               utun4\ndefault            192.168.1.254      UGScg                 en0\n10/8               utun4              USc                 utun4\n127                127.0.0.1          UCS                   lo0\n127.0.0.1          127.0.0.1          UH                    lo0\n128.0/1            10.8.0.1           UGSc                utun4\n169.254            link#11            UCS                   en0      !\n192.168.1          link#11            UCS                   en0      !\n5.6.7.8            192.168.1.254      UGHS                  en0\n224.0.0/4          link#11            UmCS                  en0      !\n") == "10.0.0.0/8 utun4, 192.168.1.0/24 en0, 5.6.7.8/32 en0", "routes of macOS");
+    check(ways("Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\nwlan0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\ntun0\t0000080A\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\ncr8-0123456789a\t0000D20A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n") == "10.8.0.0/16 tun0", "routes of Linux, without our own");
+    check(ways("Active Routes:\r\nNetwork Destination        Netmask          Gateway       Interface  Metric\r\n          0.0.0.0          0.0.0.0      192.168.1.1     192.168.1.20     25\r\n       172.31.0.0      255.255.0.0         On-link       172.31.0.9    281\r\n") == "172.31.0.0/16 172.31.0.9", "routes of Windows");
+    check(freeRange({range("10.210.0.0/23")}) == "10.210.2.0/24" && freeRange({range("10.0.0.0/8")}) == "172.31.0.0/24" && freeRange({range("0.0.0.0/0")}).isEmpty(), "the first free range");
+    check(listenersIn("  sl  local_address rem_address   st\n   0: 0100007F:0BB8 00000000:0000 0A 0\n   1: 00000000:1F90 00000000:0000 0A 0\n   2: 0B00007F:9C40 00000000:0000 0A 0\n   3: 0200D20A:0050 0300D20A:9C41 01 0\n   0: 00000000000000000000000001000000:1538 00000000000000000000000000000000:0000 0A 0\n   1: 00000000000000000000000000000000:0050 00000000000000000000000000000000:0000 0A 0\n   2: 0000000000000000FFFF00000100007F:0051 00000000000000000000000000000000:0000 0A 0\n") == QMap<int, bool>{{3000, false}, {8080, true}, {5432, false}, {80, true}, {81, false}}, "what listens in a container, and for whom");
     LogReader log(false);
     const QByteArray raw("\x01\0\0\0\0\0\0\x03h\xc3\xa9\x02\0\0\0\0\0\0\x07\x1b[1mok\n", 26);
     QString text;
@@ -171,6 +188,8 @@ int main(int argc, char **argv) {
         end = done;
         return [] {};
     };
+    w.routes = [](std::function<void(const QString &)> done) { done("default            192.168.1.254      UGScg                 en0\n10.210.1/24        utun4              USc                 utun4\n"); };
+    QString inside, tried; // what listens in a container, and how a connection to it goes
     w.pickFolder = [] { return QString("/home/me/code"); };
     if (!real) w.runner = [&](const QStringList &args, Window::Ran done) {
         const QString all = args.join(' ');
@@ -182,6 +201,8 @@ int main(int argc, char **argv) {
             const QJsonArray list{repo("me/shop", "The shop, with its database", "TypeScript", "compose", 1, true), repo("me/site", "My home page", "Go", "dockerfile", 9, false), repo("team/notes", "", "", "", 40, true), repo("team/api", "Orders and payments", "Rust", "compose", 80, true), repo("me/blog", "", "JavaScript", "guess", 90, false, "Node.js in server"), repo("me/notepad", "", "JavaScript", "", 95, false, "a desktop program (Electron)")};
             return QTimer::singleShot(20, &w, [=, &github] { done(true, all.contains("repos") ? QJsonDocument(list).toJson() : QJsonDocument(github).toJson()); });
         }
+        if (args[0] == "doctor") return QTimer::singleShot(20, &w, [=] { done(true, "Port 5432 is used by postgres.\n"); });
+        if (args[0] == "exec") return ran << all, QTimer::singleShot(20, &w, [=, &inside, &tried] { done(true, (all.contains("/proc/net/tcp") ? inside : tried).toUtf8()); });
         if (!all.contains("--status")) ran << all;
         if (all == "create --options") return QTimer::singleShot(20, &w, [=] { done(true, R"([{"Group":"General","Option":"-i, --interactive","About":"Keeps the input open","Engines":"linux windows"},{"Group":"General","Option":"-t, --tty","About":"Gives the program a terminal","Engines":"linux windows"},{"Group":"Memory and processors","Option":"-m, --memory 512m","About":"The most memory it may use","Engines":"linux windows"},{"Group":"Memory and processors","Option":"--gpus all","About":"Gives it graphics cards","Engines":""}])"); });
         if (args[0] == "init") return QTimer::singleShot(20, &w, [=] { done(true, all.contains("--print") ? "Found Node.js in server.\n\n---- server/Dockerfile ----\nFROM node:22\n" : "Wrote server/Dockerfile, compose.yaml\n"); });
@@ -463,6 +484,100 @@ int main(int argc, char **argv) {
         d->grab().save(out.filePath("snapshots.png"));
         all->hit(static_cast<Row *>(all->topLevelItem(0)), "link Go back");
         check(waitFor([&] { return service.snapped.last().startsWith("POST /_cr8/snapshots/shop_pgdata/20261229"); }) && service.snapped.last().endsWith("/restore"), "goes back to the newest, which is at the top");
+    }
+    w.go(Window::Networks);
+    check(waitFor([&] { return w.networks->topLevelItemCount(); }), "lists networks");
+    shot("networks");
+    if (!real) {
+        const auto button = [&](QWidget *in, const QString &text) { for (auto *b : in->findChildren<QPushButton *>()) if (b->text() == text && b->isVisible()) return b; return static_cast<QPushButton *>(nullptr); };
+        const auto tab = [&](const QString &name) { for (auto *b : w.findChildren<QPushButton *>()) if (b->isCheckable() && b->isVisible() && b->text().startsWith(name) && b->text() != "Networks") b->click(); };
+        auto *shop = find(w.networks, "shop_default");
+        check(shop && shop->childCount() == 4 && shop->text(1) == "10.210.1.0/24" && !find(w.networks, "none") && find(w.networks, "vault")->text(2) == "Only itself", "shows what is in them and what they reach");
+        check(find(w.networks, "shop-db")->data(0, List::Sub) == "also called db" && find(w.networks, "shop-db")->text(1) == "10.210.1.4" && find(w.networks, "shop-worker")->text(1) == "Not running", "shows names and addresses");
+        confirm("Delete");
+        button(&w, "Delete unused")->click();
+        check(waitFor([&] { return service.asked.size() == 2; }) && service.asked.join(' ').contains("/networks/old_default") && service.asked.join(' ').contains("/networks/vault"), "deletes only networks that nothing uses");
+        service.asked.clear();
+        confirm("Cancel");
+        w.networks->hit(static_cast<Row *>(find(w.networks, "shop_default")), "trash");
+        check(service.asked.isEmpty(), "keeps a network after Cancel");
+        confirm("Disconnect and delete");
+        w.networks->hit(static_cast<Row *>(find(w.networks, "shop_default")), "trash");
+        check(waitFor([&] { return service.asked.size() == 5; }) && service.asked[0].contains("/disconnect") && service.asked[4].startsWith("DELETE"), "disconnects containers before it deletes their network");
+        service.asked.clear();
+
+        button(&w, "New network")->click();
+        auto *d = w.findChild<QDialog *>("network");
+        check(d && d->findChild<QLineEdit *>("range")->placeholderText().contains("10.210.4.0/24"), "suggests addresses that are free");
+        d->findChild<QLineEdit *>("name")->setText("mine");
+        d->findChild<QLineEdit *>("range")->setText("10.210.3.128/25");
+        button(d, "Create")->click();
+        check(says(d, "The network vault already uses 10.210.3.0/24") && service.asked.isEmpty(), "says who has the addresses already");
+        d->findChild<QLineEdit *>("range")->setText("10.50.0.0/24");
+        for (auto *t : d->findChildren<QCheckBox *>()) if (t->text() == "cache") t->click();
+        waitFor([t = QDeadlineTimer(100)] { return t.hasExpired(); });
+        d->grab().save(out.filePath("network-new.png"));
+        button(d, "Create")->click();
+        check(waitFor([&] { return service.asked.size() == 2; }) && service.asked[0].contains(R"("Subnet":"10.50.0.0/24")") && service.asked[1].startsWith("POST /networks/mine/connect"), "creates one with containers in it");
+        service.asked.clear();
+
+        w.networks->hit(static_cast<Row *>(find(w.networks, "vault")), "plus");
+        d = w.findChild<QDialog *>("connect-network");
+        check(d && !button(d, "Connect")->isEnabled(), "needs a container to connect");
+        for (auto *t : d->findChildren<QCheckBox *>()) if (t->text() == "shop-db") t->click();
+        d->findChild<QLineEdit *>("aliases")->setText("store, sql");
+        d->findChild<QLineEdit *>("address")->setText("10.9.9.9");
+        button(d, "Connect")->click();
+        check(says(d, "is not an address in this network"), "refuses an address from elsewhere");
+        d->findChild<QLineEdit *>("address")->setText("10.210.3.9");
+        waitFor([t = QDeadlineTimer(100)] { return t.hasExpired(); });
+        d->grab().save(out.filePath("network-connect.png"));
+        button(d, "Connect")->click();
+        check(waitFor([&] { return service.asked.size() == 1; }) && service.asked[0].contains(R"("Aliases":["store","sql"])") && service.asked[0].contains(R"("IPv4Address":"10.210.3.9")"), "connects with other names and a fixed address");
+        service.asked.clear();
+
+        const auto portOf = [&](const char *container) { return static_cast<Row *>(w.ports->findItems(container, Qt::MatchExactly, 2).value(0)); };
+        tab("Published ports");
+        check(waitFor([&] { auto *p = find(w.ports, "3000"); return p && portOf("shop-web")->text(3) == "This computer" && find(w.ports, "5432")->text(3) == "Every computer"; }), "says who can reach a port");
+        check(waitFor([&] { for (auto *i : w.ports->findItems("shop-worker", Qt::MatchExactly, 2)) if (i->text(3) == "Taken by shop-web") return true; return false; }), "says which container has the port a stopped one wants");
+        w.findChild<QLineEdit *>("port")->setText("5432");
+        button(&w, "What uses it?")->click();
+        check(waitFor([&] { return says(&w, "Port 5432 is used by postgres."); }), "finds out what uses a port");
+        service.edited = {};
+        confirm("Only this computer");
+        w.ports->hit(portOf("shop-web"), "lock");
+        check(waitFor([&] { return !service.edited.isNull(); }) && service.edited == QJsonDocument::fromJson(R"({"PortBindings":{"3000/tcp":[{"HostIp":"127.0.0.1","HostPort":"3000"}],"9229/tcp":[{"HostIp":"127.0.0.1","HostPort":"9229"}]}})"), "closes a port to others, and leaves the rest");
+        shot("ports");
+
+        tab("Check");
+        check(waitFor([&] { return says(&w, "10.210.1.0/24 is also at utun4"); }) && says(&w, "looks like PostgreSQL"), "finds a VPN with the same addresses, and a database that is open to others");
+        button(&w, "Change addresses")->click();
+        d = w.findChild<QDialog *>("move-network");
+        check(d && d->findChild<QLineEdit *>("range")->text() == "10.210.4.0/24" && says(d, "shop-api, shop-db, shop-web"), "says what restarts when addresses change");
+        waitFor([t = QDeadlineTimer(100)] { return t.hasExpired(); });
+        d->grab().save(out.filePath("network-move.png"));
+        button(d, "Change")->click();
+        check(waitFor([&] { return service.asked.size() == 1; }) && service.asked[0].startsWith("POST /_cr8/networks/move") && waitFor([&] { return !w.findChild<QDialog *>("move-network"); }), "gives a network other addresses");
+        service.asked.clear();
+
+        auto *from = w.findChild<QComboBox *>("testFrom"), *to = w.findChild<QComboBox *>("testTo"), *port = w.findChild<QComboBox *>("testPort");
+        auto *go = w.findChild<QPushButton *>("test");
+        const auto test = [&](const char *a, const char *b) { from->setCurrentText(a), to->setCurrentText(b), go->click(); };
+        test("shop-web", "cache");
+        check(waitFor([&] { return says(&w, "shop-web and cache have no network in common"); }), "says that two containers share no network");
+        inside = "   0: 0100007F:1538 00000000:0000 0A 0\n";
+        test("shop-web", "shop-db");
+        check(port->currentText() == "5432" && waitFor([&] { return says(&w, "only listens on 127.0.0.1"); }), "says that a program listens only for itself");
+        inside = "   0: 00000000:0050 00000000:0000 0A 0\n";
+        go->click();
+        check(waitFor([&] { return says(&w, "Nothing in shop-db listens on port 5432. It listens on 80."); }), "says on which port a program listens instead");
+        inside = "   0: 00000000:1538 00000000:0000 0A 0\n", tried = "open\n";
+        go->click();
+        check(waitFor([&] { return says(&w, "It works: shop-web reaches db:5432"); }) && ran.last().endsWith("sh db 5432"), "tries a connection by the name to use");
+        shot("network-check");
+        tried = "nameless\n";
+        test("shop-web", "The internet");
+        check(port->currentText() == "443" && waitFor([&] { return says(&w, "Its DNS server does not answer"); }), "explains when names do not work");
     }
     w.go(Window::Clean);
     check(waitFor([&] { return w.junk->topLevelItemCount(); }), "lists what can be deleted");

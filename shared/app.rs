@@ -59,6 +59,8 @@ const USAGE: &str = "Cr8
   cr8 volume rename A B   rename a volume
   cr8 volume export A FILE.tar.gz
   cr8 volume import A FILE.tar.gz
+  cr8 network move A [SUBNET]
+                          give a network another range of addresses, for example when a VPN uses the same
   cr8 snapshot            save how a volume is, like a database, and go back to it later
   cr8 github              connect GitHub; `cr8 github run REPO` clones, builds and starts a repository
   cr8 init [DIR]          write a Dockerfile and a compose file for a project that has none

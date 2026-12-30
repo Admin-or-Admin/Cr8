@@ -33,6 +33,10 @@ These are problems people often report with Docker and Docker Desktop, and what 
 | [Compose Watch misses changes](https://forums.docker.com/t/compose-watch-only-detecting-new-files/140840), or [restarts other services too](https://github.com/docker/compose/issues/11695) | [Hot reload](#hot-reload) compares the files themselves, on your timer, and replaces only the service that changed |
 | Files made by a container [belong to root](https://github.com/moby/moby/issues/2259) | On Linux, one tick or `--label cr8.own-files=true` makes them yours |
 | A port is taken, and nobody says by what | `cr8 doctor 5432` tells you |
+| Containers cannot reach each other, and [the only answer is "connection refused"](https://pythonspeed.com/articles/docker-connection-refused) | Networks, Check in the window tries the connection from inside the container, and says [what is in the way](#networks) |
+| A network [has the same addresses as the VPN](https://www.lullabot.com/articles/fixing-docker-and-vpn-ip-address-conflicts), and cannot be changed | The window warns, and gives the network other addresses with one click. Also `cr8 network move` |
+| ["All predefined address pools have been fully subnetted"](https://github.com/docker/for-linux/issues/599) | Cr8 has 768 ranges to choose from, also with a VPN that takes all traffic, and one button deletes the networks nothing uses |
+| Published ports are open to the whole network, and nobody notices | The window lists every port with who can reach it, warns about databases, and closes one with one click |
 | To change a port or variable, the container has to be made again | Select it and press Change. What was saved inside stays |
 | Volumes cannot be renamed | `cr8 volume rename A B`, instantly |
 | A container starts slowly, and you cannot see why | `cr8 why NAME` shows where the time goes |
@@ -76,6 +80,7 @@ Each has `--help`; [what they do not do](#command-line-limits) is listed below.
 | `cr8 why NAME` | shows where a container's startup time goes |
 | `cr8 clean` | shows where everything is and what can be deleted, then asks; `--volumes` and `--all-images` show more, `--unused-for 30d` only what was not used for that long |
 | `cr8 volume rename A B` | renames a volume, instantly |
+| `cr8 network move NAME` | gives a network [other addresses](#networks), for example when a VPN uses the same |
 | `cr8 snapshot save NAME` | keeps how a database or other volume is, to [go back to it](#snapshots) later |
 | `cr8 github run REPO` | clones a repository of yours, builds it and starts it, [all at once](#your-github-repositories) |
 | `cr8 init` | writes a Dockerfile and a compose file for a project that has [none](#without-a-dockerfile) |
@@ -190,6 +195,29 @@ your clone. The window shows them under "Show how Cr8 builds it", where one clic
 - **It looks whether it works:** if the program stops, you get its last words. If nothing answers at its port after a minute, it says so.
 - **It is a guess.** Projects that need other settings, keys or system packages need a hand: `cr8 init` gives you the files to change.
 - Desktop programs, phone apps, firmware, and C or C++ programs cannot be run this way. The list says so where the names of the files show it.
+
+## Networks
+
+**Networks** in the window's sidebar has three parts:
+
+- **Networks:** each with its addresses, the containers in it, and the names they have for each other. Make one, connect several containers at once,
+  also with other names or a fixed address, disconnect them, and delete what nothing uses. Nothing restarts when you connect a container.
+- **Published ports:** every port on this computer, who can reach it, and which stopped container wants one that is taken. "Only for this computer" and
+  "Open to other computers" change that without making the container again; it restarts for it. A field says what uses any port, also when it is no container.
+- **Check:** says when a network has the same addresses as your Wi-Fi or VPN, when other computers can connect to a database, when a
+  container cannot start because its network was deleted, and when containers cannot find each other by name.
+
+There you can also **test a connection** from a container to another one, to the internet or to this computer. If it fails, Cr8 says why: no network in common,
+nothing listens on that port and on which it does, the program only listens on 127.0.0.1, or names do not work. It uses `bash`, `curl` or `nc` in the
+container; without any of them it says what the settings tell.
+
+    cr8 network move shop                 # other addresses, any that are free
+    cr8 network move shop 10.50.0.0/24    # or these
+
+This stops the containers in the network, and starts them again with the same names. It is refused while one of them has a fixed address.
+On a Mac, the engine does not see the Mac's own networks, so choose the addresses in the window, which does.
+A compose project gets another range after `compose down`; to keep one, write it into its file.
+When a running container leaves the first of its networks, its published ports can stop answering until it restarts.
 
 ## Snapshots
 

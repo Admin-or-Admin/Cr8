@@ -108,7 +108,7 @@ fn table(a: &args::Args, rows: &[Value], name: &str, columns: &[(&str, &str)]) -
 // ---- networks ----
 
 pub async fn network(args: &[String]) -> Res<u8> {
-    let (name, rest) = args.split_first().ok_or("cr8 network has: ls, create, rm, inspect, connect, disconnect, prune")?;
+    let (name, rest) = args.split_first().ok_or("cr8 network has: ls, create, rm, inspect, connect, disconnect, move, prune")?;
     match name.as_str() {
         "ls" | "list" => {
             let a = args::read("network ls", rest, &["q,quiet", "f,filter=", ",format=", ",no-trunc"], true)?;
@@ -157,6 +157,18 @@ pub async fn network(args: &[String]) -> Res<u8> {
             let a = args::read("network disconnect", rest, &["f,force"], true)?;
             let [net, c] = &a.rest[..] else { return Err("usage: cr8 network disconnect NETWORK CONTAINER".into()) };
             post(&format!("/networks/{}/disconnect", enc(net)), json!({ "Container": c, "Force": a.on("force") })).await.map(|()| 0)
+        }
+        "move" => {
+            let a = args::read("network move", rest, &["f,force"], true)?;
+            let (net, subnet) = match &a.rest[..] {
+                [net] => (net, ""),
+                [net, subnet] => (net, subnet.as_str()),
+                _ => return Err("usage: cr8 network move NETWORK [SUBNET]. For example: cr8 network move shop 10.50.0.0/24".into()),
+            };
+            if !a.on("force") && !terminal::ask("This stops the containers in this network, gives them new addresses, and starts them again. Go on?") {
+                return Ok(1);
+            }
+            post(&format!("/_cr8/networks/move?name={}&subnet={}", enc(net), enc(subnet)), Value::Null).await.map(|()| 0)
         }
         "prune" => {
             let a = args::read("network prune", rest, &["f,force", ",filter="], true)?;

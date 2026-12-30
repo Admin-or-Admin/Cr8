@@ -230,6 +230,10 @@ print(hashlib.md5(s.makefile("rb").read()).digest() == hashlib.md5(d).digest())'
   check "network connect" $cr8 network connect two s1; check "both networks" $cr8 exec s1 ping -c 1 -W 2 s2
   check "network disconnect" $cr8 network disconnect two s1; refuse "gone after disconnect" $cr8 exec s1 ping -c 1 -W 1 s2
   refuse "network in use" $cr8 network rm one
+  refuse "a move to a range that is taken" $cr8 network move -f one 10.99.0.0/25; check "changes nothing" $cr8 run --rm --network one test:1 ping -c 1 -W 2 s1
+  refuse "a move with a fixed address in it" $cr8 network move -f two 10.98.0.0/24; refuse "the default network does not move" $cr8 network move -f bridge
+  check "network move" $cr8 network move -f one 10.97.0.0/24; has "new addresses" "$($cr8 exec s1 hostname -i)" '10\.97\.0\.'
+  check "names and aliases stay" $cr8 run --rm --network one test:1 ping -c 1 -W 2 other; same "nothing is left of the move" "$($cr8 network ls -q | wc -l)" 5
   same "container network" "$($cr8 run --rm --network container:web test:1 hostname -i)" "$($cr8 exec web hostname -i)"
   same "host network" "$($cr8 run --rm --network host test:1 sh -c 'ls /sys/class/net | wc -l')" "$(ip -br link | wc -l)"
   same "no network" "$($cr8 run --rm --network none test:1 ls /sys/class/net)" lo

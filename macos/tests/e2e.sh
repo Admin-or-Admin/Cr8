@@ -26,6 +26,8 @@ python3 -m http.server 18098 >/dev/null 2>&1 & py=$!; sleep 1
 has "port of another Mac program" "$($cr8 run --rm -p 18098:80 nginx:alpine true 2>&1)" '18098 is used by .*[Pp]ython'
 same "container reaches a Mac program" "$($A sh -c 'wget -qO- http://host.docker.internal:18098 >/dev/null && echo yes')" yes; kill $py
 has "doctor names the container" "$($cr8 doctor 18099 2>&1)" 'web'
+$cr8 network create moves >/dev/null; $cr8 run -d --name moved --network moves -p 18096:80 nginx:alpine >/dev/null; $cr8 network move -f moves 10.77.0.0/24; for i in $(seq 30); do [ "$(code http://127.0.0.1:18096)" = 200 ] && break; sleep .1; done
+same "a network with other addresses, and the port opens again" "$(code http://127.0.0.1:18096) $($cr8 exec moved hostname -i)" "200 10.77.0.2"; $cr8 rm -f moved >/dev/null; $cr8 network rm moves >/dev/null
 $cr8 stop -t 1 web >/dev/null; same "port closes after stop" "$(code http://127.0.0.1:18099)" 000
 $cr8 start web >/dev/null; same "port opens again" "$(code http://127.0.0.1:18099)" 200
 $cr8 run -d --name udp -p 18097:9/udp alpine:3.25 sh -c 'nc -u -l -p 9 -e cat' >/dev/null; sleep .5

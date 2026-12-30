@@ -51,6 +51,11 @@ impl Engine {
                 done(Ok(()))
             }
             ("POST", "/_cr8/volumes/rename") => done(self.volume_rename(req.uri()).await),
+            ("POST", "/_cr8/networks/move") => {
+                // In a task of its own, so that closing the window does not stop it halfway.
+                let (name, subnet) = (query(req.uri(), "name"), query(req.uri(), "subnet"));
+                done(tokio::spawn(async move { network_move(&name, &subnet).await }).await.unwrap_or_else(|e| Err(e.into())))
+            }
             ("POST", "/_cr8/volumes/import") => done(self.volume_import(req).await),
             // For the window. These ask this same service for what they need.
             ("GET", "/_cr8/ready") => reply(&json!(insight::ready_times().await)),
@@ -124,6 +129,86 @@ impl Engine {
         let _ = self.call(Method::POST, &format!("/_cr8/snapshots/{}/rename?to={}", enc(&from), enc(&to)), Value::Null).await;
         self.remove_volume(&from).await.map_err(|e| format!("the data is now in {to}, but the volume {from} could not be removed: {e}").into())
     }
+}
+
+/// Gives a network another range of addresses, which Docker cannot. It is made again under the same name, with the same
+/// containers in it. Those that run are stopped for that, because their ports lead to an address. Empty: any free range.
+async fn network_move(name: &str, subnet: &str) -> Res<()> {
+    let old = get(&format!("/networks/{}", enc(name))).await?;
+    let name = old["Name"].as_str().unwrap_or(name).to_owned();
+    if ["bridge", "host", "none", "nat"].contains(&name.as_str()) {
+        return Err(format!("{name} is there by default and cannot be changed. Put the containers into a network of their own").into());
+    }
+    let list = get(&format!("/containers/json?all=1&filters={}", enc(&json!({ "network": [name] }).to_string()))).await?;
+    let mut members = vec![];
+    for id in list.as_array().into_iter().flatten().filter_map(|c| c["Id"].as_str()) {
+        let c = get(&format!("/containers/{id}/json")).await?;
+        let end = &c["NetworkSettings"]["Networks"][&name];
+        let called = c["Name"].as_str().unwrap_or("").trim_start_matches('/').to_owned();
+        if end.is_null() {
+            continue; // the filter of some engines also finds names that only begin like this one
+        }
+        if let Some(ip) = end["IPAMConfig"]["IPv4Address"].as_str().filter(|ip| !ip.is_empty()) {
+            return Err(format!("{called} has the fixed address {ip} there. Disconnect it first, and connect it again after the change").into());
+        }
+        let running = c["State"]["Running"] == true;
+        if running && c["HostConfig"]["AutoRemove"] == true {
+            return Err(format!("{called} was started with --rm, so it would be deleted when it stops for this. Stop it first").into());
+        }
+        members.push((id.to_owned(), called, json!({ "Aliases": end["Aliases"] }), running));
+    }
+    let body = |name: &str, config: Value| json!({ "Name": name, "Driver": old["Driver"], "Internal": old["Internal"], "Attachable": old["Attachable"], "EnableIPv6": old["EnableIPv6"], "Options": old["Options"], "Labels": old["Labels"], "IPAM": { "Driver": "default", "Config": config } });
+    let wanted = if subnet.is_empty() { json!([]) } else { json!([{ "Subnet": subnet }]) };
+    // Whatever is wrong with the range shows here, before anything is touched.
+    let trial = format!("{name}-new-range");
+    post("/networks/create", body(&trial, wanted)).await?;
+    let found = get(&format!("/networks/{}", enc(&trial))).await;
+    call(Method::DELETE, &format!("/networks/{}", enc(&trial)), empty()).await?;
+    let new = json!([{ "Subnet": found?["IPAM"]["Config"][0]["Subnet"] }]);
+
+    let mut problems = vec![];
+    let stops: Vec<_> = members.iter().filter(|m| m.3).map(|m| (m.1.clone(), format!("/containers/{}/stop", m.0))).map(|(called, path)| tokio::spawn(async move { post(&path, Value::Null).await.map_err(|e| format!("{called}: {e}")) })).collect();
+    for s in stops {
+        if let Err(e) = s.await? {
+            problems.push(e);
+        }
+    }
+    let swap = async {
+        if !problems.is_empty() {
+            return Err(problems.join("\n").into());
+        }
+        let mut left = vec![];
+        let remove = async {
+            for m in &members {
+                post(&format!("/networks/{}/disconnect", enc(&name)), json!({ "Container": m.0, "Force": true })).await?;
+                left.push(m);
+            }
+            call(Method::DELETE, &format!("/networks/{}", enc(&name)), empty()).await.map(drop)
+        };
+        let mut result = remove.await;
+        if result.is_ok() {
+            result = post("/networks/create", body(&name, new)).await;
+            if result.is_err() {
+                post("/networks/create", body(&name, old["IPAM"]["Config"].clone())).await?;
+            }
+        }
+        // Also when it failed, because they were in it before.
+        for m in left {
+            if let Err(e) = post(&format!("/networks/{}/connect", enc(&name)), json!({ "Container": m.0, "EndpointConfig": m.2 })).await {
+                result = Err(format!("{}: {e}", m.1).into());
+            }
+        }
+        result
+    };
+    let result: Res<()> = swap.await;
+    let mut problems: Vec<String> = result.err().map(|e| e.to_string()).into_iter().collect();
+    // The oldest first: a project makes its containers in the order they need each other.
+    for m in members.iter().rev().filter(|m| m.3) {
+        if let Err(e) = post(&format!("/containers/{}/start", m.0), Value::Null).await {
+            problems.push(format!("{} does not start again: {e}", m.1));
+        }
+    }
+    if problems.is_empty() { Ok(()) } else { Err(problems.join("\n").into()) }
 }
 
 async fn remove_junk(req: Request<Incoming>) -> Res<Response<Body>> {

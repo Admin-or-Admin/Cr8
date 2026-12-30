@@ -11,7 +11,7 @@ inline QString enc(const QString &s) { return QString::fromLatin1(QUrl::toPercen
 
 class Window : public QMainWindow {
 public:
-    enum Page { Containers, Reload, Images, Volumes, Clean, GitHub, Community, Offline };
+    enum Page { Containers, Reload, Images, Volumes, Networks, Clean, GitHub, Community, Offline };
     enum View { Log, Startup, Settings };
 
     Window() {
@@ -30,6 +30,7 @@ public:
         pages->addWidget(reloadPage());
         pages->addWidget(imagesPage());
         pages->addWidget(volumesPage());
+        pages->addWidget(networksPage());
         pages->addWidget(cleanPage());
         pages->addWidget(gitPage());
         pages->addWidget(communityPage());
@@ -75,7 +76,7 @@ public:
         page = p;
         nav[p]->setChecked(true);
         if (pages->currentIndex() != Offline) pages->setCurrentIndex(p);
-        if (p == Clean) refresh();
+        if (p == Clean || p == Networks) refresh();
         if (p == Reload) askReload();
         if (p == GitHub || p == Community) askGit();
     }
@@ -87,7 +88,7 @@ public:
         showDetails(true);
     }
 
-    List *containers, *images, *volumes, *files, *junk, *repos;
+    List *containers, *images, *volumes, *files, *junk, *repos, *networks, *ports;
     QPlainTextEdit *preview;
     QPlainTextEdit *log;
     QWidget *startup, *settings;
@@ -98,6 +99,7 @@ public:
     using Line = std::function<void(const QString &)>;
     std::function<std::function<void()>(const QStringList &, const QByteArray &, Line, Ran)> streamer = [this](const QStringList &args, const QByteArray &input, Line line, Ran done) { return stream(args, input, line, done); };
     std::function<QString(const QString &, const QString &, const QString &)> pickFile = [this](const QString &title, const QString &name, const QString &kinds) { return QFileDialog::getSaveFileName(this, title, QDir::home().filePath(name), kinds); };
+    std::function<void(std::function<void(const QString &)>)> routes = [this](std::function<void(const QString &)> done) { askRoutes(done); }; // the test has its own
     std::function<void(const QUrl &)> openLink = [](const QUrl &link) { QDesktopServices::openUrl(link); };
     std::function<QString()> pickFolder = [this] { return QFileDialog::getExistingDirectory(this, "Choose the folder that your repositories go into", QDir::homePath()); };
 
@@ -183,11 +185,11 @@ private:
     QLabel *letterHow;
     QString letterUrl;
     Toast *toast;
-    QStackedWidget *pages, *views, *shelves[7]; // each page shows its list, or a word about why it is empty
+    QStackedWidget *pages, *views, *shelves[8]; // each page shows its list, or a word about why it is empty
     Empty *offline, *noMatch, *gitLink, *gitWait;
-    Button *nav[7], *gitToken, *gitCancel, *gitFolder, *segments[3], *allButton, *cleanButton, *newest, *detailStart, *detailStop;
-    QLabel *subtitle[7], *engine, *detailName, *detailState, *found;
-    QLineEdit *filters[7] = {}, *finder;
+    Button *nav[8], *gitToken, *gitCancel, *gitFolder, *segments[3], *allButton, *cleanButton, *newest, *detailStart, *detailStop;
+    QLabel *subtitle[8], *engine, *detailName, *detailState, *found;
+    QLineEdit *filters[8] = {}, *finder;
     QWidget *details, *bulk, *logTools, *gitTools;
     QSplitter *split;
     LogColors *logColors;
@@ -222,6 +224,24 @@ private:
     QWidget *previewPanel;
     QString browsed, folder;              // the open volume and the folder in it, like "a/b"
     int filesAsked = 0, previewAsked = 0; // answers to earlier questions do not count
+    // Networks. What stopped containers want is only in their details, so those are asked for while someone looks.
+    struct Finding {
+        Tone tone;
+        QString text, button;
+        std::function<void()> fix;
+    };
+    QJsonArray networkList;
+    QHash<QString, QJsonObject> stoppedDetails;
+    QList<Range> local; // the ranges of this computer's Wi-Fi, VPN and so on
+    QSet<QString> folded; // networks whose containers are hidden
+    Button *netSegments[3], *netNew, *netClean, *testButton;
+    QStackedWidget *netViews;
+    QWidget *netFindings, *netResults, *tester;
+    QString findingsShown;
+    QLineEdit *portField;
+    QLabel *portAnswer;
+    QComboBox *testFrom, *testTo, *testPort;
+    int testsAsked = 0;
     QString shown, os = "linux";
     bool ownEngine = false; // not Docker's, so it can do more
     QWidget *ages;
@@ -320,7 +340,7 @@ private:
         refresh();
         showDetails();
         usageTimer.start(4000);
-        events = send("GET", "/events?filters=" + enc(R"({"type":["container","image","volume"]})"));
+        events = send("GET", "/events?filters=" + enc(R"({"type":["container","image","volume","network"]})"));
         connect(events, &QNetworkReply::readyRead, this, [this] {
             static const QRegularExpression matters(R"re("Action":"(?!exec_|top|resize))re");
             if (QString::fromUtf8(events->readAll()).contains(matters)) soon.start(120);
@@ -357,6 +377,8 @@ private:
             get("/_cr8/ready", [this](const QJsonDocument &r) { showReady(r); }, quiet);
             get("/images/json", [this](const QJsonDocument &i) { imageList = i.array(); showImages(); }, quiet);
             get("/volumes", [this](const QJsonDocument &v) { volumeList = v["Volumes"].toArray(); showVolumes(); }, quiet);
+            get("/networks", [this](const QJsonDocument &n) { networkList = n.array(); showNetworks(); }, quiet);
+            if (page == Networks) lookAtNetworks();
             // Only our own engine has these, and not on Windows.
             get("/_cr8/snapshots", [this](const QJsonDocument &s) { snapshotList = s.array(); snapshots = true; showVolumes(); }, [this](const QString &, int) { snapshots = false; });
             // Adding up sizes is slow, so only while someone looks.
@@ -419,7 +441,7 @@ private:
             QHeaderView { background: %1; border: 0; }
             #pages, #pages QAbstractScrollArea, #pages QScrollArea > QWidget > QWidget { background: %1; }
             QSplitter::handle { background: %1; border-top: 1px solid %2; }
-            #card { background: %1; border: 1px solid %2; border-radius: 10px; }
+            #card, #tester { background: %1; border: 1px solid %2; border-radius: 10px; }
             #side { background: %4; border-right: 1px solid %2; }
         )").arg(c.surface.name(), c.line.name(), c.accent.name(), c.side.name()));
     }
@@ -445,7 +467,7 @@ private:
         top->addWidget(label("Cr8", 1.3, QFont::DemiBold), 1);
         l->addLayout(top);
         l->addSpacing(16);
-        const std::pair<const char *, const char *> items[]{{"container", "Containers"}, {"bolt", "Hot reload"}, {"image", "Images"}, {"volume", "Volumes"}, {"clean", "Free up space"}};
+        const std::pair<const char *, const char *> items[]{{"container", "Containers"}, {"bolt", "Hot reload"}, {"image", "Images"}, {"volume", "Volumes"}, {"network", "Networks"}, {"clean", "Free up space"}};
         const auto entry = [&](int i, const char *glyph, const char *name) {
             nav[i] = new Button(Button::Nav, glyph, name, keyName(QKeySequence(Qt::CTRL | Qt::Key(Qt::Key_1 + i))));
             connect(nav[i], &QPushButton::clicked, this, [=, this] { go(Page(i)); });
@@ -593,6 +615,7 @@ private:
         for (auto [p, list] : {std::pair(Images, images), std::pair(Volumes, volumes), std::pair(GitHub, repos)}) {
             for (int i = 0; i < list->topLevelItemCount(); i++) list->topLevelItem(i)->setHidden(!list->topLevelItem(i)->text(0).contains(filters[p]->text().trimmed(), Qt::CaseInsensitive));
         }
+        filterNetworks();
     }
 
     // ---- containers ----
@@ -2030,6 +2053,882 @@ private:
             if (!file->commit()) return warn(failed + file->errorString());
             good("Saved " + path);
         });
+    }
+
+    // ---- networks ----
+
+    QWidget *networksPage() {
+        networks = new List({"Network", "Addresses", "Reaches", "Containers", ""});
+        networks->widths({150, 130, 110, 120});
+        networks->setSelectionMode(QAbstractItemView::SingleSelection);
+        networks->hit = [this](Row *row, const QString &what) {
+            const QString net = networkOf(row), id = row->parent() ? row->id() : QString();
+            if (what == "plus") connectDialog(net);
+            else if (what == "rename") moveNetwork(net);
+            else if (what == "trash") removeNetworks({net});
+            else if (what == "close") disconnect(net, id);
+            else if (what == "copy") copy(row->text(1));
+        };
+        // The same as the buttons in a row, for the keyboard and the right mouse button. Only what is possible for that row.
+        for (const auto &[name, glyph, text] : {std::tuple("plus", "plus", "Connect containers…"), std::tuple("rename", "rename", "Change addresses…"), std::tuple("copy", "copy", "Copy address"), std::tuple("close", "close", "Disconnect…"), std::tuple("trash", "trash", "Delete…")}) {
+            auto *a = action(networks, glyph, text, [this, name = QString(name)] { if (auto l = networks->selectedItems(); !l.isEmpty()) networks->hit(static_cast<Row *>(l.first()), name); });
+            const auto follow = [this, a, name = QString(name)] {
+                const auto l = networks->selectedItems();
+                const auto can = l.isEmpty() ? QStringList() : l.first()->data(4, List::Buttons).toStringList();
+                const bool is = std::any_of(can.begin(), can.end(), [&](const QString &b) { return b.section('|', 0, 0) == name; });
+                a->setEnabled(is), a->setVisible(is);
+            };
+            connect(networks, &QTreeWidget::itemSelectionChanged, this, follow);
+            follow();
+        }
+        connect(networks, &QTreeWidget::itemCollapsed, this, [this](QTreeWidgetItem *i) { folded << i->text(0); });
+        connect(networks, &QTreeWidget::itemExpanded, this, [this](QTreeWidgetItem *i) { folded.remove(i->text(0)); });
+
+        ports = new List({"Port here", "In the container", "Container", "Open to", ""});
+        ports->widths({130, 220, 190, 150});
+        ports->setSelectionMode(QAbstractItemView::SingleSelection);
+        ports->hit = [this](Row *row, const QString &what) {
+            const QString id = row->id(), key = row->text(1);
+            if (what == "globe") openLink(QUrl("http://localhost:" + row->text(0).section('/', 0, 0)));
+            else if (what == "rename") edit(id);
+            else if (what == "lock") setOpen(id, key, false);
+            else if (what == "network") setOpen(id, key, true);
+            else if (what == "search") askPort(row->text(0).section('/', 0, 0));
+        };
+
+        auto *switcher = new QWidget;
+        auto *line = new QHBoxLayout(switcher);
+        line->setContentsMargins(16, 0, 20, 10);
+        line->setSpacing(4);
+        netViews = new QStackedWidget;
+        const char *names[]{"Networks", "Published ports", "Check"};
+        for (int i = 0; i < 3; i++) {
+            line->addWidget(netSegments[i] = new Button(Button::Segment, {}, names[i]));
+            connect(netSegments[i], &QPushButton::toggled, this, [=, this](bool on) { if (on) netViews->setCurrentIndex(i), dressNetworkTools(); });
+        }
+        line->addStretch();
+
+        const auto maker = [this] {
+            auto *b = new Button(Button::Primary, "plus", "New network");
+            connect(b, &QPushButton::clicked, this, [this] { networkDialog(); });
+            return b;
+        };
+        netClean = new Button(Button::Plain, "clean", "Delete unused", "Networks that no container uses take up address ranges, until none is left for new ones");
+        connect(netClean, &QPushButton::clicked, this, [this] { removeNetworks(unusedNetworks()); });
+        netNew = maker();
+        netViews->addWidget(networks);
+        netViews->addWidget(portsView());
+        netViews->addWidget(checkView());
+        netSegments[0]->setChecked(true);
+        return stack({header(Networks, "Networks", {netClean, search(Networks, "Find a network or container"), netNew}), switcher, netViews});
+    }
+
+    QWidget *portsView() {
+        auto *top = new QWidget;
+        auto *l = new QHBoxLayout(top);
+        l->setContentsMargins(20, 0, 20, 10);
+        l->setSpacing(8);
+        portField = new QLineEdit;
+        portField->setObjectName("port");
+        portField->setPlaceholderText("Port, like 5432");
+        portField->setValidator(new QIntValidator(1, 65535, portField));
+        portField->setFixedWidth(130);
+        auto *ask = new Button(Button::Plain, "search", "What uses it?", "Also finds programs that are not containers");
+        connect(ask, &QPushButton::clicked, this, [this] { askPort(portField->text()); });
+        connect(portField, &QLineEdit::returnPressed, ask, &QPushButton::click);
+        l->addWidget(portField);
+        l->addWidget(ask);
+        l->addWidget(portAnswer = words({}, true), 1);
+        shelve(Networks, ports, new Empty("network", "No published ports", "Give a container a port when you run it, and it shows up here with who can reach it. Containers in one network reach each other without."));
+        return stack({top, shelves[Networks]});
+    }
+
+    QWidget *checkView() {
+        auto *all = new QWidget;
+        auto *l = new QVBoxLayout(all);
+        l->setContentsMargins(20, 0, 20, 20);
+        l->setSpacing(12);
+        netFindings = new QWidget;
+        (new QVBoxLayout(netFindings))->setContentsMargins(0, 0, 0, 0);
+        l->addWidget(netFindings);
+
+        auto *card = new QFrame;
+        tester = card;
+        card->setObjectName("tester");
+        auto *c = new QVBoxLayout(card);
+        c->setContentsMargins(16, 12, 16, 14);
+        c->setSpacing(10);
+        c->addWidget(label("Test a connection", 1.15, QFont::DemiBold));
+        c->addWidget(words("Tries it from inside the container, and says what is in the way if it does not work.", true));
+        auto *row = new QHBoxLayout;
+        row->setSpacing(12);
+        const auto field = [&](const QString &title, QComboBox *&box, int stretch) {
+            auto *f = new QVBoxLayout;
+            f->setSpacing(4);
+            auto *t = label(title, 0.92, QFont::Normal, true);
+            f->addWidget(t);
+            f->addWidget(box = new QComboBox);
+            t->setBuddy(box);
+            box->setMinimumHeight(34);
+            box->setMinimumWidth(110);
+            box->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+            box->setAccessibleName(title);
+            row->addLayout(f, stretch);
+        };
+        field("From", testFrom, 3);
+        field("To", testTo, 3);
+        field("Port", testPort, 1);
+        testFrom->setObjectName("testFrom"), testTo->setObjectName("testTo"), testPort->setObjectName("testPort");
+        testPort->setEditable(true);
+        testPort->setValidator(new QIntValidator(1, 65535, testPort));
+        row->addWidget(testButton = new Button(Button::Primary, "play", "Test"), 0, Qt::AlignBottom);
+        testButton->setObjectName("test");
+        c->addLayout(row);
+        netResults = new QWidget;
+        (new QVBoxLayout(netResults))->setContentsMargins(0, 0, 0, 0);
+        c->addWidget(netResults);
+        l->addWidget(card);
+        l->addStretch();
+        connect(testTo, &QComboBox::currentIndexChanged, this, [this] { suggestPort(); });
+        connect(testButton, &QPushButton::clicked, this, [this] { testConnection(); });
+        auto *area = new QScrollArea;
+        area->setFrameShape(QFrame::NoFrame);
+        area->setWidgetResizable(true);
+        area->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        area->setWidget(all);
+        return area;
+    }
+
+    void copy(const QString &text) {
+        QGuiApplication::clipboard()->setText(text);
+        good("Copied " + text);
+    }
+
+    // ---- networks: what there is ----
+
+    static QString networkOf(const QTreeWidgetItem *row) { return (row->parent() ? row->parent() : row)->text(0); }
+    static bool builtIn(const QString &name) { return QStringList{"bridge", "host", "none", "nat", "Default Switch"}.contains(name); }
+    // "host", "none" and "container:ID" are no networks one can join or leave.
+    static bool ownNetwork(const QJsonObject &c) {
+        const QString mode = c["HostConfig"]["NetworkMode"].toString();
+        return mode != "host" && mode != "none" && !mode.startsWith("container:");
+    }
+    static QJsonObject endsOf(const QJsonObject &c) { return c["NetworkSettings"]["Networks"].toObject(); }
+    bool canChangeNetworks() const { return os != "windows" || !ownEngine; } // our engine for Windows containers has only one
+
+    QJsonObject network(const QString &name) const {
+        for (const QJsonValue n : networkList) if (n["Name"] == name) return n.toObject();
+        return {};
+    }
+    static std::optional<Range> rangeOf(const QJsonObject &net) {
+        for (const QJsonValue c : net["IPAM"]["Config"].toArray()) if (const auto r = parseRange(c["Subnet"].toString())) return r;
+        return {};
+    }
+    // Also those that do not run: they still belong to it.
+    QList<QJsonObject> membersOf(const QString &net) const {
+        QList<QJsonObject> out;
+        for (const auto &c : known) if (endsOf(c).contains(net)) out << c;
+        std::sort(out.begin(), out.end(), [](const auto &a, const auto &b) { return nameOf(a) < nameOf(b); });
+        return out;
+    }
+    QStringList unusedNetworks() const {
+        QStringList out;
+        for (const QJsonValue n : networkList) if (const QString name = n["Name"].toString(); !builtIn(name) && n["Ingress"] != true && membersOf(name).isEmpty() && n["Containers"].toObject().isEmpty()) out << name;
+        return out;
+    }
+    static QStringList namesOf(const QList<QJsonObject> &list) {
+        QStringList out;
+        for (const auto &c : list) out << nameOf(c);
+        return out;
+    }
+    // What the others in a network can call this container. The start of its id works too, but nobody types that.
+    static QStringList calledIn(const QJsonObject &c, const QString &net) {
+        QStringList out{nameOf(c)};
+        for (const QJsonValue a : endsOf(c).value(net)["Aliases"].toArray()) if (!a.toString().isEmpty() && !c["Id"].toString().startsWith(a.toString())) out << a.toString();
+        out.removeDuplicates();
+        return out;
+    }
+
+    void askRoutes(const std::function<void(const QString &)> &done) {
+#ifdef Q_OS_LINUX
+        QFile f("/proc/net/route");
+        done(f.open(QIODevice::ReadOnly) ? QString::fromLatin1(f.readAll()) : QString());
+#else
+        auto *p = new QProcess(this);
+        connect(p, &QProcess::errorOccurred, p, &QObject::deleteLater);
+        connect(p, &QProcess::finished, this, [=] { p->deleteLater(); done(QString::fromLocal8Bit(p->readAllStandardOutput())); });
+#ifdef Q_OS_WIN
+        p->setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *a) { a->flags |= CREATE_NO_WINDOW; });
+        p->start("route", {"print", "-4"});
+#else
+        p->start("/usr/sbin/netstat", {"-rn", "-f", "inet"});
+#endif
+#endif
+    }
+
+    // What the lists alone do not say.
+    void lookAtNetworks() {
+        routes([this](const QString &text) { local = routesIn(text); showFindings(); });
+        for (const auto &id : stoppedDetails.keys()) if (!known.contains(id) || isUp(known[id])) stoppedDetails.remove(id);
+        for (const auto &c : std::as_const(known)) {
+            if (isUp(c)) continue;
+            const QString id = c["Id"].toString();
+            get("/containers/" + id + "/json", [=, this](const QJsonDocument &d) { stoppedDetails[id] = d.object(); showPorts(); }, [](auto &, int) {});
+        }
+        showPorts();
+    }
+
+    void showNetworks() {
+        const auto *was = networks->currentItem();
+        const QString before = was && was->isSelected() ? networkOf(was) + '\n' + static_cast<const Row *>(was)->id() : QString();
+        const int scroll = networks->verticalScrollBar()->value();
+        const QSignalBlocker quiet(networks);
+        networks->setSortingEnabled(false);
+        networks->clear();
+        Row *again = nullptr;
+        for (const QJsonValue v : std::as_const(networkList)) {
+            const auto net = v.toObject();
+            const QString name = net["Name"].toString();
+            const auto members = membersOf(name);
+            if ((name == "host" || name == "none") && members.isEmpty()) continue; // always there, and nothing to do with them
+            const auto range = rangeOf(net);
+            auto *row = new Row(networks, {name});
+            List::height(row, 60);
+            row->setData(0, Qt::UserRole, net["Id"].toString());
+            row->setData(0, List::Glyph, "network");
+            row->setData(0, List::Pill, int(members.isEmpty() ? Tone::Plain : Tone::Accent));
+            const QString project = net["Labels"]["com.docker.compose.project"].toString();
+            row->setData(0, List::Sub, name == "bridge" ? "default, without names" : name == "host" ? "this computer's own" : !project.isEmpty() ? "from " + project : net["Driver"].toString());
+            if (range) row->number(1, range->text(), range->first);
+            const bool closed = net["Internal"].toBool() || name == "none";
+            row->setText(2, name == "none" ? "Nothing" : closed ? "Only itself" : "Internet");
+            row->setData(2, List::Pill, int(closed ? Tone::Plain : Tone::Good));
+            row->number(3, members.isEmpty() ? "None" : QString::number(members.size()), members.size());
+            QStringList can;
+            if (canChangeNetworks() && name != "host" && name != "none") {
+                if (!builtIn(name)) can << "trash|Delete";
+                if (!builtIn(name) && os != "windows") can << "rename|Change addresses";
+                can << "plus|Connect containers";
+            }
+            row->setData(4, List::Buttons, can);
+            if (before == name + '\n' + row->id()) again = row;
+            for (const auto &c : members) {
+                const auto end = endsOf(c).value(name);
+                auto *child = new Row(row, {nameOf(c)});
+                List::height(child, 48);
+                child->setData(0, Qt::UserRole, c["Id"].toString());
+                const auto called = calledIn(c, name).mid(1);
+                child->setData(0, List::Sub, builtIn(name) || called.isEmpty() ? c["Image"].toString() : "also called " + called.join(", "));
+                const QString ip = isUp(c) ? end["IPAddress"].toString() : QString();
+                child->number(1, !ip.isEmpty() ? ip : isUp(c) ? "" : "Not running", parseAddress(ip).value_or(0));
+                QStringList can;
+                if (!ip.isEmpty()) can << "copy|Copy address, which works between containers";
+                if (canChangeNetworks() && ownNetwork(c)) can << "close|Disconnect";
+                child->setData(4, List::Buttons, can);
+                if (before == name + '\n' + child->id()) again = child;
+            }
+            row->setExpanded(!folded.contains(name));
+        }
+        networks->setSortingEnabled(true);
+        if (again) networks->setCurrentItem(again);
+        networks->doItemsLayout();
+        networks->verticalScrollBar()->setValue(scroll);
+        emit networks->itemSelectionChanged(); // blocked above, but the menu follows it
+        nav[Networks]->setNote(networkList.isEmpty() ? QString() : QString::number(networks->topLevelItemCount()));
+        showPorts();
+    }
+
+    void dressNetworkTools() {
+        const int view = netViews->currentIndex();
+        const auto unused = unusedNetworks();
+        netNew->setVisible(view == 0 && canChangeNetworks());
+        netClean->setVisible(view == 0 && !unused.isEmpty());
+        if (filters[Networks]) filters[Networks]->setVisible(view != 2);
+    }
+
+    void filterNetworks() {
+        const QString want = filters[Networks]->text().trimmed();
+        for (int i = 0; i < networks->topLevelItemCount(); i++) {
+            auto *net = networks->topLevelItem(i);
+            const bool all = net->text(0).contains(want, Qt::CaseInsensitive);
+            bool any = all;
+            for (int k = 0; k < net->childCount(); k++) {
+                const bool is = all || (net->child(k)->text(0) + ' ' + net->child(k)->text(1)).contains(want, Qt::CaseInsensitive);
+                net->child(k)->setHidden(!is);
+                any |= is;
+            }
+            net->setHidden(!any);
+        }
+        for (int i = 0; i < ports->topLevelItemCount(); i++) {
+            auto *p = ports->topLevelItem(i);
+            p->setHidden(!(p->text(0) + ' ' + p->text(1) + ' ' + p->text(2)).contains(want, Qt::CaseInsensitive));
+        }
+    }
+
+    // ---- networks: ports ----
+
+    static bool everyone(const QString &ip) { return ip.isEmpty() || ip == "0.0.0.0" || ip == "::"; }
+
+    struct Published {
+        QString id, name, ip, inside; // inside is like 80/tcp
+        int here;
+        bool up;
+    };
+    QList<Published> published() const {
+        QList<Published> out;
+        QSet<QString> seen; // Docker lists IPv4 and IPv6 apart
+        const auto add = [&](const Published &p) {
+            const QString key = p.id + p.inside + QString::number(p.here) + (everyone(p.ip) ? QString() : p.ip);
+            if (p.here && !seen.contains(key)) seen << key, out << p;
+        };
+        for (const auto &c : known) {
+            const QString id = c["Id"].toString();
+            if (isUp(c)) {
+                for (const QJsonValue p : c["Ports"].toArray()) add({id, nameOf(c), p["IP"].toString(), QString("%1/%2").arg(p["PrivatePort"].toInt()).arg(p["Type"].toString()), p["PublicPort"].toInt(), true});
+                continue;
+            }
+            const auto wanted = stoppedDetails.value(id).value("HostConfig")["PortBindings"].toObject();
+            for (auto it = wanted.begin(); it != wanted.end(); ++it) {
+                for (const QJsonValue b : it.value().toArray()) add({id, nameOf(c), b["HostIp"].toString(), it.key(), b["HostPort"].toString().toInt(), false});
+            }
+        }
+        return out;
+    }
+
+    void showPorts() {
+        const auto all = published();
+        QJsonArray list;
+        for (qsizetype i = 0; i < all.size(); i++) list << QJsonObject{{"n", i}};
+        fill(ports, list, [&](const QJsonObject &o) {
+            const auto &p = all[o["n"].toInt()];
+            const bool udp = p.inside.endsWith("/udp"), open = everyone(p.ip);
+            const auto taken = std::find_if(all.begin(), all.end(), [&](const Published &x) { return x.up && !p.up && x.here == p.here && x.inside.section('/', 1) == p.inside.section('/', 1) && (open || everyone(x.ip) || x.ip == p.ip); });
+            auto *row = new Row;
+            List::height(row, 48);
+            row->number(0, QString::number(p.here) + (udp ? "/udp" : ""), p.here);
+            row->setData(0, Qt::UserRole, p.id);
+            row->number(1, p.inside, p.inside.section('/', 0, 0).toInt());
+            row->setText(2, p.name);
+            row->setText(3, taken != all.end() ? "Taken by " + taken->name : !p.up ? "Not running" : open ? "Every computer" : p.ip.startsWith("127.") || p.ip == "::1" ? "This computer" : p.ip);
+            row->setData(3, List::Pill, int(taken != all.end() ? Tone::Bad : !p.up ? Tone::Plain : open ? Tone::Wait : Tone::Good));
+            QStringList can;
+            if (!p.up) can << "search|What uses this port?";
+            if (ownEngine) can << "rename|Change ports" << (open ? "lock|Only for this computer" : "network|Open to other computers");
+            if (p.up && !udp) can << "globe|Open in browser";
+            row->setData(4, List::Buttons, can);
+            return row;
+        });
+        shelves[Networks]->setCurrentIndex(all.isEmpty());
+        const auto open = std::count_if(all.begin(), all.end(), [](const Published &p) { return p.up && everyone(p.ip); });
+        const QStringList about{networkList.isEmpty() ? QString() : plural(networks->topLevelItemCount(), "network"), open ? plural(open, "port") + " open to every computer" : QString()};
+        subtitle[Networks]->setText(about.join(open && !about[0].isEmpty() ? ", " : "") + ' ');
+        dressNetworkTools();
+        fillTester();
+        showFindings();
+        filterNetworks();
+    }
+
+    void askPort(const QString &port) {
+        if (port.isEmpty()) return portField->setFocus();
+        portField->setText(port);
+        portAnswer->setText("Looking");
+        runner({"doctor", port}, [=, this](bool ok, const QByteArray &out) { if (portField->text() == port) portAnswer->setText(ok ? QString::fromUtf8(out).trimmed() : lastWords(out)); });
+    }
+
+    // Who can connect to a published port. The rest of the container's settings stay.
+    void setOpen(const QString &id, const QString &inside, bool open) {
+        get("/containers/" + id + "/json", [=, this](const QJsonDocument &d) {
+            auto all = d["HostConfig"]["PortBindings"].toObject();
+            QJsonArray list;
+            for (const QJsonValue v : all[inside].toArray()) {
+                auto b = v.toObject();
+                b["HostIp"] = open ? "" : "127.0.0.1";
+                if (!list.contains(b)) list << b;
+            }
+            const QString name = d["Name"].toString().mid(1);
+            if (list.isEmpty()) return warn(name + " gets a new port at every start. Press Change ports to give it one of its own."); // from -P
+            all[inside] = list;
+            const QString project = d["Config"]["Labels"].toObject().value("com.docker.compose.project").toString(), port = list.first().toObject()["HostPort"].toString();
+            const QString what = open ? "Anyone in the same network as this computer can then connect to it." : "Other computers cannot connect to it any more. This computer and other containers still can.";
+            if (!sure(open ? "Open port " + port + " to other computers?" : "Keep port " + port + " to this computer?",
+                    what + (d["State"]["Running"].toBool() ? "\n\n" + name + " is stopped and started again for this." : "") + (project.isEmpty() ? "" : "\n\nWhen the compose file of " + project + " changes, what that file says counts again. To keep it, write " + (open ? "" : "127.0.0.1:") + port + ":" + inside.section('/', 0, 0) + " there."), open ? "Open it" : "Only this computer")) return;
+            toast->say("Changing " + name, Tone::Plain, 0);
+            inTurn({{"POST", "/_cr8/containers/" + id + "/edit", {{"PortBindings", all}}}}, open ? "Port " + port + " is open to other computers" : "Only this computer reaches port " + port);
+        });
+    }
+
+    // ---- networks: changing them ----
+
+    struct Step {
+        QByteArray method;
+        QString path;
+        QJsonObject body;
+    };
+    // One call after the other, until one fails.
+    void inTurn(QList<Step> steps, const QString &success) {
+        if (steps.isEmpty()) return good(success), refresh();
+        const auto s = steps.takeFirst();
+        call(s.method, s.path, s.body.isEmpty() ? QByteArray() : QJsonDocument(s.body).toJson(QJsonDocument::Compact), [=, this](auto &) { inTurn(steps, success); }, [this](const QString &e, int) { warn(e); refresh(); });
+    }
+    static Step joinStep(const QString &net, const QString &id, const QJsonObject &end = {}) { return {"POST", "/networks/" + enc(net) + "/connect", {{"Container", id}, {"EndpointConfig", end}}}; }
+    static Step leaveStep(const QString &net, const QString &id) { return {"POST", "/networks/" + enc(net) + "/disconnect", {{"Container", id}, {"Force", true}}}; }
+
+    // The frame of the two dialogs: fields, a line for what is wrong, and the buttons.
+    struct Ask {
+        QDialog *d;
+        QVBoxLayout *l;
+        QLabel *wrong;
+        Button *yes;
+    };
+    Ask ask(const char *name, const QString &title, const QString &button) {
+        auto *d = new QDialog(this);
+        d->setObjectName(name);
+        d->setAttribute(Qt::WA_DeleteOnClose);
+        d->setWindowTitle(title);
+        auto *all = new QVBoxLayout(d);
+        all->setContentsMargins(24, 20, 24, 20);
+        all->setSpacing(6);
+        all->setSizeConstraint(QLayout::SetFixedSize);
+        auto *l = new QVBoxLayout;
+        l->setSpacing(6);
+        all->addLayout(l);
+        auto *wrong = words({});
+        wrong->setMinimumWidth(440);
+        wrong->setMaximumWidth(440);
+        wrong->setStyleSheet("color: " + Colors::now().red.name());
+        wrong->hide();
+        all->addWidget(wrong);
+        auto *no = new Button(Button::Plain, {}, "Cancel"), *yes = new Button(Button::Primary, "check", button);
+        no->setAutoDefault(false);
+        yes->setDefault(true);
+        connect(no, &QPushButton::clicked, d, &QDialog::reject);
+        auto *foot = new QHBoxLayout;
+        foot->addStretch();
+        foot->addWidget(no);
+        foot->addWidget(yes);
+        all->addSpacing(10);
+        all->addLayout(foot);
+        return {d, l, wrong, yes};
+    }
+    static void titled(QVBoxLayout *l, const QString &title, const QString &about, QWidget *field) {
+        auto *t = label(title, 1, QFont::DemiBold);
+        t->setBuddy(field);
+        l->addSpacing(6);
+        l->addWidget(t);
+        if (!about.isEmpty()) {
+            auto *a = words(about, true);
+            a->setFixedWidth(440);
+            l->addWidget(a);
+        }
+        l->addWidget(field);
+    }
+
+    // Containers with a tick each. Returns the ids of those that are ticked.
+    std::function<QStringList()> pickContainers(QVBoxLayout *l, const QString &title, const QString &notIn, const QStringList &ticked, const std::function<void()> &changed = {}) {
+        auto *w = new QWidget;
+        auto *all = new QVBoxLayout(w);
+        all->setContentsMargins(0, 0, 0, 0);
+        all->setSpacing(2);
+        QList<std::pair<QString, QString>> list;
+        for (const auto &c : std::as_const(known)) if (ownNetwork(c) && (notIn.isEmpty() || !endsOf(c).contains(notIn))) list << std::pair(nameOf(c), c["Id"].toString());
+        std::sort(list.begin(), list.end());
+        auto ticks = std::make_shared<QList<std::pair<QPointer<Tick>, QString>>>();
+        for (const auto &[name, id] : std::as_const(list)) {
+            auto *t = new Tick(name);
+            t->setChecked(ticked.contains(id));
+            if (changed) connect(t, &QCheckBox::toggled, w, changed);
+            *ticks << std::pair(QPointer(t), id);
+            all->addWidget(t);
+        }
+        if (list.isEmpty()) all->addWidget(label("There are no others", 1, QFont::Normal, true));
+        auto *area = new Fitted(w);
+        area->setMaximumHeight(210);
+        area->setFixedHeight(qMin(210, w->sizeHint().height()));
+        titled(l, title, {}, area);
+        return [ticks] {
+            QStringList out;
+            for (const auto &[t, id] : *ticks) if (t && t->isChecked()) out << id;
+            return out;
+        };
+    }
+
+    // Everything that is in use, by networks or by this computer.
+    QList<Range> usedRanges(const QString &except = {}) const {
+        auto out = local;
+        for (const QJsonValue n : networkList) if (const auto r = rangeOf(n.toObject()); r && n["Name"] != except) out << *r;
+        return out;
+    }
+    // What is wrong with a range someone typed. Empty: nothing.
+    QString rangeProblem(const QString &text, const QString &except = {}) const {
+        const auto r = parseRange(text);
+        if (!r || r->size < 8 || r->size > 30) return "Write addresses like 10.50.0.0/24. The number at the end is from 8 to 30, and a smaller one means more addresses.";
+        for (const QJsonValue n : networkList) if (const auto o = rangeOf(n.toObject()); o && n["Name"] != except && o->overlaps(*r)) return QString("The network %1 already uses %2.").arg(n["Name"].toString(), o->text());
+        for (const auto &o : local) if (o.overlaps(*r)) return QString("This computer already uses %1, at %2.").arg(o.text(), o.from);
+        return {};
+    }
+
+    void networkDialog(const QStringList &ticked = {}) {
+        if (findChild<QDialog *>("network")) return;
+        const auto a = ask("network", "New network", "Create");
+        auto *name = new QLineEdit, *range = new QLineEdit;
+        name->setObjectName("name"), range->setObjectName("range");
+        name->setPlaceholderText("Like shop");
+        const QString free = freeRange(usedRanges());
+        range->setPlaceholderText(free.isEmpty() ? "Like 10.50.0.0/24" : "Chosen for you, like " + free);
+        titled(a.l, "Name", "Containers in it find each other by their names.", name);
+        titled(a.l, "Addresses", {}, range);
+        auto *closed = new Tick("Keep it apart from the internet and from other computers");
+        a.l->addWidget(closed);
+        const auto picked = pickContainers(a.l, "Containers", {}, ticked);
+        connect(a.yes, &QPushButton::clicked, a.d, [=, this] {
+            const auto say = [=](const QString &t) { a.wrong->setText(t), a.wrong->show(); };
+            const QString called = name->text().trimmed(), typed = range->text().trimmed();
+            static const QRegularExpression form("^[A-Za-z0-9][A-Za-z0-9_.-]*$");
+            if (!form.match(called).hasMatch()) return say("The name may have letters, numbers and . _ - and starts with a letter or number.");
+            if (!typed.isEmpty()) if (const QString p = rangeProblem(typed); !p.isEmpty()) return say(p);
+            // The engine cannot see everything: on a Mac it is in a machine of its own, and knows nothing of the Mac's VPN.
+            QList<Range> theirs;
+            for (const QJsonValue n : std::as_const(networkList)) if (const auto r = rangeOf(n.toObject())) theirs << *r;
+            const QString best = freeRange(usedRanges()), subnet = !typed.isEmpty() ? typed : best != freeRange(theirs) ? best : QString();
+            QJsonObject body{{"Name", called}, {"Driver", os == "windows" ? "nat" : "bridge"}, {"Internal", closed->isChecked()}, {"CheckDuplicate", true}};
+            if (!subnet.isEmpty()) body["IPAM"] = QJsonObject{{"Driver", "default"}, {"Config", QJsonArray{QJsonObject{{"Subnet", subnet}}}}};
+            QList<Step> joins;
+            for (const auto &id : picked()) joins << joinStep(called, id);
+            a.yes->setEnabled(false);
+            call("POST", "/networks/create", QJsonDocument(body).toJson(QJsonDocument::Compact), [=, this, d = QPointer(a.d)](auto &) {
+                if (d) d->accept();
+                inTurn(joins, "Created the network " + called + (joins.isEmpty() ? QString() : " with " + plural(joins.size(), "container")));
+            }, [=, this, d = QPointer(a.d)](const QString &e, int) { d ? (a.yes->setEnabled(true), say(e)) : warn(e); });
+        });
+        name->setFocus();
+        a.d->open();
+    }
+
+    void connectDialog(const QString &net, const QStringList &ticked = {}) {
+        if (findChild<QDialog *>("connect-network")) return;
+        const auto a = ask("connect-network", "Connect to " + net, "Connect");
+        auto *names = new QLineEdit, *address = new QLineEdit;
+        names->setObjectName("aliases"), address->setObjectName("address");
+        names->setPlaceholderText("Optional, like db");
+        const auto range = rangeOf(network(net));
+        address->setPlaceholderText("Optional" + (range ? ", in " + range->text() : QString()));
+        auto picked = std::make_shared<std::function<QStringList()>>();
+        // Both belong to one container.
+        const auto check = [=] {
+            const auto n = (*picked)().size();
+            a.yes->setEnabled(n);
+            names->setEnabled(n == 1), address->setEnabled(n == 1);
+        };
+        *picked = pickContainers(a.l, "Containers", net, ticked, check);
+        if (!builtIn(net)) titled(a.l, "Other names", "The others in this network can use these as well as its own name.", names);
+        else names->setParent(a.d), names->hide();
+        titled(a.l, "Fixed address", "It keeps this one at every start.", address);
+        auto *about = words("They stay in their other networks too, and nothing restarts. If compose makes one of them again, it is only in what its file says.", true);
+        about->setFixedWidth(440);
+        a.l->addWidget(about);
+        check();
+        connect(a.yes, &QPushButton::clicked, a.d, [=, this] {
+            const auto say = [=](const QString &t) { a.wrong->setText(t), a.wrong->show(); };
+            const auto ids = (*picked)();
+            QJsonObject end;
+            if (ids.size() == 1) {
+                const auto also = names->text().split(QRegularExpression("[,\\s]+"), Qt::SkipEmptyParts);
+                if (!also.isEmpty()) end["Aliases"] = QJsonArray::fromStringList(also);
+                if (const QString ip = address->text().trimmed(); !ip.isEmpty()) {
+                    const auto parsed = parseAddress(ip);
+                    if (!parsed || (range && !range->overlaps({*parsed, 32, {}}))) return say(ip + " is not an address in this network" + (range ? ", which has " + range->text() : QString()) + ".");
+                    end["IPAMConfig"] = QJsonObject{{"IPv4Address", ip}};
+                }
+            }
+            QList<Step> steps;
+            for (const auto &id : ids) steps << joinStep(net, id, end);
+            a.d->accept();
+            inTurn(steps, "Connected " + (ids.size() == 1 ? nameOf(known.value(ids[0])) : plural(ids.size(), "container")) + " to " + net);
+        });
+        a.d->open();
+    }
+
+    void disconnect(const QString &net, const QString &id) {
+        const auto c = known.value(id);
+        QStringList about{"The other containers in " + net + " cannot reach it any more, and it cannot reach them."};
+        if (endsOf(c).size() == 1) about << "It is in no other network, so it is cut off from everything, also from the internet.";
+        else if (isUp(c) && !webPorts({c}).isEmpty()) about << "If its published ports stop answering, restart it: they lead to its address in one of its networks.";
+        if (!projectOf(c).isEmpty()) about << "Its compose file connects it again when " + projectOf(c) + " is made again.";
+        if (sure("Disconnect " + nameOf(c) + " from " + net + "?", about.join("\n\n"), "Disconnect")) inTurn({leaveStep(net, id)}, "Disconnected " + nameOf(c) + " from " + net);
+    }
+
+    // Docker refuses while containers are in it, and does not say how to go on. Here they are disconnected first.
+    void removeNetworks(const QStringList &names) {
+        if (names.isEmpty()) return;
+        QList<Step> steps;
+        QStringList inside, alone;
+        bool leads = false;
+        for (const auto &net : names) {
+            for (const auto &c : membersOf(net)) {
+                inside << nameOf(c);
+                if (endsOf(c).size() == 1) alone << nameOf(c);
+                else leads |= isUp(c) && !webPorts({c}).isEmpty();
+                steps << leaveStep(net, c["Id"].toString());
+            }
+            steps << Step{"DELETE", "/networks/" + enc(net), {}};
+        }
+        QStringList about;
+        if (names.size() > 1) about << names.join(", ");
+        about << (inside.isEmpty() ? "No container uses " + QString(names.size() == 1 ? "it" : "them") + ". Compose makes the networks of a project again when it starts." : "These are disconnected first: " + inside.join(", ") + ".");
+        if (!alone.isEmpty()) about << "In no other network, and then cut off from everything: " + alone.join(", ") + ".";
+        if (leads) about << "If published ports stop answering, restart their container: they lead to its address in one of its networks.";
+        const QString what = names.size() == 1 ? names.first() : plural(names.size(), "network");
+        if (sure("Delete " + what + "?", about.join("\n\n"), inside.isEmpty() ? "Delete" : "Disconnect and delete")) inTurn(steps, "Deleted " + what);
+    }
+
+    // To get out of the way of a VPN, for example. The service does it, also when this window closes meanwhile.
+    void moveNetwork(const QString &net) {
+        if (findChild<QDialog *>("move-network")) return;
+        const auto a = ask("move-network", "Change the addresses of " + net, "Change");
+        auto *range = new QLineEdit(freeRange(usedRanges()));
+        range->setObjectName("range");
+        titled(a.l, "Addresses", "This range is free, here and in the networks this computer is connected to.", range);
+        QStringList running;
+        for (const auto &c : membersOf(net)) if (isUp(c)) running << nameOf(c);
+        const QString project = network(net).value("Labels")["com.docker.compose.project"].toString();
+        auto *about = words((running.isEmpty() ? "No running container is in it, so nothing is interrupted." : "These are stopped and started again: " + running.join(", ") + ".")
+            + (project.isEmpty() ? "" : " After compose down, " + project + " gets another range. To keep this one, write it into the compose file under networks, ipam."), true);
+        about->setFixedWidth(440);
+        a.l->addSpacing(4);
+        a.l->addWidget(about);
+        connect(a.yes, &QPushButton::clicked, a.d, [=, this] {
+            const auto say = [=](const QString &t) { a.wrong->setText(t), a.wrong->show(); };
+            const QString typed = range->text().trimmed();
+            if (const QString p = rangeProblem(typed); !p.isEmpty()) return say(p);
+            a.yes->setEnabled(false);
+            a.yes->become(Button::Primary, "restart", "Changing");
+            call("POST", "/_cr8/networks/move?name=" + enc(net) + "&subnet=" + enc(typed), {}, [=, this, d = QPointer(a.d)](auto &) {
+                if (d) d->accept();
+                good(net + " now has " + typed);
+                refresh();
+            }, [=, this, d = QPointer(a.d)](const QString &e, int) {
+                refresh();
+                if (!d) return warn(e);
+                a.yes->setEnabled(true);
+                a.yes->become(Button::Primary, "check", "Change");
+                say(e);
+            });
+        });
+        a.d->open();
+    }
+
+    // ---- networks: what is wrong ----
+
+    QList<Finding> findings() const {
+        QList<Finding> out;
+        auto *me = const_cast<Window *>(this);
+        for (const QJsonValue v : networkList) {
+            const QString net = v["Name"].toString();
+            const auto range = rangeOf(v.toObject());
+            if (!range || membersOf(net).isEmpty()) continue;
+            const Range *clash = nullptr;
+            for (const auto &r : local) if (r.overlaps(*range) && (!clash || (clash->size == 32 && r.size < 32))) clash = &r;
+            if (!clash) continue;
+            const bool fixed = builtIn(net);
+            out << Finding{Tone::Bad, QString("%1 has the same addresses as a network of this computer: %2 is also at %3, which can be your Wi-Fi or a VPN. Containers in it cannot reach anything there.").arg(net, clash->text(), clash->from) + (fixed ? " This one is always there and cannot change, so put its containers into a network of their own." : ""),
+                fixed ? "New network" : "Change addresses", [=] { fixed ? me->networkDialog() : me->moveNetwork(net); }};
+        }
+        for (const auto &c : known) {
+            const auto ends = endsOf(c);
+            for (auto it = ends.begin(); it != ends.end() && !networkList.isEmpty(); ++it) {
+                if (isUp(c) || !ownNetwork(c) || !network(it.key()).isEmpty()) continue;
+                const QString net = it.key();
+                out << Finding{Tone::Bad, QString("%1 cannot start, because its network %2 was deleted.").arg(nameOf(c), net), ownEngine ? "Create it again" : QString(), [=] { me->inTurn({{"POST", "/networks/create", {{"Name", net}}}}, "Created the network " + net); }};
+            }
+        }
+        // Usually without a good password, and found by strangers within hours when a computer is on the internet.
+        static const QHash<int, QString> guarded{{5432, "PostgreSQL"}, {3306, "MySQL"}, {27017, "MongoDB"}, {6379, "Redis"}, {9200, "Elasticsearch"}, {1433, "SQL Server"}, {11211, "Memcached"}, {5984, "CouchDB"}, {8086, "InfluxDB"}, {2375, "Docker"}, {5672, "RabbitMQ"}, {9042, "Cassandra"}, {2379, "etcd"}};
+        for (const auto &p : published()) {
+            const auto what = guarded.value(p.inside.section('/', 0, 0).toInt());
+            if (!p.up || !everyone(p.ip) || what.isEmpty() || p.inside.endsWith("/udp")) continue;
+            out << Finding{Tone::Wait, QString("Other computers can connect to %1, which looks like %2, at port %3. Containers do not need that to reach it.").arg(p.name, what).arg(p.here), ownEngine ? "Only this computer" : QString(), [=] { me->setOpen(p.id, p.inside, false); }};
+        }
+        QStringList nameless, ids;
+        for (const auto &c : membersOf("bridge")) if (isUp(c) && endsOf(c).size() == 1) nameless << nameOf(c), ids << c["Id"].toString();
+        if (nameless.size() > 1) out << Finding{Tone::Plain, nameless.join(", ") + " are only in the default network, where containers cannot find each other by name. In a network of their own they can.", "New network", [=] { me->networkDialog(ids); }};
+        return out;
+    }
+
+    static void clear(QLayout *l) {
+        while (auto *i = l->takeAt(0)) {
+            if (auto *w = i->widget()) w->hide(), w->deleteLater();
+            delete i;
+        }
+    }
+    // A sign, what it is about, and maybe a button that does something about it.
+    QWidget *findingRow(const Finding &f) {
+        auto *w = new QWidget;
+        auto *l = new QHBoxLayout(w);
+        l->setContentsMargins(0, 2, 0, 2);
+        l->setSpacing(10);
+        auto *sign = new QLabel;
+        QPixmap image(QSize(20, 20) * 2);
+        image.fill(Qt::transparent);
+        QPainter p(&image);
+        drawIcon(&p, f.tone == Tone::Good ? "check" : f.tone == Tone::Plain ? "help" : "warning", image.rect(), Colors::now().of(f.tone));
+        p.end();
+        image.setDevicePixelRatio(2);
+        sign->setPixmap(image);
+        l->addWidget(sign);
+        l->addWidget(words(f.text), 1);
+        if (!f.button.isEmpty()) {
+            auto *b = new Button(Button::Plain, {}, f.button);
+            connect(b, &QPushButton::clicked, this, f.fix);
+            l->addWidget(b);
+        }
+        return w;
+    }
+
+    void showFindings() {
+        const auto all = findings();
+        QString now = Colors::now().text.name();
+        for (const auto &f : all) now += '\n' + f.text + f.button;
+        const auto real = std::count_if(all.begin(), all.end(), [](const Finding &f) { return f.tone != Tone::Plain; });
+        netSegments[2]->setText(real ? QString("Check (%1)").arg(real) : "Check");
+        netSegments[2]->updateGeometry();
+        if (now == findingsShown) return; // nothing moves under someone's pointer
+        findingsShown = now;
+        auto *l = netFindings->layout();
+        clear(l);
+        for (const auto &f : all) l->addWidget(findingRow(f));
+        if (all.isEmpty()) l->addWidget(findingRow({Tone::Good, "Nothing is wrong with the networks: no range is used twice, and no database is open to other computers.", {}, {}}));
+    }
+
+    // ---- networks: testing a connection ----
+
+    void fillTester() {
+        tester->setVisible(os != "windows"); // it needs what Linux containers have
+        QList<std::pair<QString, QString>> up;
+        for (const auto &c : std::as_const(known)) if (c["State"] == "running") up << std::pair(nameOf(c), c["Id"].toString());
+        std::sort(up.begin(), up.end());
+        const auto set = [](QComboBox *box, const QList<std::pair<QString, QString>> &list) {
+            if (box->view()->isVisible()) return;
+            QStringList have, want;
+            for (int i = 0; i < box->count(); i++) have << box->itemText(i) + box->itemData(i).toString();
+            for (const auto &[name, id] : list) want << name + id;
+            if (have == want) return;
+            const auto was = box->currentData();
+            const QSignalBlocker quiet(box);
+            box->clear();
+            for (const auto &[name, id] : list) box->addItem(name, id);
+            box->setCurrentIndex(qMax(0, box->findData(was)));
+        };
+        const bool first = testTo->count() == 0;
+        set(testFrom, up);
+        set(testTo, up + QList<std::pair<QString, QString>>{{"The internet", "internet"}, {"This computer", "host"}});
+        if (first && up.size() > 1) testTo->setCurrentIndex(1);
+        if (first) suggestPort();
+        testButton->setEnabled(!up.isEmpty());
+    }
+
+    void suggestPort() {
+        const QString to = testTo->currentData().toString();
+        QStringList ports;
+        for (const QJsonValue p : known.value(to)["Ports"].toArray()) if (p["Type"] == "tcp" && p["PrivatePort"].toInt()) ports << QString::number(p["PrivatePort"].toInt());
+        ports.removeDuplicates();
+        testPort->clear();
+        testPort->addItems(to == "internet" ? QStringList{"443"} : ports);
+        testPort->setCurrentIndex(testPort->count() ? 0 : -1);
+    }
+
+    void showResults(const QList<Finding> &all) {
+        clear(netResults->layout());
+        for (const auto &f : all) netResults->layout()->addWidget(findingRow(f));
+    }
+
+    // Finds out what the settings say, then what listens in the other container, and then really connects.
+    void testConnection() {
+        const int asked = ++testsAsked;
+        const auto from = known.value(testFrom->currentData().toString());
+        const QString to = testTo->currentData().toString(), a = nameOf(from), port = testPort->currentText().trimmed();
+        const auto fail = [this](const QString &text, const QString &button = {}, std::function<void()> fix = {}) { showResults({{Tone::Bad, text, button, fix}}); };
+        if (from.isEmpty()) return;
+        if (port.isEmpty()) return testPort->setFocus(), fail("Which port? The one the program uses inside its container, not the published one.");
+        const auto mine = endsOf(from);
+        if (from["HostConfig"]["NetworkMode"] == "none" || (mine.isEmpty() && ownNetwork(from))) return fail(a + " is in no network, so it reaches nothing.", ownNetwork(from) ? "New network" : QString(), [=, this] { networkDialog({from["Id"].toString()}); });
+        QList<Finding> found;
+        const auto later = [=, this] { return asked == testsAsked; };
+        const auto start = [=, this](const QString &host, const QList<Finding> &before, const QString &hint) {
+            probe(from["Id"].toString(), host, port, [=, this](const QString &said) {
+                if (!later()) return;
+                auto all = before;
+                const bool open = said.contains("open"), shut = said.contains("shut"), nameless = said.contains("nameless");
+                if (open) all << Finding{Tone::Good, QString("It works: %1 reaches %2:%3.").arg(a, host, port), "Copy", [=, this] { copy(host + ':' + port); }};
+                else if (nameless) all << Finding{Tone::Bad, QString("%1 cannot find out the address of %2.").arg(a, host) + (to == "internet" ? " Its DNS server does not answer. A VPN or company network can be the reason: run the container with --dns and the server they use." : ""), {}, {}};
+                else if (shut) all << Finding{Tone::Bad, QString("%1 knows where %2 is, but nothing answers at port %3.").arg(a, host, port) + hint, {}, {}};
+                else all << Finding{Tone::Plain, a + " has no program that could try it (bash, curl or nc), so this is only what the settings say.", {}, {}};
+                showResults(all);
+            });
+        };
+        showResults({{Tone::Plain, "Trying", {}, {}}});
+        if (to == "internet") {
+            bool closed = !mine.isEmpty();
+            for (const auto &net : mine.keys()) closed &= network(net)["Internal"].toBool();
+            if (closed && ownNetwork(from)) return fail(a + " is only in networks that are kept apart from the internet: " + mine.keys().join(", ") + ".", "New network", [=, this] { networkDialog({from["Id"].toString()}); });
+            return start("example.com", {}, " A firewall or VPN can be in the way.");
+        }
+        if (to == "host") return start("host.docker.internal", {}, " In a container, localhost is the container itself, so this name is right. But the program on this computer has to listen on every address (0.0.0.0), not only on 127.0.0.1.");
+
+        const auto other = known.value(to);
+        const QString b = nameOf(other);
+        if (other.isEmpty()) return fail("It does not run any more.");
+        if (from["Id"] == other["Id"]) return start("localhost", {}, " Nothing listens there.");
+        const QString around = other["HostConfig"]["NetworkMode"].toString();
+        if (around == "host") return start("host.docker.internal", {{Tone::Plain, b + " uses this computer's own network, so its name there is host.docker.internal.", {}, {}}}, {});
+        const auto theirs = endsOf(other);
+        QStringList common;
+        for (const auto &net : mine.keys()) if (theirs.contains(net)) common << net;
+        std::stable_sort(common.begin(), common.end(), [](const QString &x, const QString &y) { return !builtIn(x) && builtIn(y); });
+        if (common.isEmpty()) {
+            QString net; // one that can be joined, and better not the default one
+            for (const auto &n : theirs.keys()) if (net.isEmpty() || builtIn(net)) net = n;
+            const bool can = !net.isEmpty() && ownNetwork(from) && ownNetwork(other);
+            if (!can) return fail(QString("%1 and %2 have no network in common, so they cannot reach each other.").arg(a, b));
+            if (builtIn(net)) return fail(QString("%1 and %2 have no network in common, so they cannot reach each other.").arg(a, b), "New network", [=, this] { networkDialog({from["Id"].toString(), to}); });
+            return fail(QString("%1 and %2 have no network in common, so they cannot reach each other.").arg(a, b), "Connect " + a + " to " + net, [=, this] { inTurn({joinStep(net, from["Id"].toString())}, "Connected " + a + " to " + net + ". Test it again."); });
+        }
+        const QString net = common.first();
+        QString host = calledIn(other, net).value(1, b); // the short name from a compose file, if it has one
+        if (builtIn(net)) {
+            host = theirs.value(net)["IPAddress"].toString();
+            found << Finding{Tone::Wait, QString("They only share the default network, where names do not work. %1 has to use the address %2, which can change at the next start.").arg(a, host), "New network", [=, this] { networkDialog({from["Id"].toString(), to}); }};
+        } else found << Finding{Tone::Good, QString("Both are in %1, where %2 is called %3.").arg(net, b, host), {}, {}};
+        runner({"exec", to, "sh", "-c", "cat /proc/net/tcp /proc/net/tcp6 2>/dev/null; true"}, [=, this](bool ok, const QByteArray &out) {
+            if (!later()) return;
+            auto all = found;
+            const auto heard = listenersIn(QString::fromUtf8(out));
+            const int n = port.toInt();
+            if (ok && heard.contains(n) && !heard[n]) {
+                all << Finding{Tone::Bad, QString("The program in %1 only listens on 127.0.0.1, which nobody outside its container reaches. Tell it to listen on 0.0.0.0, often with a setting called HOST or --host. Publishing the port does not help either.").arg(b), {}, {}};
+                return showResults(all);
+            }
+            if (ok && !heard.contains(n)) {
+                QStringList open;
+                for (auto it = heard.begin(); it != heard.end(); ++it) if (it.value()) open << QString::number(it.key());
+                all << Finding{Tone::Bad, QString("Nothing in %1 listens on port %2.").arg(b, port) + (open.isEmpty() ? " It listens on none: is it still starting?" : " It listens on " + open.join(", ") + ". Between containers the port inside counts, not the published one."), {}, {}};
+                return showResults(all);
+            }
+            start(host, all, " A firewall inside one of the containers can be the reason.");
+        });
+    }
+
+    // Says "open", "shut", "nameless" when the name leads nowhere, or nothing when the container has no program for it.
+    void probe(const QString &id, const QString &host, const QString &port, const std::function<void(const QString &)> &done) {
+        static const QString script = R"(if command -v getent >/dev/null 2>&1 && ! getent hosts "$1" >/dev/null 2>&1; then echo nameless; exit; fi
+if command -v bash >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
+  if timeout 4 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$1" "$2" >/dev/null 2>&1; then echo open; else echo shut; fi
+elif command -v curl >/dev/null 2>&1; then
+  curl -s --noproxy '*' --connect-timeout 4 -m 5 -o /dev/null "http://$1:$2"
+  case $? in 6) echo nameless;; 7) echo shut;; 28) echo shut;; *) echo open;; esac
+elif command -v nc >/dev/null 2>&1; then
+  if nc -z -w 4 "$1" "$2" </dev/null >/dev/null 2>&1; then echo open; else echo shut; fi
+fi)";
+        runner({"exec", id, "sh", "-c", script, "sh", host, port}, [=](bool, const QByteArray &out) { done(QString::fromUtf8(out).trimmed()); });
     }
 
     // ---- free up space ----

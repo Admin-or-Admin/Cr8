@@ -69,6 +69,12 @@ fn range(s: &str) -> Option<(Ipv4Addr, u8)> {
     Some((Ipv4Addr::from(u32::from(ip.parse::<Ipv4Addr>().ok()?) & mask), prefix))
 }
 
+/// The ranges in what `ip route` says. A VPN that takes all traffic adds 0.0.0.0/1 and 128.0.0.0/1. Those are ways out like
+/// the default route, and no network of their own: counted as one, they would leave no address for any container.
+fn routed(text: &str) -> Vec<(Ipv4Addr, u8)> {
+    text.lines().filter_map(|l| l.split_whitespace().find(|w| w.contains('.') && !w.starts_with("127.")).and_then(range)).filter(|r| r.1 >= 8).collect()
+}
+
 pub struct Nets {
     file: PathBuf,
     pub list: Mutex<Vec<Net>>,
@@ -189,8 +195,7 @@ impl Nets {
     fn taken(&self) -> Vec<(Ipv4Addr, u8)> {
         let out = std::process::Command::new("ip").args(["-4", "route", "show", "table", "all"]).output();
         let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-        let routes = text.lines().filter_map(|l| l.split_whitespace().find(|w| w.contains('.') && !w.starts_with("127.")).and_then(range));
-        routes.filter(|r| r.1 > 0).chain(self.list.lock().unwrap().iter().map(|n| (n.first, n.prefix))).collect()
+        routed(&text).into_iter().chain(self.list.lock().unwrap().iter().map(|n| (n.first, n.prefix))).collect()
     }
 
     fn remove(&self, net: &Net) -> Res<()> {
@@ -1017,5 +1022,7 @@ mod tests {
         assert!(overlap(r("10.0.0.0/8"), r("10.210.0.0/24")) && overlap(r("10.210.0.0/24"), r("10.0.0.0/8")));
         assert!(!overlap(r("10.210.0.0/24"), r("10.210.1.0/24")) && overlap(r("0.0.0.0/0"), r("1.2.3.4")));
         assert!(range("10.0.0.0/33").is_none() && range("x/8").is_none());
+        let vpn = "0.0.0.0/1 via 10.8.0.1 dev tun0\ndefault via 192.168.1.1 dev eth0\n128.0.0.0/1 via 10.8.0.1 dev tun0\n10.8.0.0/24 dev tun0 scope link\nlocal 127.0.0.1 dev lo\n";
+        assert_eq!(routed(vpn), [r("192.168.1.1"), r("10.8.0.0/24")], "a VPN for everything does not use up every range");
     }
 }
