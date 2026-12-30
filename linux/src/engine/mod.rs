@@ -912,7 +912,7 @@ impl Native {
                 let l = match both {
                     Some(l) => l,
                     None => tokio::net::TcpListener::bind((crate::first(ip, "0.0.0.0"), *host)).await.map_err(|e| {
-                        let who = platform::port_blocked(*host).unwrap_or_else(|| e.to_string());
+                        let who = crate::names::blocked(*host).or_else(|| platform::port_blocked(*host)).unwrap_or_else(|| e.to_string());
                         format!("Bind for {}:{host} failed: port is already allocated. {who}", crate::first(ip, "0.0.0.0"))
                     })?,
                 };

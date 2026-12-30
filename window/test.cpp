@@ -28,6 +28,7 @@ public:
     QJsonDocument edited, changed;
     QStringList snapped{""};
     QStringList asked; // what was done to networks
+    QString named; // how names were turned on
     double said = 0; // what went between the containers
     FakeService() {
         listen(QString("cr8-window-test-%1").arg(QCoreApplication::applicationPid()));
@@ -43,6 +44,7 @@ public:
                     const auto line = in.left(in.indexOf("\r\n")).split(' ');
                     sent = in.mid(end + 4, size);
                     in.remove(0, end + 4 + size);
+                    if (line[1].startsWith("/_cr8/names?")) named = QString::fromUtf8(line[1]);
                     answer(s, line[0], QString::fromUtf8(line[1]).section('?', 0, 0), QUrlQuery(QString::fromUtf8(line[1]).section('?', 1)).queryItemValue("path", QUrl::FullyDecoded));
                 }
             });
@@ -82,6 +84,12 @@ private:
         if (path == "/networks") {
             const auto net = [](const char *name, const char *subnet, bool closed = false, const char *project = "") { return QJsonObject{{"Name", name}, {"Id", QString("id-") + name}, {"Driver", "bridge"}, {"Internal", closed}, {"IPAM", QJsonObject{{"Config", *subnet ? QJsonArray{QJsonObject{{"Subnet", subnet}}} : QJsonArray()}}}, {"Labels", *project ? QJsonObject{{"com.docker.compose.project", project}} : QJsonObject()}}; };
             return list({net("bridge", "10.210.0.0/24"), net("host", ""), net("none", ""), net("shop_default", "10.210.1.0/24", false, "shop"), net("old_default", "10.210.2.0/24"), net("vault", "10.210.3.0/24", true)});
+        }
+        if (path == "/_cr8/names") {
+            if (method == "POST" && !named.contains("port=")) return object({{"message", "Port 80 is used by nginx. Choose another one, for example: cr8 names on --port 8000"}}, 409);
+            const auto one = [](const char *id, const char *name, const QJsonArray &names, int port) { return QJsonObject{{"Id", id}, {"Container", name}, {"Names", names}, {"Port", port ? QJsonValue(port) : QJsonValue()}, {"Url", "http://" + names[0].toString() + ":8000"}}; };
+            const bool on = named.contains("on=1") && named.contains("port=8000");
+            return object({{"On", on}, {"Port", 8000}, {"Problem", ""}, {"Containers", QJsonArray{one("1", "shop-web", {"web.shop.localhost", "shop-web.localhost"}, 3000), one("2", "grafana", {"grafana.localhost"}, 3000), one("3", "worker", {"worker.localhost"}, 0)}}});
         }
         if (path.endsWith("/edit")) return edited = QJsonDocument::fromJson(sent), object({});
         if (method != "GET") return object({{"message", "the sample service cannot do that"}}, 500);
@@ -548,6 +556,18 @@ int main(int argc, char **argv) {
         w.ports->hit(portOf("shop-web"), "lock");
         check(waitFor([&] { return !service.edited.isNull(); }) && service.edited == QJsonDocument::fromJson(R"({"PortBindings":{"3000/tcp":[{"HostIp":"127.0.0.1","HostPort":"3000"}],"9229/tcp":[{"HostIp":"127.0.0.1","HostPort":"9229"}]}})"), "closes a port to others, and leaves the rest");
         shot("ports");
+
+        tab("Names");
+        shot("names-off");
+        confirm("Use port 8000");
+        button(&w, "Turn on names")->click();
+        check(waitFor([&] { return w.names->isVisible() && w.names->topLevelItemCount() == 3; }) && service.named.endsWith("on=1&port=8000"), "turns names on, at another port if 80 is taken");
+        QUrl opened;
+        const auto before = std::exchange(w.openLink, [&](const QUrl &u) { opened = u; });
+        w.names->hit(static_cast<Row *>(w.names->findItems("shop-web", Qt::MatchExactly, 1).value(0)), "globe");
+        w.openLink = before;
+        check(opened == QUrl("http://web.shop.localhost:8000") && w.names->findItems("worker", Qt::MatchExactly, 1).value(0)->text(2) == "Unknown", "opens a container by name, and says when the port is unknown");
+        shot("names");
 
         tab("Check");
         check(waitFor([&] { return says(&w, "10.210.1.0/24 is also at utun4"); }) && says(&w, "looks like PostgreSQL"), "finds a VPN with the same addresses, and a database that is open to others");

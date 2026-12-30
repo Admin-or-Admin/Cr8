@@ -316,3 +316,29 @@ pub async fn events(args: &[String]) -> Res<u8> {
     .await?;
     Ok(0)
 }
+
+// ---- names for the browser ----
+
+pub async fn names(args: &[String]) -> Res<u8> {
+    let a = args::read("names", args, &["p,port="], true)?;
+    no_more(&a, 1)?;
+    let v = match a.rest.first().map(String::as_str) {
+        None | Some("ls" | "list" | "status") => get("/_cr8/names").await?,
+        Some(word @ ("on" | "off")) => json_body(call(Method::POST, &format!("/_cr8/names?on={}&port={}", (word == "on") as u8, enc(&a.text("port"))), empty()).await?).await?,
+        Some(w) => return Err(format!("cr8 names has: ls, on, off, but not {w}").into()),
+    };
+    if v["On"] != true {
+        say("Names are off. Turn them on with: cr8 names on");
+        return Ok(0);
+    }
+    if let Some(p) = v["Problem"].as_str().filter(|p| !p.is_empty()) {
+        return Err(p.into());
+    }
+    let rows: Vec<Value> = v["Containers"].as_array().into_iter().flatten().map(|c| json!({ "Url": c["Url"], "Container": c["Container"], "Port": c["Port"].as_u64().map_or("unknown, set the label cr8.port".into(), |p| p.to_string()) })).collect();
+    if rows.is_empty() {
+        say("Names are on. No container is running.");
+        return Ok(0);
+    }
+    show(1, format::list(&rows, &[("ADDRESS", "Url"), ("CONTAINER", "Container"), ("PORT", "Port")], None)?.as_bytes());
+    Ok(0)
+}

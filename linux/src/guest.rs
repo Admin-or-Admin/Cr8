@@ -164,7 +164,7 @@ fn accept(port: u32) -> Res<tokio::sync::mpsc::Receiver<OwnedFd>> {
     Ok(rx)
 }
 
-/// The Mac sends one line, "tcp 8080" or "udp 8080", and gets that port's connection.
+/// The Mac sends one line, "tcp 8080" or "udp 8080", and gets that port's connection. "at 10.210.0.2 80" leads to a container.
 async fn connect(mut io: Line) -> Res<()> {
     let mut line = vec![];
     loop {
@@ -176,9 +176,10 @@ async fn connect(mut io: Line) -> Res<()> {
     }
     let line = String::from_utf8(line)?;
     let (kind, port) = line.split_once(' ').ok_or("not a port")?;
+    let (ip, port) = if kind == "at" { port.split_once(' ').ok_or("not an address")? } else { ("127.0.0.1", port) };
     let port: u16 = port.parse()?;
-    if kind == "tcp" {
-        let mut to = TcpStream::connect(("127.0.0.1", port)).await?;
+    if kind == "tcp" || kind == "at" {
+        let mut to = TcpStream::connect((ip, port)).await?;
         to.set_nodelay(true)?;
         let _ = tokio::io::copy_bidirectional_with_sizes(&mut io, &mut to, 65536, 65536).await;
         return Ok(());

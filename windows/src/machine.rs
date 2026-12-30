@@ -311,7 +311,7 @@ impl Machine {
             }
             let ip = b["HostIp"].as_str().and_then(|i| i.parse().ok()).unwrap_or(IpAddr::from([0, 0, 0, 0]));
             if let Err(e) = std::net::TcpListener::bind((ip, port)) {
-                let who = crate::platform::port_blocked(port).unwrap_or(format!("Port {port} cannot be used: {e}."));
+                let who = crate::names::blocked(port).or_else(|| crate::platform::port_blocked(port)).unwrap_or(format!("Port {port} cannot be used: {e}."));
                 return Err(format!("{who} Stop that program, or publish another port").into());
             }
         }

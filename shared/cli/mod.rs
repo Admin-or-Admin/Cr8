@@ -88,6 +88,7 @@ pub async fn main(args: &[String]) -> Res<u8> {
         "github" => github::main(rest).await,
         "init" => detect::init(rest).await,
         "snapshot" | "snapshots" => snapshots::main(rest).await,
+        "names" => system::names(rest).await,
         "login" => login::login(rest).await,
         "logout" => login::logout(rest).await,
         "swarm" | "service" | "stack" | "node" | "secret" | "config" => Err("Cr8 has no Swarm. For several containers together there is: cr8 compose up".into()),

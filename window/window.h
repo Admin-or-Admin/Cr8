@@ -88,7 +88,7 @@ public:
         showDetails(true);
     }
 
-    List *containers, *images, *volumes, *files, *junk, *repos, *networks, *ports;
+    List *containers, *images, *volumes, *files, *junk, *repos, *networks, *ports, *names;
     QPlainTextEdit *preview;
     QPlainTextEdit *log;
     QWidget *startup, *settings;
@@ -234,8 +234,9 @@ private:
     QHash<QString, QJsonObject> stoppedDetails;
     QList<Range> local; // the ranges of this computer's Wi-Fi, VPN and so on
     QSet<QString> folded; // networks whose containers are hidden
-    Button *netSegments[3], *netNew, *netClean, *testButton;
-    QStackedWidget *netViews;
+    Button *netSegments[4], *netNew, *netClean, *testButton, *namesOff;
+    QStackedWidget *netViews, *nameShelf; // names: the list, off, or nothing runs
+    QLabel *namesAbout;
     QWidget *netFindings, *netResults, *tester;
     QString findingsShown;
     QLineEdit *portField;
@@ -2101,9 +2102,9 @@ private:
         line->setContentsMargins(16, 0, 20, 10);
         line->setSpacing(4);
         netViews = new QStackedWidget;
-        const char *names[]{"Networks", "Published ports", "Check"};
-        for (int i = 0; i < 3; i++) {
-            line->addWidget(netSegments[i] = new Button(Button::Segment, {}, names[i]));
+        const char *views[]{"Networks", "Published ports", "Names", "Check"};
+        for (int i = 0; i < 4; i++) {
+            line->addWidget(netSegments[i] = new Button(Button::Segment, {}, views[i]));
             connect(netSegments[i], &QPushButton::toggled, this, [=, this](bool on) { if (on) netViews->setCurrentIndex(i), dressNetworkTools(); });
         }
         line->addStretch();
@@ -2118,6 +2119,7 @@ private:
         netNew = maker();
         netViews->addWidget(networks);
         netViews->addWidget(portsView());
+        netViews->addWidget(namesView());
         netViews->addWidget(checkView());
         netSegments[0]->setChecked(true);
         return stack({header(Networks, "Networks", {netClean, search(Networks, "Find a network or container"), netNew}), switcher, netViews});
@@ -2141,6 +2143,73 @@ private:
         l->addWidget(portAnswer = words({}, true), 1);
         shelve(Networks, ports, new Empty("network", "No published ports", "Give a container a port when you run it, and it shows up here with who can reach it. Containers in one network reach each other without."));
         return stack({top, shelves[Networks]});
+    }
+
+    // Containers in the browser by name, without a published port.
+    QWidget *namesView() {
+        names = new List({"Address", "Container", "Port", ""});
+        names->widths({280, 190, 120});
+        names->setSelectionMode(QAbstractItemView::SingleSelection);
+        names->hit = [this](Row *row, const QString &what) {
+            if (what == "globe") openLink(QUrl(row->text(0)));
+            else if (what == "copy") copy(row->text(0));
+            else if (what == "help") QMessageBox::information(this, "Cr8", "Cr8 cannot tell which port " + row->text(1) + " listens on, because its image does not say.\n\nGive the container the label cr8.port, for example cr8.port=3000. In a compose file that goes under labels.");
+        };
+        connect(names, &QTreeWidget::itemActivated, this, [this](QTreeWidgetItem *i) { if (i->data(2, Qt::UserRole).toInt()) openLink(QUrl(i->text(0))); });
+        auto *top = new QWidget;
+        auto *l = new QHBoxLayout(top);
+        l->setContentsMargins(20, 0, 20, 10);
+        l->setSpacing(8);
+        l->addWidget(namesAbout = words({}, true), 1);
+        l->addWidget(namesOff = new Button(Button::Plain, "close", "Turn off names"));
+        connect(namesOff, &QPushButton::clicked, this, [this] { setNames(false); });
+        auto *on = new Button(Button::Primary, "globe", "Turn on names");
+        connect(on, &QPushButton::clicked, this, [this] { setNames(true); });
+        nameShelf = new QStackedWidget;
+        nameShelf->addWidget(names);
+        nameShelf->addWidget(new Empty("globe", "Open containers by name", "http://web.shop.localhost then leads to the service web of the project shop, and http://grafana.localhost to the container grafana. No port has to be published, so two projects never fight over one.\n\nThis uses port 80 of this computer. Only programs on this computer can use the names.", on));
+        nameShelf->addWidget(new Empty("container", "No container is running", "Start one, and its name shows up here."));
+        nameShelf->setCurrentIndex(1);
+        return stack({top, nameShelf});
+    }
+
+    void setNames(bool on, int port = 0) {
+        toast->say(on ? "Turning names on" : "Turning names off", Tone::Plain, 0);
+        call("POST", QString("/_cr8/names?on=%1").arg(int(on)) + (port ? QString("&port=%1").arg(port) : QString()), {}, [=, this](const QJsonDocument &d) {
+            showNames(d);
+            good(on ? "Containers now open by name" : "Names are off");
+        }, [=, this](const QString &e, int) {
+            if (!on || port) return warn(e);
+            toast->hide();
+            // Most often a web server has port 80. The names work at any other port as well.
+            if (sure("Use another port?", e.section(" Choose another", 0, 0) + "\n\nWith port 8000, the addresses are like http://web.shop.localhost:8000.", "Use port 8000")) setNames(true, 8000);
+        });
+    }
+
+    void showNames(const QJsonDocument &d) {
+        const bool on = d["On"].toBool();
+        const auto list = d["Containers"].toArray();
+        const QString problem = d["Problem"].toString();
+        fill(names, list, [](const QJsonObject &o) {
+            auto *row = new Row;
+            List::height(row, 48);
+            const int port = o["Port"].toInt();
+            row->setText(0, o["Url"].toString());
+            row->setData(0, Qt::UserRole, o["Id"].toString());
+            QStringList more;
+            for (const QJsonValue n : o["Names"].toArray()) more << n.toString();
+            more.removeFirst(); // the one above
+            if (!more.isEmpty()) row->setData(0, List::Sub, "also " + more.join(", "));
+            row->setText(1, o["Container"].toString());
+            row->number(2, port ? QString::number(port) : "Unknown", port);
+            row->setData(2, Qt::UserRole, port);
+            row->setData(3, List::Buttons, port ? QStringList{"copy|Copy address", "globe|Open in browser"} : QStringList{"help|Why is it unknown?"});
+            return row;
+        });
+        nameShelf->setCurrentIndex(!on ? 1 : list.isEmpty() ? 2 : 0);
+        namesOff->setVisible(on);
+        namesAbout->setText(!on ? QString() : !problem.isEmpty() ? problem : "For web programs. Databases still need a published port or a container in the same network.");
+        filterNetworks();
     }
 
     QWidget *checkView() {
@@ -2275,6 +2344,7 @@ private:
             const QString id = c["Id"].toString();
             get("/containers/" + id + "/json", [=, this](const QJsonDocument &d) { stoppedDetails[id] = d.object(); showPorts(); }, [](auto &, int) {});
         }
+        get("/_cr8/names", [this](const QJsonDocument &d) { showNames(d); }, [](auto &, int) {});
         showPorts();
     }
 
@@ -2343,7 +2413,7 @@ private:
         const auto unused = unusedNetworks();
         netNew->setVisible(view == 0 && canChangeNetworks());
         netClean->setVisible(view == 0 && !unused.isEmpty());
-        if (filters[Networks]) filters[Networks]->setVisible(view != 2);
+        if (filters[Networks]) filters[Networks]->setVisible(view != 3);
     }
 
     void filterNetworks() {
@@ -2363,6 +2433,7 @@ private:
             auto *p = ports->topLevelItem(i);
             p->setHidden(!(p->text(0) + ' ' + p->text(1) + ' ' + p->text(2)).contains(want, Qt::CaseInsensitive));
         }
+        for (int i = 0; i < names->topLevelItemCount(); i++) names->topLevelItem(i)->setHidden(!(names->topLevelItem(i)->text(0) + ' ' + names->topLevelItem(i)->text(1)).contains(want, Qt::CaseInsensitive));
     }
 
     // ---- networks: ports ----
@@ -2789,8 +2860,8 @@ private:
         QString now = Colors::now().text.name();
         for (const auto &f : all) now += '\n' + f.text + f.button;
         const auto real = std::count_if(all.begin(), all.end(), [](const Finding &f) { return f.tone != Tone::Plain; });
-        netSegments[2]->setText(real ? QString("Check (%1)").arg(real) : "Check");
-        netSegments[2]->updateGeometry();
+        netSegments[3]->setText(real ? QString("Check (%1)").arg(real) : "Check");
+        netSegments[3]->updateGeometry();
         if (now == findingsShown) return; // nothing moves under someone's pointer
         findingsShown = now;
         auto *l = netFindings->layout();

@@ -234,6 +234,17 @@ print(hashlib.md5(s.makefile("rb").read()).digest() == hashlib.md5(d).digest())'
   refuse "a move with a fixed address in it" $cr8 network move -f two 10.98.0.0/24; refuse "the default network does not move" $cr8 network move -f bridge
   check "network move" $cr8 network move -f one 10.97.0.0/24; has "new addresses" "$($cr8 exec s1 hostname -i)" '10\.97\.0\.'
   check "names and aliases stay" $cr8 run --rm --network one test:1 ping -c 1 -W 2 other; same "nothing is left of the move" "$($cr8 network ls -q | wc -l)" 5
+  serve='while :; do printf "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nnamed\n" | nc -l -p 3000 >>/seen; done'
+  $cr8 run -d --name By_Name --network one --label cr8.port=3000 test:1 sh -c "$serve" >/dev/null; $cr8 run -d --name mute --network one test:1 >/dev/null
+  by() { curl -s -m 8 -o body.txt -w '%{http_code}' "$@"; }
+  same "names are off at first" "$(by http://127.0.0.1/)" 000; check "names on" $cr8 names on; has "lists them" "$(cat out.txt)" 'http://by-name.localhost +By_Name +3000'
+  same "a container by its name, with no published port" "$(by -H 'Host: by-name.localhost' http://127.0.0.1/) $(cat body.txt)" "200 named"
+  has "the program sees the name" "$($cr8 exec By_Name cat /seen)" 'by-name.localhost'
+  same "no such name, no known port, another site's name" "$(by -H 'Host: nope.localhost' http://127.0.0.1/) $(by -H 'Host: mute.localhost' http://127.0.0.1/) $(by -H 'Host: evil.example' http://127.0.0.1/)" "404 502 421"
+  same "other websites may link to it, but not call it" "$(by -H 'Host: by-name.localhost' -H 'Sec-Fetch-Site: cross-site' -H 'Sec-Fetch-Mode: cors' http://127.0.0.1/) $(by -H 'Host: by-name.localhost' -H 'Sec-Fetch-Site: cross-site' -H 'Sec-Fetch-Mode: navigate' http://127.0.0.1/)" "403 200"
+  refuse "a container that wants the same port" $cr8 run --rm -p 80:80 test:1 true; has "says who has it" "$(cat out.txt)" 'names off'
+  check "another port" $cr8 names on --port 8055; same "leaves the first" "$(by http://127.0.0.1/) $(by -H 'Host: by-name.localhost' http://127.0.0.1:8055/)" "000 200"
+  check "names off" $cr8 names off; same "closed" "$(by http://127.0.0.1:8055/)" 000; $cr8 rm -f By_Name mute >/dev/null
   same "container network" "$($cr8 run --rm --network container:web test:1 hostname -i)" "$($cr8 exec web hostname -i)"
   same "host network" "$($cr8 run --rm --network host test:1 sh -c 'ls /sys/class/net | wc -l')" "$(ip -br link | wc -l)"
   same "no network" "$($cr8 run --rm --network none test:1 ls /sys/class/net)" lo

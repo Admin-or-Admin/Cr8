@@ -11,6 +11,13 @@ use tokio::{
 /// Where the guest listens for connections to published ports, see guest.rs.
 const PORTS: u32 = 2;
 
+/// A connection to a container's own address, which only the machine knows the way to.
+pub async fn reach(m: &Machine, ip: &str, port: u16) -> crate::Res<impl Io + use<>> {
+    let mut io = m.connect(PORTS).await?;
+    io.write_all(format!("at {ip} {port}\n").as_bytes()).await?;
+    Ok(io)
+}
+
 pub async fn serve_tcp(m: Weak<Machine>, l: TcpListener, port: u16) {
     let mut open = tokio::task::JoinSet::new();
     loop {

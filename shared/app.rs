@@ -61,6 +61,7 @@ const USAGE: &str = "Cr8
   cr8 volume import A FILE.tar.gz
   cr8 network move A [SUBNET]
                           give a network another range of addresses, for example when a VPN uses the same
+  cr8 names on            open containers by name: http://web.shop.localhost, without publishing ports
   cr8 snapshot            save how a volume is, like a database, and go back to it later
   cr8 github              connect GitHub; `cr8 github run REPO` clones, builds and starts a repository
   cr8 init [DIR]          write a Dockerfile and a compose file for a project that has none
@@ -238,6 +239,9 @@ pub async fn port_report(port: &str) -> Res<String> {
         && let Some(c) = list.as_array().into_iter().flatten().find(|c| c["Ports"].as_array().is_some_and(|p| p.iter().any(|p| p["PublicPort"] == n && p["Type"] == "tcp")))
     {
         return Ok(format!("Port {n} is used by the container {}.", c["Names"][0].as_str().unwrap_or("?").trim_start_matches('/')));
+    }
+    if get("/_cr8/names").await.is_ok_and(|v| v["On"] == true && v["Port"] == n && v["Problem"] == "") {
+        return Ok(crate::names::says(n));
     }
     Ok(platform::port_blocked(n).unwrap_or_else(|| format!("Port {n} is free.")))
 }

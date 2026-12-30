@@ -256,6 +256,11 @@ pub async fn before(engine: &Arc<Engine>, req: Request<Incoming>) -> Result<Resp
     if guest::is_guest() && req.uri().path().starts_with("/_vm/") { Ok(guest::handle(engine, req).await) } else { Err(req.into()) }
 }
 
+/// Containers are in networks of this computer.
+pub async fn reach(_: &Arc<Engine>, ip: &str, port: u16) -> Res<Box<dyn crate::http::Io>> {
+    Ok(Box::new(tokio::net::TcpStream::connect((ip, port)).await?))
+}
+
 pub async fn visit(talk: impl Future<Output = ()>) {
     talk.await;
 }

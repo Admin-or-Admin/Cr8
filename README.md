@@ -37,6 +37,7 @@ These are problems people often report with Docker and Docker Desktop, and what 
 | A network [has the same addresses as the VPN](https://www.lullabot.com/articles/fixing-docker-and-vpn-ip-address-conflicts), and cannot be changed | The window warns, and gives the network other addresses with one click. Also `cr8 network move` |
 | ["All predefined address pools have been fully subnetted"](https://github.com/docker/for-linux/issues/599) | Cr8 has 768 ranges to choose from, also with a VPN that takes all traffic, and one button deletes the networks nothing uses |
 | Published ports are open to the whole network, and nobody notices | The window lists every port with who can reach it, warns about databases, and closes one with one click |
+| Two projects want the same port, and [containers cannot be opened by name](https://github.com/docker/for-mac/issues/155) | `cr8 names on`: `http://web.shop.localhost` leads to the service `web` of `shop`, [without publishing a port](#names-in-the-browser) |
 | To change a port or variable, the container has to be made again | Select it and press Change. What was saved inside stays |
 | Volumes cannot be renamed | `cr8 volume rename A B`, instantly |
 | A container starts slowly, and you cannot see why | `cr8 why NAME` shows where the time goes |
@@ -81,6 +82,7 @@ Each has `--help`; [what they do not do](#command-line-limits) is listed below.
 | `cr8 clean` | shows where everything is and what can be deleted, then asks; `--volumes` and `--all-images` show more, `--unused-for 30d` only what was not used for that long |
 | `cr8 volume rename A B` | renames a volume, instantly |
 | `cr8 network move NAME` | gives a network [other addresses](#networks), for example when a VPN uses the same |
+| `cr8 names on` | opens containers [by name](#names-in-the-browser) in the browser, without publishing ports |
 | `cr8 snapshot save NAME` | keeps how a database or other volume is, to [go back to it](#snapshots) later |
 | `cr8 github run REPO` | clones a repository of yours, builds it and starts it, [all at once](#your-github-repositories) |
 | `cr8 init` | writes a Dockerfile and a compose file for a project that has [none](#without-a-dockerfile) |
@@ -218,6 +220,24 @@ This stops the containers in the network, and starts them again with the same na
 On a Mac, the engine does not see the Mac's own networks, so choose the addresses in the window, which does.
 A compose project gets another range after `compose down`; to keep one, write it into its file.
 When a running container leaves the first of its networks, its published ports can stop answering until it restarts.
+
+### Names in the browser
+
+    cr8 names on                  # http://web.shop.localhost is the service web of the project shop
+    cr8 names                     # every address there is
+    cr8 names on --port 8000      # when something else has port 80: http://web.shop.localhost:8000
+    cr8 names off
+
+In the window: Networks, Names. It is off until you turn it on, and then stays on.
+
+- **No published ports**, so two projects never want the same one. A container outside of compose is `http://NAME.localhost`. Names further down, like
+  `en.web.shop.localhost`, lead to the same container.
+- **The port in the container** is the one its image or compose file names under `EXPOSE`, `ports` or `expose`. With several, the one that web programs
+  usually have. If there is none or it is the wrong one, say it: `--label cr8.port=3000`. `--label cr8.name=shop` gives a container another name.
+- **Only for this computer, and only for web programs** (HTTP and WebSocket). There is no HTTPS yet. Other websites may link to these addresses, but Cr8 refuses
+  what they try to load or send there in the background.
+- **Browsers know these names by themselves.** Some other programs do not, mostly on Linux; `curl` does.
+- With another engine on a Mac, only containers with a published port can be opened this way.
 
 ## Snapshots
 
