@@ -24,7 +24,8 @@ pub async fn install(args: &[String]) -> Res<()> {
     if !platform::is_admin() {
         return platform::elevate(&["install", "--data", data.to_str().ok_or("the data folder name is not valid text")?, "--temp", temp.as_ref().map_or(Some(""), |t| t.to_str()).ok_or("the temp folder name is not valid text")?, "--attach", &attach, "--owner", &owner]);
     }
-    let cfg = Config { data_root: data, temp_root: temp, owner, attach };
+    #[allow(clippy::needless_update)] // only Windows has more, which an update keeps
+    let cfg = Config { data_root: data, temp_root: temp, owner, attach, ..load_config(&[]) };
     platform::stop_service()?;
     let dir = install_dir();
     std::fs::create_dir_all(&dir)?;
@@ -33,8 +34,20 @@ pub async fn install(args: &[String]) -> Res<()> {
     let me = me()?;
     let to = dir.join(tool_name("cr8"));
     if me != to {
-        let _ = std::fs::remove_file(&to); // Linux cannot overwrite a program that is running
-        std::fs::copy(&me, &to).map_err(|e| format!("{}: {e}", me.display()))?;
+        // Windows holds the old program for a moment after its service has stopped.
+        for i in 0.. {
+            let _ = std::fs::remove_file(&to); // Linux cannot overwrite a program that is running
+            match std::fs::copy(&me, &to) {
+                Ok(_) => break,
+                Err(_) if cfg!(windows) && i < 50 => std::thread::sleep(std::time::Duration::from_millis(200)),
+                Err(e) => return Err(format!("{} to {}: {e}", me.display(), to.display()).into()),
+            }
+        }
+        let machine = me.with_file_name("vm"); // only on Windows, for its Home edition
+        if machine.exists() {
+            let _ = std::fs::remove_dir_all(dir.join("vm"));
+            copy_dir(&machine, &dir.join("vm")).map_err(|e| format!("could not copy the Linux machine: {e}"))?;
+        }
         let window = me.with_file_name("window");
         if window.exists() {
             let _ = std::fs::remove_dir_all(dir.join("window"));

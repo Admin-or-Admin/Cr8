@@ -6,11 +6,11 @@ A small replacement for Docker Desktop, written in Rust, with a native Qt window
 except on a Mac, which cannot run Linux programs without one.
 
 - **Linux:** runs Linux images directly on the Linux kernel, with its own engine.
-- **Windows:** runs Windows images directly on the Windows kernel, also with its own engine.
+- **Windows:** runs Windows images directly on the Windows kernel, also with its own engine. Windows Home does not allow that, so there Cr8 runs Linux images, with its Linux engine in a small Linux machine of its own, without WSL.
 - **macOS:** runs Linux images with the engine from Linux. It works inside a small Linux machine that is part of Cr8,
   starts in under 0.4 seconds and needs nothing else: no Docker Desktop, OrbStack or Colima.
 
-Nothing in Cr8 comes from Docker: not the engine, not containerd or runc, and also not the command line or Compose. Linux images do not run on Windows: they need a Linux kernel.
+Nothing in Cr8 comes from Docker: not the engine, not containerd or runc, and also not the command line or Compose. Linux images do not run on Windows Pro and Server yet: they need a Linux kernel.
 
 In our tests on Linux, a container starts in 38 ms instead of Docker's 333 ms, and the idle engine uses 3 MB instead of 57 MB.
 On a Mac, a container takes 15 ms instead of 140 ms, and the engine starts in 0.37 s instead of 12.4 s.
@@ -47,7 +47,7 @@ Download the file for your system from the [newest release](https://github.com/A
 | System | Then | It needs |
 |---|---|---|
 | Linux | `./cr8 install` | a 64-bit Intel or AMD processor, systemd, kernel 5.12 or newer with version 2 control groups (the default since about 2021), and `ip`, `iptables` and `curl`. The window needs Qt 6.8 or newer: `qt6-base` on Arch, `qt6-qtbase` on Fedora, `libqt6widgets6` and `libqt6network6` on Debian 13 |
-| Windows | `.\cr8.exe install` | one restart, to turn on Windows' Containers feature |
+| Windows | `.\cr8.exe install` | one restart, to turn on Windows' Containers feature. On Windows Home: its Virtual Machine Platform, and virtualization turned on in the BIOS |
 | macOS | `xattr -dr com.apple.quarantine .` and then `./cr8 install` | an Apple processor and macOS 13 or newer |
 
 The downloads are not signed yet. That is why macOS needs the `xattr` command, and why Windows may show a warning first.
@@ -79,7 +79,7 @@ Each has `--help`; [what they do not do](#command-line-limits) is listed below.
 | `cr8 snapshot save NAME` | keeps how a database or other volume is, to [go back to it](#snapshots) later |
 | `cr8 github run REPO` | clones a repository of yours, builds it and starts it, [all at once](#your-github-repositories) |
 | `cr8 init` | writes a Dockerfile and a compose file for a project that has [none](#without-a-dockerfile) |
-| `cr8 settings` | on a Mac: where things are kept, and how much containers may use |
+| `cr8 settings` | on a Mac and Windows Home: how much containers may use, and on a Mac where things are kept |
 | `cr8 doctor 5432` | says what is using or blocking a port |
 
 With Cr8's own engine, so not when it controls another one:
@@ -277,7 +277,14 @@ of the commands, including those that delete things, so keep your AI tool's conf
 
 ## Windows limits
 
-The Windows engine cannot do this yet:
+On Windows Home, the [Linux limits](#linux-limits) count instead, and:
+
+- Containers can use folders on the drives that were there when the Linux machine started. `C:\Users` is `/mnt/c/Users` in there.
+- Programs in a container do not notice when a file in such a folder changes on Windows. Those that look at the files themselves now and then do; `cr8 compose watch` works too.
+- The machine may use a quarter of the memory, between 2 and 8 GB. Large projects need more: change it under Settings in the window, or with `cr8 settings memory 5g`. Its disk may use up to 256 GB. The file gets smaller again when the machine stops, a minute after the last container and window.
+- Services that listen only on 127.0.0.1 of Windows cannot be reached from a container.
+
+The engine of the other editions cannot do this yet:
 
 - build or commit images, or import them from a file
 - `cr8 cp`
@@ -320,6 +327,8 @@ On a Mac the service starts a small Linux machine (Alpine's kernel and a few meg
 Virtualization framework, and the engine runs in there. The two talk over a direct line between machine and Mac, not over the network.
 Memory that Linux has used once stays with the machine until it stops: macOS does not take it back earlier, also when Linux offers it.
 So Cr8 keeps its own use small, and stops the machine when no container runs and nothing is connected for a minute. The next command starts it again.
+On Windows Home it is the same Linux machine, on the part of Windows that also carries Hyper-V, and Windows does take unused memory back.
+
 When a shared file changes on the Mac, the service tells Linux, so programs that reload by themselves notice.
 
 Whoever can use Cr8 can control the engine, which equals admin rights on that computer. Only the user who

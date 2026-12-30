@@ -6,12 +6,65 @@ use hyper::{Request, Response, StatusCode, body::Incoming};
 use serde_json::json;
 use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    pin::Pin,
     sync::Arc,
+    task::{Context, Poll, ready},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpStream, UdpSocket, UnixStream},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, unix::AsyncFd},
+    net::{TcpStream, UdpSocket},
 };
+
+/// A vsock connection. Tokio's own sockets stop reading after a read that did not fill the buffer until more arrives,
+/// but on Hyper-V such a read says nothing: the rest can be there already. This one goes on until Linux says it is empty.
+struct Line(AsyncFd<OwnedFd>);
+
+impl Line {
+    fn new(fd: OwnedFd) -> std::io::Result<Line> {
+        // SAFETY: plain call on a descriptor we own.
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: the descriptor is owned by what we hand over, so it stays the same one until that is dropped.
+        Ok(Line(unsafe { AsyncFd::register(fd) }?))
+    }
+}
+
+fn result(n: isize) -> std::io::Result<usize> {
+    if n < 0 { Err(std::io::Error::last_os_error()) } else { Ok(n as usize) }
+}
+
+impl AsyncRead for Line {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        loop {
+            let mut ready = ready!(self.0.poll_read_ready(cx))?;
+            let to = buf.initialize_unfilled();
+            // SAFETY: the buffer is valid for its whole length.
+            if let Ok(r) = ready.try_io(|fd| result(unsafe { libc::recv(fd.as_raw_fd(), to.as_mut_ptr().cast(), to.len(), 0) })) {
+                return Poll::Ready(r.map(|n| buf.advance(n)));
+            }
+        }
+    }
+}
+
+impl AsyncWrite for Line {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<std::io::Result<usize>> {
+        loop {
+            let mut ready = ready!(self.0.poll_write_ready(cx))?;
+            // SAFETY: the data is valid for its whole length.
+            if let Ok(r) = ready.try_io(|fd| result(unsafe { libc::send(fd.as_raw_fd(), data.as_ptr().cast(), data.len(), libc::MSG_NOSIGNAL) })) {
+                return Poll::Ready(r);
+            }
+        }
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        // SAFETY: plain call on a descriptor we own.
+        Poll::Ready(result(unsafe { libc::shutdown(self.0.as_raw_fd(), libc::SHUT_WR) } as isize).map(drop))
+    }
+}
 
 /// The Docker API, and connections to published ports.
 pub const API: u32 = 1;
@@ -34,6 +87,30 @@ pub fn network_ready() {
     }
 }
 
+/// Mounts a drive of Windows, which offers them over the same kind of line, on port 564.
+pub fn share(args: &[String]) -> Res<()> {
+    let [name, to] = args else { return Err("name a drive and a folder".into()) };
+    let c = |s: &str| std::ffi::CString::new(s);
+    // SAFETY: the address is a live local of the size that is passed, the texts are NUL-terminated, and the descriptor is ours alone.
+    unsafe {
+        let fd = libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let fd = OwnedFd::from_raw_fd(fd);
+        let mut address: libc::sockaddr_vm = std::mem::zeroed();
+        (address.svm_family, address.svm_port, address.svm_cid) = (libc::AF_VSOCK as _, 564, libc::VMADDR_CID_HOST);
+        if libc::connect(fd.as_raw_fd(), (&raw const address).cast(), size_of_val(&address) as _) < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let options = c(&format!("trans=fd,rfdno={0},wfdno={0},version=9p2000.L,msize=262144,cache=mmap,aname={name}", fd.as_raw_fd()))?;
+        if libc::mount(c(name)?.as_ptr(), c(to)?.as_ptr(), c"9p".as_ptr(), libc::MS_NOATIME, options.as_ptr().cast()) < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
+}
+
 pub fn listen(engine: &Arc<Engine>) -> Res<()> {
     let (api, ports) = (accept(API)?, accept(PORTS)?);
     let e = engine.clone();
@@ -49,13 +126,9 @@ pub fn listen(engine: &Arc<Engine>) -> Res<()> {
     Ok(())
 }
 
-async fn each<F: Future<Output = ()> + Send + 'static>(mut from: tokio::sync::mpsc::Receiver<OwnedFd>, f: impl Fn(UnixStream) -> F) {
+async fn each<F: Future<Output = ()> + Send + 'static>(mut from: tokio::sync::mpsc::Receiver<OwnedFd>, f: impl Fn(Line) -> F) {
     while let Some(fd) = from.recv().await {
-        // Reading and writing a vsock connection works like any other stream socket.
-        let io = std::os::unix::net::UnixStream::from(fd);
-        if io.set_nonblocking(true).is_ok()
-            && let Ok(io) = UnixStream::from_std(io)
-        {
+        if let Ok(io) = Line::new(fd) {
             tokio::spawn(f(io));
         }
     }
@@ -92,7 +165,7 @@ fn accept(port: u32) -> Res<tokio::sync::mpsc::Receiver<OwnedFd>> {
 }
 
 /// The Mac sends one line, "tcp 8080" or "udp 8080", and gets that port's connection.
-async fn connect(mut io: UnixStream) -> Res<()> {
+async fn connect(mut io: Line) -> Res<()> {
     let mut line = vec![];
     loop {
         match io.read_u8().await? {
@@ -113,7 +186,7 @@ async fn connect(mut io: UnixStream) -> Res<()> {
     // Each datagram travels behind its length.
     let udp = UdpSocket::bind("127.0.0.1:0").await?;
     udp.connect(("127.0.0.1", port)).await?;
-    let (mut from, mut to) = io.split();
+    let (mut from, mut to) = tokio::io::split(io);
     let inward = async {
         loop {
             let mut data = vec![0; from.read_u16().await? as usize];
@@ -152,6 +225,14 @@ pub async fn handle(engine: &Arc<Engine>, req: Request<Incoming>) -> Response<Bo
                     let t = libc::timespec { tv_sec: now as _, tv_nsec: (now.fract() * 1e9) as _ };
                     // SAFETY: the time is a live local.
                     unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &t) };
+                }
+            }
+            // The DNS servers of Windows change with its network.
+            let dns = query(req.uri(), "dns");
+            if !dns.is_empty() {
+                let text = dns.split(',').fold("options timeout:1 attempts:5\n".to_owned(), |t, d| t + "nameserver " + d + "\n");
+                if std::fs::read_to_string("/etc/resolv.conf").is_ok_and(|old| old != text) {
+                    let _ = std::fs::write("/etc/resolv.conf", text);
                 }
             }
             let _ = req.into_body().collect().await;

@@ -11,6 +11,8 @@ mod detour;
 mod http;
 #[path = "../../shared/insight.rs"]
 mod insight;
+#[path = "../../shared/lines.rs"]
+mod lines;
 #[path = "../../shared/mcp.rs"]
 mod mcp;
 #[path = "../../shared/service.rs"]
