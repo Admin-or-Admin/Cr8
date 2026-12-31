@@ -26,16 +26,6 @@ nano=mcr.microsoft.com/windows/nanoserver:${NANO:-ltsc2022}
 $cr8 pull -q $nano >/dev/null && $cr8 tag $nano $image || exit 1
 has "version" "$($cr8 version)" 'windows containers'
 everything; code=$?
-# TEMPORARY, to find the cause of "Incorrect function"
-echo "RETRIES"; cat /c/Windows/Temp/cr8-retry.txt 2>/dev/null
-try() { echo "TRY $1: $($cr8 run --rm "${@:2}" 2>&1 | tail -1)"; }
-echo hi >bin/f; mkdir -p other; echo hi >other/f
-try "bin" -v "$(here)/bin:C:/bin" $image cmd /c 'type C:\bin\f'
-try "other as bin" -v "$(here)/other:C:/bin" $image cmd /c 'type C:\bin\f'
-try "bin as d" -v "$(here)/bin:C:/d" $image cmd /c 'type C:\d\f'
-try "port" -p 7101:80 $image cmd /c 'echo hi'
-try "bin and port" -v "$(here)/bin:C:/bin" -p 7101:80 $image cmd /c 'type C:\bin\f'
-code=1
 
 # Images and volumes still work after they were moved to another drive.
 to='C:\Cr8-moved'; [[ $PWD != /c/* ]] || to=

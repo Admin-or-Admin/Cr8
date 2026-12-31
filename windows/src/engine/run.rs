@@ -73,16 +73,10 @@ impl System {
         // SAFETY: both strings are NUL-terminated and outlive the call.
         let mut create = || operate("creating the container failed", 120, None, |op| unsafe { HcsCreateComputeSystem(id.as_ptr(), doc.as_ptr(), op, null(), &mut h) });
         let mut created = create();
-        // Windows can answer "Incorrect function" when several containers are made at the same time.
+        // When several containers with folders are made at the same time, Windows may refuse one with "Incorrect function". A moment later it works.
         for wait in [100, 300, 900] {
             match &created {
-                Err(e) if e.to_string().contains("-2147024895") => {
-                    // TEMPORARY, to find the cause
-                    use std::io::Write;
-                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(r"C:\Windows\Temp\cr8-retry.txt") {
-                        let _ = writeln!(f, "{:?} wait {wait}: {e} {}", std::time::SystemTime::now(), config["Container"]["MappedDirectories"]);
-                    }
-                }
+                Err(e) if e.to_string().contains("-2147024895") => eprintln!("{e}, trying again"),
                 _ => break,
             }
             std::thread::sleep(std::time::Duration::from_millis(wait));
