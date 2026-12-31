@@ -31,6 +31,6 @@ everything; code=$?
 to='C:\Cr8-moved'; [[ $PWD != /c/* ]] || to=
 if [ "$to" ] && [ ! -e "$to" ]; then
   $cr8 settings storage "$to" >move.txt 2>&1 || cat move.txt; for _ in $(seq 100); do $cr8 version >/dev/null 2>&1 && break; sleep .2; done
-  moved="$(run -v 'kept:C:\d' $image cmd /c 'type C:\d\f' 2>&1)"; same "after moving to another drive" "$moved" kept; [ "$(clean <<<"$moved")" = kept ] || code=1
+  moved="$(run -v 'kept:C:\d' $image cmd /c 'type C:\d\f' 2>>move.txt)"; same "after moving to another drive" "$moved" kept; [ "$(clean <<<"$moved")" = kept ] || { cat move.txt; code=1; }
 fi
 exit $code

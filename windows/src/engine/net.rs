@@ -31,6 +31,9 @@ fn guid(id: &str) -> GUID {
 }
 
 fn network() -> Res<*mut c_void> {
+    // The first containers may start at the same time: only one of them creates it.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let mut net = null_mut();
     // SAFETY: the id is a constant and the out pointers are live locals, here and below.
     if call("", |e| unsafe { HcnOpenNetwork(&NETWORK, &mut net, e) }).is_ok() {
