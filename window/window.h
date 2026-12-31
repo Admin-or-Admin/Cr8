@@ -68,6 +68,8 @@ public:
     }
 
     ~Window() override {
+        // Open dialogs go first: a field that loses the focus still asks the service about what is in it.
+        qDeleteAll(findChildren<QDialog *>(Qt::FindDirectChildrenOnly));
         // Requests still running must not call back into a window that is being taken apart.
         for (auto *r : net.findChildren<QNetworkReply *>()) r->disconnect();
     }
