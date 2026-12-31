@@ -263,6 +263,7 @@ header {
 .journey {
   overflow: hidden;
   position: relative;
+  container-type: inline-size;
 }
 .railway {
   width: 100%;
@@ -271,11 +272,9 @@ header {
   margin-top: 8%;
 }
 .crane {
-  position: absolute;
-  width: 26%;
-  bottom: 52%;
-  left: 23%;
-  animation: distant-yard 24s ease-in-out infinite alternate paused;
+  --crane-left: 0%;
+  transform-origin: 50% 75%;
+  animation: pass-crane 24s linear -12s infinite paused;
 }
 .crane .load {
   transform-origin: 162px 39px;
@@ -285,17 +284,25 @@ header {
   0%, 100% { transform: rotate(-6deg) }
   50% { transform: rotate(6deg) }
 }
-@keyframes distant-yard {
-  to { transform: translateX(var(--drift, -20%)) }
+/* Measure the pass against the visible window, even when the rails are cropped. */
+@keyframes pass-crane {
+  0% { transform: translateX(calc(var(--crop) + 100cqw)) scale(.72); opacity: 0 }
+  17% { opacity: 1 }
+  50% { transform: translateX(calc(var(--crop) + 50cqw - 50%)) scale(1) }
+  83% { opacity: 1 }
+  100% { transform: translateX(calc(var(--crop) - 100%)) scale(.72); opacity: 0 }
 }
+.railway { --crop: 0px }
 @media (max-width: 980px) {
-  .railway { margin-top: 13% }
+  .railway { margin-top: 13%; --crop: 27cqw }
 }
-.top .railway { margin-top: 13% }
-.top .crane { left: 28% }
+.top .railway { margin-top: 13%; --crop: 46cqw }
+@media (max-width: 760px) {
+  .top .railway { --crop: 56cqw }
+}
 @media (max-width: 600px) {
   .railway, .top .railway { margin-top: 16% }
-  .crane, .top .crane { left: 36%; --drift: -7% }
+  .railway { --crop: 68cqw }
 }
 .railway > div {
   position: absolute;

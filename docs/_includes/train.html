@@ -1,16 +1,28 @@
 <div class="journey">
   <div class="railway" aria-hidden="true">
-    <svg class="crane" viewBox="0 0 200 128" fill="none" stroke="currentColor"
+    <!-- Keep the SVG out of layout even if an older stylesheet is cached. -->
+    <svg class="crane" viewBox="0 0 200 128" width="26%" height="92.16%"
+         style="position:absolute;bottom:52%;left:var(--crane-left,23%)" fill="none" stroke="currentColor"
          stroke-width="1.4" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg">
       <defs>
         <pattern id="bracing" width="12" height="12" patternUnits="userSpaceOnUse">
-          <path d="M0 0 6 6 12 0M0 12 6 6 12 12" stroke-width=".85"/>
+          <path d="M0 0 6 6 12 0M0 12 6 6 12 12" stroke-width="1.6"/>
         </pattern>
+        <pattern id="crane-cells" patternUnits="userSpaceOnUse" width="4.6" height="2.66">
+          <path fill="white" stroke="none" d="M-1.36 0l.68-1.18H.68L1.36 0 .68 1.18H-.68Z
+            M.94 1.33l.68-1.18h1.36l.68 1.18-.68 1.18H1.62Z
+            M3.24 0l.68-1.18h1.36L5.96 0l-.68 1.18H3.92Z
+            M-1.36 2.66l.68-1.18H.68l.68 1.18-.68 1.18H-.68Z
+            M3.24 2.66l.68-1.18h1.36l.68 1.18-.68 1.18H3.92Z"/>
+        </pattern>
+        <mask id="crane-screen" maskUnits="userSpaceOnUse" x="0" y="0" width="200" height="128">
+          <rect width="200" height="128" fill="url(#crane-cells)" stroke="none"/>
+        </mask>
       </defs>
-      <g opacity=".55">
+      <g opacity=".76" mask="url(#crane-screen)" stroke-width="2.6">
         <path d="M48 128V36h12v92M48 24 54 3l6 21" fill="url(#bracing)"/>
         <path d="M4 24h188l-8 12H4Z" fill="url(#bracing)"/>
-        <path d="M8 24 54 3l47 21M54 3l112 21" stroke-width=".95"/>
+        <path d="M8 24 54 3l47 21M54 3l112 21" stroke-width="1.4"/>
         <path d="M4 36h23v10H4zM44 21h20v5H44zM153 36h18v3h-18z" fill="currentColor"/>
         <path d="M60 37h15v11H60zM48 48 30 36m30 19 24-19M54 3V0"/>
         <path d="M63 40h9v5h-9z" fill="currentColor"/>

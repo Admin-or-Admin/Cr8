@@ -6,9 +6,10 @@
   <title>{% if page.title == site.title %}Cr8 · Open-source container engine{% else %}{{ page.title | escape }} · Cr8{% endif %}</title>
   <meta name="description" content="{{ page.description | escape }}">
   <link rel="icon" href="{{ '/cr8.svg' | relative_url }}">
-  <script src="{{ '/theme.js' | relative_url }}"></script>
-  <link rel="stylesheet" href="{{ '/site.css' | relative_url }}">
-  <script defer src="{{ '/site.js' | relative_url }}"></script>
+  {% assign version = site.time | date: '%s' %}
+  <script src="{{ '/theme.js' | relative_url }}?v={{ version }}"></script>
+  <link rel="stylesheet" href="{{ '/site.css' | relative_url }}?v={{ version }}">
+  <script defer src="{{ '/site.js' | relative_url }}?v={{ version }}"></script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
