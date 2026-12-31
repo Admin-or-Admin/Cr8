@@ -8,6 +8,7 @@ static int failures = 0;
 static void check(bool ok, const char *what) {
     if (!ok) failures++;
     std::printf("%s window: %s\n", ok ? "PASS" : "FAIL", what); // Qt's own output can end up in the system journal
+    std::fflush(stdout); // so that a crash does not swallow the last lines
 }
 
 static bool waitFor(const std::function<bool()> &ready) {
@@ -263,7 +264,8 @@ int main(int argc, char **argv) {
     shot("list");
     bool apart = true;
     const auto buttons = w.findChild<QWidget *>("side")->findChildren<QPushButton *>();
-    for (auto *a : buttons) for (auto *b : buttons) apart &= a == b || !a->geometry().intersects(b->geometry());
+    // A hidden button has no place in the layout: it keeps the geometry it was made with.
+    for (auto *a : buttons) for (auto *b : buttons) apart &= a == b || a->isHidden() || b->isHidden() || !a->geometry().intersects(b->geometry());
     check(apart, "keeps the rows of the sidebar apart");
     if (auto *web = find(w.containers, "web")) web->setSelected(true);
     check(waitFor([&] { return w.log->toPlainText().contains(real ? "hello from web" : "listening on 3000"); }), "shows the log");
@@ -684,6 +686,10 @@ int main(int argc, char **argv) {
         test("shop-web", "The internet");
         check(port->currentText() == "443" && waitFor([&] { return says(&w, "Its DNS server does not answer"); }), "explains when names do not work");
     }
+#ifdef Q_OS_WIN
+    w.go(Window::Devices);
+    check(!w.devices->isVisible(), "does not open devices, which are not possible on Windows yet");
+#else
     if (!real) {
         w.go(Window::Devices);
         check(waitFor([&] { return w.devices->topLevelItemCount() == 3; }) && find(w.devices, "zigbee")->text(1) == "grafana, worker" && find(w.devices, "photos")->data(0, List::Sub).toString().contains("unplugged"), "lists devices and who shares them");
@@ -711,6 +717,7 @@ int main(int argc, char **argv) {
             check(waitFor([&] { return service.plugged.size() == 3; }) && service.plugged[0].startsWith("POST /_cr8/devices?id=usb%3A2341") && service.plugged.contains("POST /_cr8/devices/arduino-uno/connect?container=shop-db"), "takes a device in and gives it to two containers at once");
         }
     }
+#endif
     w.go(Window::Clean);
     check(waitFor([&] { return w.junk->topLevelItemCount(); }), "lists what can be deleted");
     bool ticked = false;
