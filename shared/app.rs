@@ -35,6 +35,10 @@ pub struct Config {
     #[cfg(target_os = "macos")]
     #[serde(default)]
     pub folders: Vec<String>,
+    /// The folders that containers do use. Only these are shared with the Linux machine.
+    #[cfg(any(target_os = "macos", windows))]
+    #[serde(default)]
+    pub shared: Option<Vec<String>>,
     /// The machine stops after this many minutes without anything to do. 0: never.
     #[cfg(target_os = "macos")]
     #[serde(default)]

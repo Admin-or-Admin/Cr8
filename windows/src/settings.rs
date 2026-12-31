@@ -32,6 +32,17 @@ fn change(c: &mut Config, name: &str, value: &str) -> Res<()> {
     Ok(())
 }
 
+/// Changes the saved settings, one change at a time.
+pub fn update(f: impl FnOnce(&mut Config) -> Res<()>) -> Res<()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap();
+    let mut cfg = load_config(&[]);
+    f(&mut cfg)?;
+    let part = install_dir().join("config.json.part");
+    std::fs::write(&part, serde_json::to_vec_pretty(&cfg)?)?;
+    Ok(std::fs::rename(part, install_dir().join("config.json"))?)
+}
+
 /// The window asks for the same names on every system.
 fn show(cfg: &Config) -> Value {
     json!({ "memory": memory(cfg), "macMemory": platform::memory_total(), "cpus": cpus(cfg), "macCpus": all_cpus() })
@@ -43,13 +54,8 @@ pub async fn handle(engine: &Engine, req: hyper::Request<hyper::body::Incoming>)
         let body = http_body_util::BodyExt::collect(http_body_util::Limited::new(req.into_body(), 1 << 20)).await?.to_bytes();
         let wishes: Value = serde_json::from_slice(&body)?;
         let mut slot = engine.state.lock().await;
-        let mut cfg = load_config(&[]);
-        for (name, value) in wishes.as_object().ok_or("settings are missing")? {
-            change(&mut cfg, name, &value.as_str().map_or_else(|| value.to_string(), str::to_owned))?;
-        }
-        let part = install_dir().join("config.json.part");
-        std::fs::write(&part, serde_json::to_vec_pretty(&cfg)?)?;
-        std::fs::rename(part, install_dir().join("config.json"))?;
+        let wishes = wishes.as_object().ok_or("settings are missing")?;
+        update(|cfg| wishes.iter().try_for_each(|(name, value)| change(cfg, name, &value.as_str().map_or_else(|| value.to_string(), str::to_owned))))?;
         if let Some(Native::Linux(m)) = slot.take().as_deref() {
             m.stop().await;
         }

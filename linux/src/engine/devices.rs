@@ -80,7 +80,7 @@ pub enum Gift {
     /// A file of this computer that containers may only read.
     File(PathBuf),
 }
-type Gifts = BTreeMap<String, Gift>;
+pub(super) type Gifts = BTreeMap<String, Gift>;
 
 pub(super) struct Devices {
     list: Mutex<Vec<Device>>,
@@ -543,7 +543,8 @@ impl Native {
             if have == want {
                 continue;
             }
-            match hand_over(main, &have, &want) {
+            // Before the files are there, a program could find them and not get in.
+            match system.allow(&want).and_then(|()| hand_over(main, &have, &want).inspect_err(|_| drop(system.allow(&have)))) {
                 Ok(()) => drop(self.devices.given.lock().unwrap().insert(c.id.clone(), want)),
                 Err(e) => problems.push((name, String::new(), e.to_string())),
             }
@@ -798,8 +799,7 @@ pub(super) fn give(path: &str, g: &Gift, tree: Option<&OwnedFd>) -> Res<()> {
             Ok(std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?)
         }
         (_, Some(tree)) => {
-            child::spot(path, child::is_folder(tree)?)?;
-            place(tree, path)
+            place_on(tree, &child::open_spot(path, child::is_folder(tree)?, false)?, path)
         }
         (Gift::Place(_) | Gift::File(_), None) => Ok(()),
     }

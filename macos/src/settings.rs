@@ -12,7 +12,7 @@ pub const HELP: &str = "Change one with: cr8 settings NAME VALUE
   memory 4g             the most memory containers may use together
   cpus 4                processors containers may use
   disk 200g             the most space containers may use; it only takes what is really in use
-  folders /Users,...    folders of this Mac that containers may use
+  folders /Users,...    folders of this Mac that containers may use. The Linux machine only sees those that one does use
   sleep 1               minutes without running containers and open windows after which the Linux machine stops, so that
                         it uses no memory. The next command starts it in under half a second. \"off\" keeps it on
   tidy 7                days after which unused leftovers of builds are deleted: the build cache, and images that

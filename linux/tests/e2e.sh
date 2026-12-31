@@ -168,7 +168,7 @@ P
 
   # What keeps a container inside.
   refuse "cannot change the engine's program" $cr8 run --rm --init test:1 sh -c 'exec 3</proc/1/exe && echo x >>/proc/self/fd/3'
-  has "nor its rights" "$($cr8 run --rm --init test:1 chmod 700 /proc/1/exe 2>&1)" 'Read-only file system'
+  has "nor its rights" "$($cr8 run --rm --init test:1 chmod 700 /proc/1/exe 2>&1)" 'Read-only file system|Permission denied'
   refuse "read-only root" $cr8 run --rm --read-only test:1 touch /x
   has "few capabilities" "$($run grep CapEff /proc/self/status)" '00000000[0-9a-f]{8}$'
   has "system call filter" "$($run grep -E 'Seccomp:' /proc/self/status)" '2'
@@ -180,6 +180,10 @@ P
   same "no files of the engine leak in" "$($run sh -c 'ls /proc/self/fd | wc -l')" 4
   has "only its own processes" "$($run sh -c 'echo /proc/[0-9]* | wc -w')" '^[1-3]$'
   refuse "no device files" $run mknod /x b 8 0
+  same "a process limit without asking" "$($run cat /sys/fs/cgroup/pids.max) $($cr8 run --rm --pids-limit -1 test:1 cat /sys/fs/cgroup/pids.max)" "8192 max"
+  mkdir -p over; echo 1.0 >over/uptime; refuse "nothing over /proc" $cr8 run --rm -v "$dir/over:/proc/sys" test:1 true; refuse "or /sys" $cr8 run --rm --tmpfs /sys/kernel test:1 true
+  same "but what LXCFS shows is fine" "$($cr8 run --rm -v "$dir/over/uptime:/proc/uptime" test:1 cat /proc/uptime)" 1.0
+  refuse "a bad device permission" $cr8 run --rm --device /dev/null:/dev/x:q test:1 true
   has "privileged gives rights" "$($cr8 run --rm --privileged test:1 sh -c 'mount -t tmpfs none /mnt && echo yes')" yes
 
   # Restarts, and what a crash of the service leaves behind.

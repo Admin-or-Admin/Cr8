@@ -234,6 +234,25 @@ fn new_id() -> Res<String> {
     Ok(format!("{}{}", platform::random_token()?, platform::random_token()?)[..64].to_owned())
 }
 
+/// Refuses protections and limits that Windows containers do not have. Whoever asks for one must not believe it is there.
+fn unsupported(host: &Value) -> Api<()> {
+    for (key, option) in [("CapAdd", "--cap-add"), ("CapDrop", "--cap-drop"), ("SecurityOpt", "--security-opt"), ("Ulimits", "--ulimit"), ("Devices", "--device"), ("DeviceCgroupRules", "--device-cgroup-rule"), ("DeviceRequests", "--gpus"), ("Tmpfs", "--tmpfs"),
+        ("Sysctls", "--sysctl"), ("GroupAdd", "--group-add"), ("Privileged", "--privileged"), ("ReadonlyRootfs", "--read-only"), ("PidsLimit", "--pids-limit"), ("MemorySwap", "--memory-swap"), ("CpuQuota", "--cpu-quota"), ("CpusetCpus", "--cpuset-cpus"), ("CpusetMems", "--cpuset-mems"), ("BlkioWeight", "--blkio-weight")] {
+        let asked = match &host[key] {
+            Value::Bool(b) => *b,
+            Value::Number(n) => n.as_i64().is_none_or(|n| n > 0), // -1 is "no limit", which is what they have
+            Value::String(s) => !s.is_empty(),
+            Value::Array(a) => !a.is_empty(),
+            Value::Object(o) => !o.is_empty(),
+            Value::Null => false,
+        };
+        if asked {
+            return Err(bad(format!("Windows containers do not support {option}. Leave it out, and do not rely on it")));
+        }
+    }
+    Ok(())
+}
+
 impl Native {
     pub fn open(root: PathBuf, temp: Option<PathBuf>) -> Res<Arc<Self>> {
         // Loading these first gives a readable error instead of a crash on the first call.
@@ -243,14 +262,12 @@ impl Native {
             }
         }
         layer::enable_privileges()?;
-        for d in ["layers", "containers", "volumes", "downloads"] {
-            std::fs::create_dir_all(root.join(d))?;
-        }
+        platform::protect_data(&root)?;
         // A folder of our own in there, because what is left in it gets deleted.
         let temp = match temp {
             Some(t) => {
                 let t = t.join("cr8-temp");
-                std::fs::create_dir_all(&t).map_err(|e| format!("the folder for temporary files, {}: {e}", t.display()))?;
+                platform::protect_temp(&t).map_err(|e| format!("the folder for temporary files: {e}"))?;
                 t
             }
             None => root.join("downloads"),
@@ -686,8 +703,9 @@ impl Native {
         // One network, so the other names it was given are all there is to remember.
         let nets: Map<String, Value> = body["NetworkingConfig"]["EndpointsConfig"].as_object().into_iter().flatten().take(1).map(|(_, end)| ("nat".into(), json!({ "Aliases": end["Aliases"] }))).collect();
         if body["HostConfig"]["Isolation"] == "hyperv" {
-            return Err(bad("Cr8 does not use virtual machines, so --isolation=hyperv is not available"));
+            return Err(bad(format!("--isolation=hyperv is not available: Cr8 does not run Windows containers in virtual machines. {}", platform::SHARED_KERNEL)));
         }
+        unsupported(&host)?;
         match host["NetworkMode"].as_str().unwrap_or("") {
             "" | "default" | "nat" | "bridge" | "none" => {}
             other => return Err(missing(format!("network {other} not found. Cr8's Windows engine has one network, nat"))),
@@ -1096,6 +1114,11 @@ impl Native {
             doc["Processor"] = json!({ "Maximum": ((n / 1e9 / cores * 10_000.0) as u64).clamp(1, 10_000) });
         } else if let Some(n) = m.host["CpuCount"].as_u64().filter(|n| *n > 0) {
             doc["Processor"] = json!({ "Count": n });
+        } else if let Some(n) = m.host["CpuPercent"].as_u64().filter(|n| *n > 0) {
+            doc["Processor"] = json!({ "Maximum": (n * 100).min(10_000) });
+        }
+        if let Some(n) = m.host["CpuShares"].as_u64().filter(|n| *n > 0) {
+            doc["Processor"]["Weight"] = json!(n.min(10_000));
         }
         Ok(json!({ "Owner": "Cr8", "SchemaVersion": { "Major": 2, "Minor": 1 }, "ShouldTerminateOnLastHandleClosed": true, "Container": doc }))
     }
@@ -1570,6 +1593,16 @@ fn wanted_mounts(config: &Value, host: &Value) -> Api<Vec<Mount>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_protections_are_refused() {
+        let ok = |v: Value| unsupported(&v).is_ok();
+        assert!(ok(json!({})) && ok(json!({ "Privileged": false, "ReadonlyRootfs": false, "PidsLimit": 0, "CapDrop": [], "SecurityOpt": null, "Tmpfs": {}, "CpusetCpus": "", "Memory": 5 })));
+        assert!(ok(json!({ "PidsLimit": -1, "MemorySwap": -1 })));
+        for v in [json!({ "ReadonlyRootfs": true }), json!({ "PidsLimit": 100 }), json!({ "CapDrop": ["ALL"] }), json!({ "SecurityOpt": ["no-new-privileges"] }), json!({ "Tmpfs": { "/x": "" } }), json!({ "CpusetCpus": "0" })] {
+            assert!(!ok(v.clone()), "{v}");
+        }
+    }
 
     #[test]
     fn docker_rules_for_defaults() {

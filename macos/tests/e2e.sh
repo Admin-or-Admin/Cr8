@@ -37,6 +37,21 @@ import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.settimeout(3);
 mkdir -p w; echo mac > w/f; same "reads a Mac file" "$($cr8 run --rm -v $work/w:/w alpine:3.25 cat /w/f)" mac
 $cr8 run --rm -v $work/w:/w alpine:3.25 sh -c 'echo linux > /w/g'; same "writes a Mac file, owned by you" "$(cat w/g) $(stat -f %u w/g)" "linux $(id -u)"
 mkdir -p /tmp/cr8-test; echo t > /tmp/cr8-test/f; same "/tmp works" "$($cr8 run --rm -v /tmp/cr8-test:/w alpine:3.25 cat /w/f)" t; rm -r /tmp/cr8-test
+$cr8 run -d --name stays -v $work/w:/w alpine:3.25 sleep 1000 >/dev/null
+same "20 more folders, one after the other" "$(for i in $(seq 20); do mkdir -p "m/a $i"; echo $i >"m/a $i/f"; $cr8 run --rm -v "$work/m/a $i:/w" alpine:3.25 cat /w/f; done | tr '\n' ' ')" "$(seq 20 | tr '\n' ' ')"
+same "a running container keeps its folder meanwhile" "$($cr8 exec stays cat /w/f)" mac
+mv w w-old; mkdir w; echo new > w/f; same "a folder that was deleted and made again" "$($cr8 run --rm -v $work/w:/w alpine:3.25 cat /w/f)" new; $cr8 rm -f stays >/dev/null
+same "a file, and a folder that is missing" "$($cr8 run --rm -v $work/w/f:/x -v $work/w/made/here:/y alpine:3.25 sh -c 'cat /x; touch /y/z') $(ls w/made/here)" "new z"
+same "only folders in use are shared" "$(python3 -c "import json;print([f for f in json.load(open('home/config.json'))['shared'] if not f.startswith(('$(realpath "$work")/','/private/tmp/cr8-test'))])")" "[]"
+same "process limit" "$($A cat /sys/fs/cgroup/pids.max) $($cr8 run --rm --pids-limit 50 alpine:3.25 cat /sys/fs/cgroup/pids.max) $($cr8 run --rm --pids-limit -1 alpine:3.25 cat /sys/fs/cgroup/pids.max)" "8192 50 max"
+d='for how in "<" ">"; do (eval ": $how/dev/x") 2>/dev/null && echo yes || echo no; done' x=/dev/loop-control
+same "devices follow their permissions" "$(for p in r w rwm; do $cr8 run --rm --device $x:/dev/x:$p alpine:3.25 sh -c "$d"; done | tr '\n' ' ')" "yes no no yes yes yes "
+same "a device nobody gave" "$($cr8 run --rm --cap-add MKNOD alpine:3.25 sh -c "mknod /dev/x c 10 237; $d" | tr '\n' ' ')" "no no "
+has "a bad device permission" "$($cr8 run --rm --device $x:/dev/x:q alpine:3.25 true 2>&1)" 'not a device permission'
+has "nothing is mounted over /proc" "$($cr8 run --rm -v $work/w:/proc/sys alpine:3.25 true 2>&1)" 'part of /proc or /sys'
+has "/proc and /sys stay read-only" "$($cr8 run --rm -v $work/w:/w alpine:3.25 sh -c 'grep -cE " /(proc/sys|sys) ro," /proc/self/mountinfo; echo 1 >/proc/sys/vm/swappiness' 2>&1 | tr '\n' ' ')" '^2 .*[Rr]ead-only'
+same "a setting for the network still works" "$($cr8 run --rm --sysctl net.ipv4.ip_forward=0 alpine:3.25 cat /proc/sys/net/ipv4/ip_forward)" 0
+has "no line from a container to the Mac" "$($A sh -c 'apk add -q socat; socat -u OPEN:/dev/null VSOCK-CONNECT:2:1' 2>&1)" 'not supported'
 has "folder that is not shared" "$($cr8 run --rm -v /opt/homebrew:/w alpine:3.25 ls 2>&1)" 'not in a folder that containers may use'
 same "the engine's socket in a container" "$($cr8 run --rm -v /var/run/docker.sock:/var/run/docker.sock alpine:3.25 sh -c 'apk add -q curl && curl -s --unix-socket /var/run/docker.sock http://d/_ping')" OK
 $cr8 run -d --name snap -p 18096:80 -v snapped:/usr/share/nginx/html nginx:alpine >/dev/null; $cr8 exec snap sh -c 'echo one >/usr/share/nginx/html/index.html'; $cr8 snapshot save snap >/dev/null

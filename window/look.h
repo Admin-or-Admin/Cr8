@@ -775,22 +775,54 @@ public:
         l->addSpacing(8);
         if (b) l->addWidget(b, 0, Qt::AlignHCenter);
         l->addStretch(4);
+        round.setStartValue(0.0);
+        round.setEndValue(1.0);
+        round.setDuration(1400);
+        round.setLoopCount(-1);
+        connect(&round, &QVariantAnimation::valueChanged, this, [this] { update(box().adjusted(-4, -4, 4, 4).toAlignedRect()); });
     }
 
+    // Something is on its way: a line runs around the icon until it is there. It only costs something while it can be seen.
+    void wait(bool on) {
+        waiting = on;
+        if (on && isVisible()) round.start();
+        else round.stop();
+        update();
+    }
+    bool moves() const { return round.state() == QAbstractAnimation::Running; }
+
 protected:
+    void showEvent(QShowEvent *) override {
+        if (waiting) round.start();
+    }
+    void hideEvent(QHideEvent *) override { round.stop(); }
+
     void paintEvent(QPaintEvent *) override {
         const auto c = Colors::now();
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
-        const QRectF box(width() / 2.0 - 34, title->y() - 88, 68, 68);
+        const QRectF box = this->box();
         p.setPen(Qt::NoPen);
         p.setBrush(faint(c.link, 0.12));
         p.drawRoundedRect(box, 18, 18);
         drawIcon(&p, glyph, box.adjusted(17, 17, -17, -17), c.link);
+        if (!waiting) return;
+        QPainterPath edge;
+        edge.addRoundedRect(box, 18, 18);
+        QPen line(c.link, 2.5, Qt::SolidLine, Qt::RoundCap);
+        const double all = edge.length() / line.widthF(); // dashes are counted in widths of the line
+        line.setDashPattern({all * 0.28, all * 0.72});
+        line.setDashOffset(-all * round.currentValue().toDouble());
+        p.setBrush(Qt::NoBrush);
+        p.strokePath(edge, line);
     }
 
 private:
+    QRectF box() const { return {width() / 2.0 - 34, title->y() - 88.0, 68, 68}; }
+
     QString glyph;
+    bool waiting = false;
+    QVariantAnimation round;
 };
 
 // One bar made of coloured shares, with what they mean below it.

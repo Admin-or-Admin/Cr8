@@ -89,6 +89,7 @@ public:
     }
 
     List *containers, *images, *volumes, *files, *junk, *repos, *networks, *ports, *names, *devices;
+    Empty *gitWait; // stands there while the repositories are on their way
     QPlainTextEdit *preview;
     QPlainTextEdit *log;
     QWidget *startup, *settings;
@@ -187,7 +188,7 @@ private:
     QString letterUrl;
     Toast *toast;
     QStackedWidget *pages, *views, *shelves[9]; // each page shows its list, or a word about why it is empty
-    Empty *offline, *noMatch, *gitLink, *gitWait;
+    Empty *offline, *noMatch, *gitLink;
     Button *nav[9], *gitToken, *gitCancel, *gitFolder, *segments[3], *updatesButton, *allButton, *cleanButton, *newest, *detailStart, *detailStop;
     QLabel *subtitle[9], *engine, *detailName, *detailState, *found;
     QLineEdit *filters[9] = {}, *finder;
@@ -3885,9 +3886,11 @@ fi)";
         gitWait->title->setText("Getting your repositories");
         gitWait->text->setText("This takes a few seconds.");
         gitWait->button->hide();
-        if (repoList.isEmpty()) shelves[GitHub]->setCurrentIndex(2);
+        gitWait->wait(true);
+        if (repoList.isEmpty()) shelves[GitHub]->setCurrentIndex(2), showRepos();
         runner({"github", "repos", "--format", "json"}, [this](bool ok, const QByteArray &out) {
             reposAsked = false;
+            gitWait->wait(false);
             if (ok) repoList = QJsonDocument::fromJson(out).array();
             else if (!repoList.isEmpty()) warn(lastWords(out));
             gitWait->title->setText(ok ? "No repositories yet" : "Your repositories could not be read");
@@ -4115,7 +4118,7 @@ fi)";
             return row;
         });
         nav[GitHub]->setNote(repoList.isEmpty() ? QString() : QString::number(repoList.size()));
-        subtitle[GitHub]->setText(git["user"].toString() + ", " + (repoList.size() == 1 ? "1 repository" : QString("%1 repositories").arg(repoList.size())) + QString(", Cr8 can run %1").arg(can));
+        subtitle[GitHub]->setText(git["user"].toString() + (reposAsked && repoList.isEmpty() ? QString() : ", " + (repoList.size() == 1 ? "1 repository" : QString("%1 repositories").arg(repoList.size())) + QString(", Cr8 can run %1").arg(can)));
         applyFilter();
     }
 
@@ -4170,7 +4173,7 @@ fi)";
             auto *storage = folder("storage", now["storage"].toString());
             title("Temporary files", "For downloads and builds. Empty keeps them with the storage.");
             auto *temp = folder("temp", now["temp"].toString());
-            title("Folders", "The folders of this Mac that containers may use, with commas between them.");
+            title("Folders", "The folders of this Mac that containers may use, with commas between them. The Linux machine only sees those that one does use.");
             QStringList shared;
             for (const QJsonValue f : now["folders"].toArray()) shared << f.toString();
             auto *folders = new QLineEdit(shared.join(", "));

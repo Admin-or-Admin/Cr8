@@ -50,7 +50,12 @@ On Linux also:
 - `host.docker.internal` leads to your computer without any setup. It reaches programs that listen on every address,
   not those that only listen on 127.0.0.1.
 - A container sees the real address of whoever connects to its published ports.
-- Logins from `cr8 login` are kept in the Mac's keychain, elsewhere in `~/.cr8/logins.json`, which only you can read.
+- Logins from `cr8 login` are kept in the Mac's keychain, in the keyring on Linux (with `secret-tool`, from libsecret), and on
+  Windows encrypted for your account. A Linux without a keyring has them in `~/.cr8/logins.json`, which only you can read, and says so.
+  Those from an earlier version move by themselves.
+- A container may have 8192 processes and threads, so that one gone wild cannot stop the computer. `--pids-limit` changes that, and `-1` takes it away.
+- `--device /dev/X:/dev/X:r` really is only for reading, and a container can open no other devices than those it was given.
+- Nothing can be mounted over `/proc`, and over `/sys` only what this computer has in its own `/sys`.
 - `cr8 build --secret id=token,src=FILE --ssh default` works with `RUN --mount=type=secret` and `type=ssh`.
 
 Both labels are ticks in the window as well, and work in compose files under `labels:`.
@@ -109,7 +114,7 @@ After that, the row links to the page. The same in a terminal:
 - **Running it again gets what is new.** If you changed files yourself and git cannot bring both together, yours stay and are what runs.
 - **Settings:** if there is an `.env.example` and no `.env`, it is copied, and Cr8 says so. Passwords that are not in there are up to you.
 - **It never replaces something else:** not a folder with other files, and not the containers of another project with the same name.
-- **The login** is kept in the Mac's keychain, elsewhere in `~/.cr8/github.json`, which only you can read. It is never in a clone or on a command line.
+- **The login** is kept where other logins are, never in a file that others can read. It is never in a clone or on a command line.
   With `--gh` it stays with `gh`. The access that GitHub calls `repo` also allows writing, because there is none for only reading private repositories. Cr8 never writes.
 - It needs `git` and `curl`. A company's own GitHub works with `CR8_GITHUB=https://github.example.com`.
 - On Windows, only projects that build nothing work, because the engine there cannot build images yet.
@@ -369,7 +374,8 @@ of the commands, including those that delete things, so keep your AI tool's conf
 
 On Windows Home, the [Linux limits](#linux-limits) count instead, and:
 
-- Containers can use folders on the drives that were there when the Linux machine started. `C:\Users` is `/mnt/c/Users` in there.
+- Containers can use folders on every built-in drive. `C:\Users` is `/mnt/c/Users` in there. The Linux machine only sees the folders that a container uses.
+  After an update from a version that shared whole drives, that counts from its second start on.
 - Programs in a container do not notice when a file in such a folder changes on Windows. Those that look at the files themselves now and then do; `cr8 compose watch` works too.
 - The machine may use a quarter of the memory, between 2 and 8 GB. Large projects need more: change it under Settings in the window, or with `cr8 settings memory 5g`. Its disk may use up to 256 GB. The file gets smaller again when the machine stops, a minute after the last container and window.
 - Services that listen only on 127.0.0.1 of Windows cannot be reached from a container.
@@ -384,6 +390,12 @@ The engine of the other editions cannot do this yet:
 - make extra networks. All containers share one, `nat`, and compose puts every service there
 
 An image must be made for your Windows version or a compatible older one.
+
+**Only run images there that you trust.** These containers share the kernel of Windows (process isolation), and Microsoft does not call that a
+border against hostile programs. Cr8 cannot run them in virtual machines (`--isolation=hyperv`) yet. Protections that Windows containers
+do not have are refused, not ignored: `--read-only`, `--cap-drop`, `--security-opt`, `--pids-limit`, `--tmpfs` and others like them.
+
+The folder with images and volumes is only open to admins and the system.
 
 ## Linux limits
 
@@ -401,6 +413,9 @@ An image must be made for your Windows version or a compatible older one.
 - The Linux limits count here too.
 - Images for Intel run through Apple's Rosetta, if that is installed (`softwareupdate --install-rosetta`).
 - Containers can use folders in `/Users`, `/Volumes` and `/private` (so also `/tmp`). `cr8 settings folders` changes that.
+  The Linux machine only sees those that a container uses: the folder itself, the one around a single file, or a compose project.
+  After an update from a version that shared all of them, that counts from its second start on.
+- Up to 16 folders can be added while containers use all of them. After `cr8 engine stop` there is room again.
 - `host.docker.internal` reaches programs on the Mac that listen on every address, not those that only listen on 127.0.0.1.
 - `cr8 build --ssh` does not work, and a container does not see the real address of whoever connects.
 - It has only been tried on Apple processors. Intel Macs need `cr8 settings engine auto` and another engine.

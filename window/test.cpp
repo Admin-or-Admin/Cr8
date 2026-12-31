@@ -227,7 +227,7 @@ int main(int argc, char **argv) {
             if (all.contains("logout")) github["user"] = QJsonValue();
             const auto repo = [](const char *name, const char *about, const char *language, const char *kind, int days, bool closed, const char *with = "") { return QJsonObject{{"Name", name}, {"With", with}, {"About", about}, {"Language", language}, {"Kind", kind}, {"Pushed", QDateTime::currentSecsSinceEpoch() - days * 86400}, {"Private", closed}}; };
             const QJsonArray list{repo("me/shop", "The shop, with its database", "TypeScript", "compose", 1, true), repo("me/site", "My home page", "Go", "dockerfile", 9, false), repo("team/notes", "", "", "", 40, true), repo("team/api", "Orders and payments", "Rust", "compose", 80, true), repo("me/blog", "", "JavaScript", "guess", 90, false, "Node.js in server"), repo("me/notepad", "", "JavaScript", "", 95, false, "a desktop program (Electron)")};
-            return QTimer::singleShot(20, &w, [=, &github] { done(true, all.contains("repos") ? QJsonDocument(list).toJson() : QJsonDocument(github).toJson()); });
+            return QTimer::singleShot(all.contains("repos") ? 400 : 20, &w, [=, &github] { done(true, all.contains("repos") ? QJsonDocument(list).toJson() : QJsonDocument(github).toJson()); });
         }
         if (args[0] == "doctor") return QTimer::singleShot(20, &w, [=] { done(true, "Port 5432 is used by postgres.\n"); });
         if (all == "upgrade --json") return QTimer::singleShot(20, &w, [=] { done(true, R"([{"Name":"shop-web","Image":"shop/frontend:2.4","State":"newer","Before":null},{"Name":"shop-db","Image":"postgres:17-alpine","State":"newest","Before":{"At":1798452000,"Volumes":["shop_pgdata"]}},{"Name":"grafana","Image":"grafana/grafana:12.1.0","State":"unknown","Problem":"docker.io says you have reached its download limit","Before":null}])"); });
@@ -748,7 +748,11 @@ int main(int argc, char **argv) {
         github["user"] = "me";
         end(true, "{}");
         const auto row = [&](const char *name) { return find(w.repos, name); };
-        check(waitFor([&] { return row("me/site"); }) && row("me/shop")->data(2, List::Links).toStringList() == QStringList{"Build and run"} && row("team/notes")->data(2, List::Links).toStringList().isEmpty(), "lists the repositories, and which can run");
+        check(waitFor([&] { return w.gitWait->isVisible() && w.gitWait->moves(); }) && says(&w, "Getting your repositories") && !says(&w, "0 repositories"), "shows that the repositories are on their way");
+        waitFor([t = QDeadlineTimer(150)] { return t.hasExpired(); });
+        w.grab().save(out.filePath("github-loading.png")); // at once, before the list is there
+        check(waitFor([&] { return row("me/site"); }) && !w.gitWait->moves(), "and stops moving when they are there");
+        check(row("me/site") && row("me/shop")->data(2, List::Links).toStringList() == QStringList{"Build and run"} && row("team/notes")->data(2, List::Links).toStringList().isEmpty(), "lists the repositories, and which can run");
         check(row("me/blog")->data(2, List::Links).toStringList() == QStringList{"Build and run"} && row("me/blog")->data(1, List::Sub) == "Cr8 sees Node.js in server" && row("me/notepad")->data(2, List::Links).toStringList().isEmpty() && row("me/notepad")->data(1, List::Sub) == "Is a desktop program (Electron)", "says what one without a Dockerfile is");
         waitFor([t = QDeadlineTimer(5000)] { return t.hasExpired(); }); // the message goes away
         shot("github");

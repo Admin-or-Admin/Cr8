@@ -3,7 +3,7 @@ use super::{
     child::{User, find_user},
     layer::{self, How},
     net::Address,
-    run::{self, Mount, Plan, Setup},
+    run::{self, DeviceFile, Mount, Plan, Setup},
     sys::{Root, inside},
     *,
 };
@@ -50,8 +50,11 @@ pub fn check(host: &Value) -> Api<()> {
     if filled("Links") {
         return sorry("--link. Put both containers on the same network instead");
     }
-    if filled("DeviceCgroupRules") {
-        return sorry("--device-cgroup-rule");
+    for r in strings(&host["DeviceCgroupRules"]) {
+        allow::rule(&r).map_err(|e| bad(e.to_string()))?;
+    }
+    for d in host["Devices"].as_array().into_iter().flatten() {
+        allow::access(d["CgroupPermissions"].as_str().unwrap_or("")).map_err(|e| bad(e.to_string()))?;
     }
     let log = host["LogConfig"]["Type"].as_str().unwrap_or("");
     if !["", "json-file", "local", "none"].contains(&log) {
@@ -166,10 +169,10 @@ impl Native {
         }
         // Outer folders first, so that none hides another.
         mounts.sort_by_key(|m| Path::new(&m.target).components().count());
-        let mut devices: Vec<(String, String)> = vec![];
+        let mut devices: Vec<DeviceFile> = vec![];
         for d in host["Devices"].as_array().into_iter().flatten() {
             let from = d["PathOnHost"].as_str().unwrap_or("");
-            devices.push((from.into(), crate::first(d["PathInContainer"].as_str().unwrap_or(""), from).into()));
+            devices.push(DeviceFile { source: from.into(), target: crate::first(d["PathInContainer"].as_str().unwrap_or(""), from).into(), access: allow::access(d["CgroupPermissions"].as_str().unwrap_or(""))? });
         }
         if sandbox.privileged {
             // The terminals and memory folders below /dev are the container's own.
@@ -177,13 +180,13 @@ impl Native {
             for e in std::fs::read_dir("/dev")?.flatten() {
                 let (name, path) = (e.file_name().to_string_lossy().into_owned(), e.path().to_string_lossy().into_owned());
                 if !own.contains(&name.as_str()) && !e.file_type()?.is_symlink() {
-                    devices.push((path.clone(), path));
+                    devices.push(DeviceFile { source: path.clone(), target: path, access: 0 }); // these containers may open everything
                 }
             }
         }
         let settings = host["Sysctls"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_owned())).collect();
         let shm = host["ShmSize"].as_u64().filter(|n| *n > 0).unwrap_or(64 << 20);
-        let setup = Setup { root: root.into(), namespaces, network: None, processes: None, hostname, mounts, devices, gifts: Default::default(), shm, settings, read_only: host["ReadonlyRootfs"] == true, init: host["Init"] == true };
+        let setup = Setup { root: root.into(), namespaces, network: None, processes: None, hostname, mounts, devices, device_rules: strings(&host["DeviceCgroupRules"]), gifts: Default::default(), shm, settings, read_only: host["ReadonlyRootfs"] == true, init: host["Init"] == true };
         Ok(Plan { sandbox, setup, network: address.map(|a| a.space.clone()), processes, limits: run::limits(host) })
     }
 
