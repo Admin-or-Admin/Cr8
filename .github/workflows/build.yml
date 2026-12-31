@@ -75,6 +75,11 @@ jobs:
           version: ${{ matrix.system == 'macos' && '6.10.*' || '6.8.*' }}
           archives: qtbase ${{ matrix.system == 'linux' && 'icu' || matrix.system == 'windows' && 'qttools' || '' }}
           cache: true
+          install-deps: false # it would install many packages again in each run; these are all that the tests need
+      - if: contains(matrix.part, 'window') && matrix.system == 'linux'
+        run: |
+          packages='libgl-dev libegl1 libxkbcommon0 libfontconfig1 libdbus-1-3 libglib2.0-0t64'
+          sudo apt-get install -y --no-install-recommends $packages || { sudo apt-get update; sudo apt-get install -y --no-install-recommends $packages; }
       - name: Window
         if: contains(matrix.part, 'window')
         run: |
