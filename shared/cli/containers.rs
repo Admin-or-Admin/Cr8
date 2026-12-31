@@ -1,6 +1,6 @@
 //! Commands about containers.
 use super::{args::{self, Args, Spec}, build, format, images, terminal::{self, say, show}, *};
-use crate::{Res, http::*, platform};
+use crate::{Res, http::*};
 use hyper::{Method, header};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
@@ -633,7 +633,7 @@ pub type Raw = TokioIo<hyper::upgrade::Upgraded>;
 
 /// A request whose connection then carries input and output.
 pub async fn raw(path: &str, body: Value) -> Res<Raw> {
-    let io = platform::dial(&crate::sock()).await.map_err(|e| format!("Cr8 is not running. Run: cr8 doctor ({e})"))?;
+    let io = connect().await.map_err(|e| format!("Cr8 is not running. Run: cr8 doctor ({e})"))?;
     let mut req = request(Method::POST, path, if body.is_null() { empty() } else { full(body.to_string()) })?;
     req.headers_mut().insert(header::CONNECTION, "Upgrade".parse()?);
     req.headers_mut().insert(header::UPGRADE, "tcp".parse()?);
@@ -978,7 +978,7 @@ pub async fn cp(args: &[String]) -> Res<u8> {
 
 /// What is at a path in a container. None: nothing.
 async fn look(c: &str, path: &str) -> Res<Option<Value>> {
-    let io = platform::dial(&crate::sock()).await?;
+    let io = connect().await?;
     let res = send(io, request(Method::HEAD, &format!("/containers/{}/archive?path={}", enc(c), enc(path)), empty())?).await?;
     if res.status() == hyper::StatusCode::NOT_FOUND {
         // The container itself may be what is missing.

@@ -1,6 +1,6 @@
 //! The small Linux machine that Cr8's own Linux engine lives in on Windows Home, which has no containers of its own.
 //! It runs on the part of Windows that every edition has (VirtualMachinePlatform), without WSL.
-use crate::{Res, http::*, install_dir, lines::*, settings, windows_engine::{Address, System, dns_servers, machine_address}};
+use crate::{Res, http::*, install_dir, lines::*, settings, windows_engine::{Address, Vm, dns_servers, machine_address}};
 use http_body_util::{BodyExt, Limited};
 use hyper::{Method, Request, Response, StatusCode, body::Incoming, header};
 use serde_json::{Value, json};
@@ -30,7 +30,7 @@ const LIST: &str = "shares";
 type Port = (String, IpAddr, u16);
 
 pub struct Machine {
-    system: System,
+    system: Vm,
     /// What Windows' sockets know the machine by.
     vm: GUID,
     ports: Mutex<HashMap<Port, AbortHandle>>,
@@ -220,7 +220,7 @@ impl Machine {
         let line = format!("8250_core.nr_uarts=1 8250_core.skip_txen_test=1 console=ttyS0,115200 pci=off quiet loglevel=4 panic=-1 init_on_alloc=0 rcupdate.rcu_expedited=1 rcutree.jiffies_till_first_fqs=0 rcutree.jiffies_till_next_fqs=1 cr8.net={ip}/{prefix},{gateway} cr8.dns={} cr8.shares={LIST}", dns_servers().join(","));
         let ours = "D:P(A;;FA;;;SY)(A;;FA;;;BA)"; // only this service and admins may connect
         let disk = |p: &Path, fixed: bool| -> Res<Value> { Ok(json!({ "Type": "VirtualDisk", "Path": text(p)?, "ReadOnly": fixed })) };
-        let system = System::start(ID, json!({
+        let system = Vm::start(ID, json!({
             "Owner": "Cr8", "SchemaVersion": { "Major": 2, "Minor": 2 }, "ShouldTerminateOnLastHandleClosed": true,
             "VirtualMachine": {
                 "StopOnReset": true,
