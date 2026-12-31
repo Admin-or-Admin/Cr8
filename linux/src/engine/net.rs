@@ -99,6 +99,12 @@ pub struct Address {
 type Names = (std::net::UdpSocket, std::net::TcpListener);
 
 impl Nets {
+    /// No networks, and nothing on this computer is touched.
+    #[cfg(test)]
+    pub fn none() -> Nets {
+        Nets { file: PathBuf::new(), list: Default::default(), leases: Default::default(), up: Default::default(), real: Default::default() }
+    }
+
     pub fn open(root: &Path) -> Res<Nets> {
         let file = root.join("networks.json");
         let list = match std::fs::read(&file) {

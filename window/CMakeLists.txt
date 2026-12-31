@@ -5,7 +5,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets Network) # 6.8 brought HTTP over local sockets and pipes
+find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets Network Test) # 6.8 brought HTTP over local sockets and pipes
 
 qt_add_executable(Cr8 WIN32 MACOSX_BUNDLE main.cpp)
 target_link_libraries(Cr8 PRIVATE Qt6::Widgets Qt6::Network)
@@ -38,10 +38,17 @@ else()
 endif()
 
 enable_testing()
-qt_add_executable(window-test test.cpp)
-target_link_libraries(window-test PRIVATE Qt6::Widgets Qt6::Network)
-add_test(NAME window COMMAND window-test)
-set_tests_properties(window PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-if(WIN32) # other programs often leave another version of Qt in the PATH
-  set_tests_properties(window PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
-endif()
+foreach(name parse window real)
+  qt_add_executable(${name}-test tests/${name}_test.cpp)
+  set_target_properties(${name}-test PROPERTIES AUTOMOC ON)
+  target_link_libraries(${name}-test PRIVATE Qt6::Widgets Qt6::Network Qt6::Test)
+  target_compile_options(${name}-test PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/Od;/bigobj,-O0>) # nobody waits for a test, but for its compiler
+  if(name STREQUAL "real") # needs an engine: linux/tests/e2e.sh runs it
+    continue()
+  endif()
+  add_test(NAME ${name} COMMAND ${name}-test)
+  set_tests_properties(${name} PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_FORCE_STDERR_LOGGING=1")
+  if(WIN32) # other programs often leave another version of Qt in the PATH
+    set_tests_properties(${name} PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+  endif()
+endforeach()

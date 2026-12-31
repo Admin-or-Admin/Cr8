@@ -1,6 +1,7 @@
 //! Cr8's own Linux engine. No virtual machine and no Docker code: images come straight from the registry,
 //! and the Linux kernel itself isolates the processes.
 //! `api.rs` answers in the Docker Engine format, so docker, compose and the window all work with it.
+#![cfg_attr(test, allow(dead_code))] // unit tests do not use the real containers
 mod api;
 mod layer;
 #[path = "../../../shared/log.rs"]
@@ -23,6 +24,15 @@ mod snapshots;
 mod sys;
 mod upgrade;
 
+/// What only the system can do. Unit tests have a stand-in for it.
+#[cfg(not(test))]
+mod os {
+    pub use super::{layer::{create_writable, mount, remove_tree, unmount}, run::{Process, System}};
+}
+#[cfg(test)]
+#[path = "../../../shared/fake.rs"]
+mod os;
+
 pub use run::container_main;
 pub use sys::{place_share, remove_share};
 pub use web::fetch_main;
@@ -31,7 +41,8 @@ use crate::{Res, platform};
 use hyper::{StatusCode, body::Bytes};
 use log::Log;
 use registry::{Ref, Registry, hex};
-use run::{Process, Spec, System};
+use os::{Process, System};
+use run::Spec;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -770,7 +781,7 @@ impl Native {
         let dir = self.root.join("containers").join(&id);
         std::fs::create_dir(&dir)?;
         let (disk, parents) = (dir.join("disk"), self.layer_dirs(&image.layers));
-        if let Err(e) = blocking(move || layer::create_writable(&disk, &parents)).await {
+        if let Err(e) = blocking(move || os::create_writable(&disk, &parents)).await {
             let _ = std::fs::remove_dir_all(&dir);
             return Err(e.into());
         }
@@ -783,7 +794,7 @@ impl Native {
             }
         }
         if !self.list().iter().any(|o| o.id == c.id) {
-            let _ = layer::remove_tree(&c.disk());
+            let _ = os::remove_tree(&c.disk());
             let _ = std::fs::remove_dir_all(&c.dir);
             self.check_name(&name)?;
         }
@@ -950,7 +961,7 @@ impl Native {
         let (volume, address) = tokio::join!(
             blocking({
                 let disk = disk.clone();
-                move || layer::mount(&disk, &parents, brief)
+                move || os::mount(&disk, &parents, brief)
             }),
             blocking({
                 {
@@ -962,7 +973,7 @@ impl Native {
         let undo = {
             let (n, disk, id) = (self.clone(), disk.clone(), id.clone());
             move || {
-                layer::unmount(&disk);
+                os::unmount(&disk);
                 n.leave_networks(&id);
             }
         };
@@ -1223,7 +1234,7 @@ impl Native {
         // Deleted first on disk, so a crash halfway cannot bring back half a container.
         let result = blocking(move || {
             std::fs::remove_file(dir.join("container.json"))?;
-            layer::remove_tree(&disk)?;
+            os::remove_tree(&disk)?;
             std::fs::remove_dir_all(dir).map_err(Into::into)
         })
         .await;
@@ -1622,6 +1633,10 @@ fn wanted_mounts(config: &Value, host: &Value) -> Api<Vec<Mount>> {
     }
     Ok(out)
 }
+
+#[cfg(test)]
+#[path = "../../../shared/engine_tests.rs"]
+mod engine_tests;
 
 #[cfg(test)]
 mod tests {

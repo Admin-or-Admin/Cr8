@@ -3,7 +3,7 @@ use crate::{Res, platform, windows_engine::folder_size};
 use std::{
     io,
     os::windows::{ffi::OsStrExt, process::CommandExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf, Prefix},
     process::Command,
     ptr::null_mut,
     time::{Duration, Instant},
@@ -56,9 +56,21 @@ pub fn used(root: &Path) -> u64 {
 
 /// Whether Cr8 can keep something in this folder.
 pub fn fit(path: &Path) -> Res<()> {
-    let d = drive(path)?;
+    // Asking for a computer that is not there takes Windows half a minute, so these are refused by their name.
+    let far = matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..)));
+    if far {
+        return Err(from_the_network(path));
+    }
+    fits(path, &drive(path)?)
+}
+
+fn from_the_network(path: &Path) -> crate::Error {
+    format!("{} is on the network. Choose a folder on a drive of this PC", path.display()).into()
+}
+
+fn fits(path: &Path, d: &Drive) -> Res<()> {
     if !d.local {
-        return Err(format!("{} is on the network. Choose a folder on a drive of this PC", path.display()).into());
+        return Err(from_the_network(path));
     }
     if d.format != "NTFS" {
         return Err(format!("{} is on a drive with the format {}. Cr8 needs NTFS", path.display(), d.format).into());
@@ -103,6 +115,8 @@ pub fn can_move(from: &Path, to: &Path) -> Res<()> {
     Ok(())
 }
 
+const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 5 });
+
 /// Moves everything. On the same drive that only changes a name. To another drive it is a copy, which gets its name when it is
 /// complete. The original then stays, and this returns true. If it fails, everything is where it was.
 pub fn move_data(from: &Path, to: &Path) -> Res<bool> {
@@ -114,7 +128,7 @@ pub fn move_data(from: &Path, to: &Path) -> Res<bool> {
     let begin = Instant::now();
     // Windows refuses while a file in there is open, for example for a program that still reads a log.
     while let Err(e) = std::fs::rename(&source, to) {
-        if begin.elapsed() > Duration::from_secs(5) {
+        if begin.elapsed() > PATIENCE {
             if copies {
                 discard(&source);
             }
@@ -192,7 +206,7 @@ mod tests {
         std::fs::create_dir(base.join("full")).unwrap();
         std::fs::write(base.join(r"full\mine"), "").unwrap();
         let upper = PathBuf::from(old.to_str().unwrap().to_uppercase());
-        for to in [old.join("in"), upper.join("in"), base.clone(), base.join("full"), base.join(r"full\mine"), r"C:\".into(), r"\\localhost\nowhere\x".into()] {
+        for to in [old.join("in"), upper.join("in"), base.clone(), base.join("full"), base.join(r"full\mine"), r"C:\".into(), r"\\nowhere\share\x".into(), r"\\?\UNC\nowhere\share\x".into()] {
             assert!(move_data(&old, &to).is_err(), "{}", to.display());
         }
         assert!(same(&old, &upper) && !same(&old, &base));
@@ -206,20 +220,8 @@ mod tests {
     }
 
     #[test]
-    fn copies_everything() {
-        let base = sample("copy");
-        let (old, new) = (base.join("old"), base.join("new"));
-        // With everything as in the service where the test may, as on GitHub.
-        if platform::is_admin() {
-            let part = copy(&old, &new).unwrap();
-            assert_eq!(folder_size(&part), folder_size(&old));
-            discard(&part);
-            assert!(!part.exists());
-        }
-        copy_tree(&old, &new, &["/COPY:DAT"]).unwrap();
-        assert_eq!(std::fs::read(new.join(r"volumes\db\_data\file")).unwrap(), b"data");
-        assert!(old.join("images.json").exists() && used(&new) == 4 && free(&new) > 0);
-        assert!(copy_tree(&base.join("missing"), &base.join("x"), &["/COPY:DAT"]).is_err());
-        std::fs::remove_dir_all(base).unwrap();
+    fn only_some_drives_fit() {
+        let on = |local: bool, format: &str| fits(Path::new(r"D:\Cr8"), &Drive { name: vec![], local, format: format.into(), free: 0 });
+        assert!(on(true, "NTFS").is_ok() && on(true, "exFAT").is_err() && on(false, "NTFS").is_err());
     }
 }

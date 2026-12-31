@@ -1,8 +1,12 @@
-# Checks a pull request. Only the systems whose folder changed are checked; `shared` and `window` belong to all of them.
+# Checks a pull request. Only the systems whose folder changed are checked; `shared` belongs to all of them, and `window` has its own part in each.
+# Linux and Windows have two parts, which run at the same time. After a merge they run on dev too: a new pull request can only use
+# the caches of dev, not those of other pull requests.
 # Nothing is released here. That happens after the merge, in release.yml.
 name: checks
 on:
   pull_request:
+  push:
+    branches: [dev]
   workflow_dispatch: # checks everything
 permissions:
   contents: read
@@ -16,69 +20,83 @@ jobs:
   changes:
     runs-on: ubuntu-latest
     outputs:
-      systems: ${{ steps.find.outputs.systems }}
-      window: ${{ steps.find.outputs.window }}
+      parts: ${{ steps.find.outputs.parts }}
       machine: ${{ steps.find.outputs.machine }}
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 2 # a pull request is checked out as a merge; its first parent is main
+          fetch-depth: 2 # a pull request is checked out as a merge; its first parent is the branch it goes to
       - id: find
         run: |
           files=$(git diff --name-only HEAD^1 | grep -v '\.md$' || true)
-          all='^(shared|window)/|^\.github/workflows/build\.yml$'
-          [ "$GITHUB_EVENT_NAME" = pull_request ] || all=
-          systems=()
-          for system in linux windows macos; do
-            if grep -qE "^$system/|$all" <<<"$files"; then systems+=("\"$system\""); fi
+          changed() { [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || grep -qE "$1|^\.github/workflows/build\.yml$" <<<"$files"; }
+          parts=()
+          add() { parts+=("{\"system\":\"$1\",\"part\":\"$2\"}"); }
+          window=; if changed '^(shared|window)/'; then window=window; fi
+          for system in linux windows; do
+            # The test of the Linux engine also opens the window with that engine.
+            if [ "$window" ] && [ $system = linux ]; then add linux "code and real window"; elif changed "^($system|shared)/"; then add $system code; fi
+            if [ "$window" ]; then add $system window; fi
           done
-          echo "systems=[$(IFS=,; echo "${systems[*]}")]" | tee -a "$GITHUB_OUTPUT"
-          echo "machine=$(grep -qE "^(linux|macos)/|^\.dockerignore$|$all" <<<"$files" && echo true || echo false)" | tee -a "$GITHUB_OUTPUT"
-          echo "window=$(grep -qE "$all" <<<"$files" && echo true || echo false)" | tee -a "$GITHUB_OUTPUT"
+          # All in one, because GitHub has few Macs and each part would wait for one.
+          if changed '^(macos|shared)/'; then add macos "code${window:+ and window}"; elif [ "$window" ]; then add macos window; fi
+          echo "parts=[$(IFS=,; echo "${parts[*]}")]" | tee -a "$GITHUB_OUTPUT"
+          echo "machine=$(changed '^(linux|macos|shared)/|^\.dockerignore$' && echo true || echo false)" | tee -a "$GITHUB_OUTPUT"
 
   system:
     needs: changes
-    if: needs.changes.outputs.systems != '[]'
+    if: needs.changes.outputs.parts != '[]'
     strategy:
       fail-fast: false
       matrix:
-        system: ${{ fromJSON(needs.changes.outputs.systems) }}
-    name: ${{ matrix.system }}
+        include: ${{ fromJSON(needs.changes.outputs.parts) }}
+    name: ${{ matrix.system }}, ${{ matrix.part }}
     runs-on: ${{ matrix.system == 'linux' && 'ubuntu-24.04' || format('{0}-latest', matrix.system) }}
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v7
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - if: matrix.part != 'window'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: ${{ matrix.system }}
-          shared-key: ${{ matrix.system }} # the same for pull requests and releases: a pull request can use what main has saved
-      - run: cargo clippy --tests -- -D warnings
+          shared-key: ${{ matrix.system }}
+      - if: contains(matrix.part, 'code')
+        run: cargo clippy --tests -- -D warnings
         working-directory: ${{ matrix.system }}
-      - run: cargo test
+      - if: contains(matrix.part, 'code')
+        run: cargo test
         working-directory: ${{ matrix.system }}
-      - if: needs.changes.outputs.window == 'true'
+      - if: contains(matrix.part, 'window')
         uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4
         with:
           # Qt 6.8 links to AGL, which Apple has since removed.
           version: ${{ matrix.system == 'macos' && '6.10.*' || '6.8.*' }}
           archives: qtbase ${{ matrix.system == 'linux' && 'icu' || matrix.system == 'windows' && 'qttools' || '' }}
           cache: true
+          install-deps: false # it would install many packages again in each run; these are all that the tests need
+      - if: contains(matrix.part, 'window') && matrix.system == 'linux'
+        run: |
+          packages='libgl-dev libegl1 libxkbcommon0 libfontconfig1 libdbus-1-3 libglib2.0-0t64'
+          sudo apt-get install -y --no-install-recommends $packages || { sudo apt-get update; sudo apt-get install -y --no-install-recommends $packages; }
       - name: Window
-        if: needs.changes.outputs.window == 'true'
+        if: contains(matrix.part, 'window')
         run: |
           build=${{ matrix.system }}/target/window
           cmake -S window -B $build
-          cmake --build $build --config Release --parallel --target window-test
-          ctest --test-dir $build -C Release --output-on-failure
+          cmake --build $build --config Release --parallel --target ${{ contains(matrix.part, 'real') && 'real-test' || 'parse-test window-test' }}
+      - name: Window, with sample data
+        if: contains(matrix.part, 'window') && !contains(matrix.part, 'real')
+        run: ctest --test-dir ${{ matrix.system }}/target/window -C Release --output-on-failure
+      # What failed is also shown as a note on the pull request.
       - name: Windows engine, with real containers
-        if: matrix.system == 'windows'
+        if: matrix.system == 'windows' && contains(matrix.part, 'code')
         run: |
           (cd windows && cargo build)
-          CR8_BIN=$PWD/windows/target/debug/cr8.exe NANO=ltsc$(powershell -c "(Get-CimInstance Win32_OperatingSystem).Caption" | grep -oE '20[0-9]{2}') bash windows/tests/e2e.sh "$RUNNER_TEMP/engine"
+          CR8_BIN=$PWD/windows/target/debug/cr8.exe NANO=ltsc$(powershell -c "(Get-CimInstance Win32_OperatingSystem).Caption" | grep -oE '20[0-9]{2}') bash windows/tests/e2e.sh "$RUNNER_TEMP/engine" 2>&1 | tee engine.txt || { echo "::error::$(grep -vE '^(\[[a-z_]*\] )?(PASS|TIME)' engine.txt | tail -c 4000 | tr -d '\r' | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"; exit 1; }
       - name: Linux engine, with real containers
-        if: matrix.system == 'linux'
+        if: matrix.system == 'linux' && contains(matrix.part, 'code')
         run: |
           # The test makes containers without root, in a systemd session that may limit memory, disk and processor use.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
@@ -89,7 +107,7 @@ jobs:
           sudo systemctl restart "user@$(id -u)"
           export XDG_RUNTIME_DIR=/run/user/$(id -u)
           (cd linux && cargo build)
-          CR8_BIN=$PWD/linux/target/debug/cr8 bash linux/tests/e2e.sh "$RUNNER_TEMP/engine"
+          CR8_BIN=$PWD/linux/target/debug/cr8 bash linux/tests/e2e.sh "$RUNNER_TEMP/engine" 2>&1 | tee engine.txt || { echo "::error::$(grep -vE '^(\[[a-z_]*\] )?(PASS|TIME)' engine.txt | tail -c 4000 | tr -d '\r' | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"; exit 1; }
 
   machine: # the Linux that runs containers on a Mac, with the engine from `linux`
     needs: changes
@@ -103,9 +121,9 @@ jobs:
           shared-key: linux-arm
       - name: Build it with Cr8 itself
         run: |
-          (cd linux && cargo build --release)
-          sudo linux/target/release/cr8 install --owner "$(id -u)"
-          CR8=linux/target/release/cr8 macos/vm/build.sh
+          (cd linux && cargo build)
+          sudo linux/target/debug/cr8 install --owner "$(id -u)"
+          CR8=linux/target/debug/cr8 QUICK=1 macos/vm/build.sh # works the same, but its engine is larger and slower than in a release
       - uses: actions/upload-artifact@v4
         with:
           name: machine

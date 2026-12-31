@@ -71,7 +71,17 @@ impl System {
         let (id, doc) = (wide(id), wide(&config.to_string()));
         let mut h = null_mut();
         // SAFETY: both strings are NUL-terminated and outlive the call.
-        let created = operate("creating the container failed", 120, None, |op| unsafe { HcsCreateComputeSystem(id.as_ptr(), doc.as_ptr(), op, null(), &mut h) });
+        let mut create = || operate("creating the container failed", 120, None, |op| unsafe { HcsCreateComputeSystem(id.as_ptr(), doc.as_ptr(), op, null(), &mut h) });
+        let mut created = create();
+        // When several containers with folders are made at the same time, Windows may refuse one with "Incorrect function". A moment later it works.
+        for wait in [100, 300, 900] {
+            match &created {
+                Err(e) if e.to_string().contains("-2147024895") => eprintln!("{e}, trying again"),
+                _ => break,
+            }
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+            created = create();
+        }
         let sys = System(h);
         if let Err(e) = created {
             if h.is_null() {

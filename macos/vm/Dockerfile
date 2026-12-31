@@ -8,8 +8,10 @@ WORKDIR /src/linux
 COPY linux/Cargo.toml linux/Cargo.lock ./
 COPY linux/src src
 COPY shared ../shared
+ARG QUICK=
 # Not static, because it loads libcurl while it runs.
-RUN RUSTFLAGS="-C target-feature=-crt-static" cargo build --release --locked && cp target/release/cr8 /cr8
+RUN if [ -n "$QUICK" ]; then export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_RELEASE_OPT_LEVEL=0; fi; \
+ RUSTFLAGS="-C target-feature=-crt-static" cargo build --release --locked && cp target/release/cr8 /cr8
 
 FROM alpine:3.25 AS machine
 ARG SYSTEM=macos

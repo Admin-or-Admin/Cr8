@@ -653,3 +653,93 @@ pub async fn follow(c: Value, look: Look, number: usize, times: bool, ended: mps
     }
     let _ = ended.send((service, code));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// An engine that only remembers its containers. db is healthy as soon as it runs, and job fails.
+    fn engine() -> Arc<Mutex<Vec<String>>> {
+        let done = Arc::new(Mutex::new(vec![]));
+        let (told, all) = (done.clone(), Mutex::new(Vec::<Value>::new()));
+        fake::serve(move |method, path, body| {
+            let mut all = all.lock().unwrap();
+            let parts: Vec<&str> = path.split('?').next().unwrap().trim_matches('/').split('/').collect();
+            let tell = |what: &str, c: &Value| told.lock().unwrap().push(format!("{what} {}", label(c, SERVICE)));
+            let known = |id: &str, all: &[Value]| all.iter().position(|c| c["Id"] == id).ok_or(crate::Error::from("No such container"));
+            Ok(match (method, &parts[..]) {
+                ("POST", ["containers", "create"]) => {
+                    let id = format!("{:012}", all.len() + 1);
+                    let name = path.split("name=").nth(1).unwrap().split('&').next().unwrap();
+                    all.push(json!({ "Id": id, "Names": [format!("/{name}")], "Labels": body["Labels"], "State": "created" }));
+                    tell("create", all.last().unwrap());
+                    json!({ "Id": id })
+                }
+                ("POST", ["containers", id, what]) => {
+                    let n = known(id, &all)?;
+                    tell(what, &all[n]);
+                    if *what == "start" {
+                        all[n]["State"] = json!(if label(&all[n], SERVICE) == "job" { "exited" } else { "running" });
+                    }
+                    Value::Null
+                }
+                ("DELETE", ["containers", id]) => {
+                    let n = known(id, &all)?;
+                    tell("delete", &all.remove(n));
+                    Value::Null
+                }
+                (_, ["containers", "json"]) => json!(*all),
+                (_, ["containers", id, "json"]) => {
+                    let runs = all[known(id, &all)?]["State"] == "running";
+                    json!({ "Mounts": [], "State": { "Running": runs, "ExitCode": 1, "FinishedAt": if runs { "" } else { "2026-01-01T00:00:00Z" }, "Health": { "Status": if runs { "healthy" } else { "" } } } })
+                }
+                (_, ["images", ..]) => json!({ "Id": "sha256:1" }),
+                _ => json!([]),
+            })
+        });
+        done
+    }
+
+    fn up(text: &str) -> Res<()> {
+        let dir = std::env::temp_dir().join(format!("cr8-up-{}-{:?}", std::process::id(), std::thread::current().id()).replace(['(', ')'], ""));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("compose.yaml"), text)?;
+        let p = load(&Wish { dir: Some(dir.to_string_lossy().into_owned()), name: Some("p".into()), ..Default::default() }, true);
+        std::fs::remove_dir_all(dir)?;
+        let mut p = p?;
+        let names = p.choose(&[], true)?;
+        crate::runtime().block_on(settle_all(&p, &names, &[], &How::default(), &Shown::silent()))
+    }
+
+    #[test]
+    fn only_what_changed_is_new() {
+        let done = engine();
+        let file = |web: &str| format!("services:\n  web: {{image: web, environment: {{A: '{web}'}}, depends_on: {{db: {{condition: service_healthy}}}}}}\n  db: {{image: db}}\n");
+        let steps = |web: &str| {
+            up(&file(web)).unwrap();
+            std::mem::take(&mut *done.lock().unwrap()).join(", ")
+        };
+        assert_eq!(steps("1"), "create db, start db, create web, start web");
+        assert_eq!(steps("1"), "");
+        assert_eq!(steps("2"), "stop web, rename web, create web, delete web, start web");
+    }
+
+    #[test]
+    fn nothing_starts_after_a_failure() {
+        let done = engine();
+        let e = up("services:\n  web: {image: web, depends_on: {job: {condition: service_completed_successfully}}}\n  job: {image: job}\n").unwrap_err().to_string();
+        assert!(e.contains("web did not start") && e.contains("job-1 ended with code 1"), "{e}");
+        assert_eq!(done.lock().unwrap().join(", "), "create job, start job");
+    }
+
+    #[test]
+    fn scaling() {
+        let done = engine();
+        up("services: {web: {image: web, scale: 3}}").unwrap();
+        assert_eq!(done.lock().unwrap().iter().filter(|d| *d == "create web").count(), 3);
+        done.lock().unwrap().clear();
+        up("services: {web: {image: web, scale: 1}}").unwrap();
+        assert_eq!(done.lock().unwrap().iter().filter(|d| *d == "delete web").count(), 2);
+    }
+}

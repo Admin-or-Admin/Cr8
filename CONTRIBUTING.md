@@ -59,7 +59,8 @@ On Linux and Windows, `cr8 install` sets up the background service, with the ver
 | The Windows engine for real | `windows/tests/e2e.sh NEW_FOLDER` in Git Bash, as admin (installs this version, and removes Cr8 afterwards) |
 | The engine on a Mac for real | `macos/tests/e2e.sh NEW_FOLDER` (does not touch your containers) |
 
-Please add a test when you change how something behaves. The code uses long lines and is not formatted with `rustfmt`:
+Please add a test when you change how something behaves: a unit test next to the code, with fakes in place of the system (`shared/fake.rs`).
+Only what needs real containers belongs in `shared/tests/scenarios.sh`, which all three engine tests run. The code uses long lines and is not formatted with `rustfmt`:
 keep the style of the code around your change, so that the diff shows only what you changed.
 
 ## Pull requests

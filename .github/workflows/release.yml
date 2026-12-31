@@ -132,9 +132,9 @@ jobs:
           shared-key: linux
       - name: Build it with Cr8 itself
         run: |
-          (cd linux && cargo build --release)
-          sudo linux/target/release/cr8 install --owner "$(id -u)"
-          CR8=linux/target/release/cr8 SYSTEM=windows macos/vm/build.sh
+          (cd linux && cargo build) # only builds the machine, which gets an engine of its own
+          sudo linux/target/debug/cr8 install --owner "$(id -u)"
+          CR8=linux/target/debug/cr8 SYSTEM=windows macos/vm/build.sh
       - uses: actions/upload-artifact@v4
         with:
           name: machine-windows
@@ -150,9 +150,9 @@ jobs:
           shared-key: linux-arm
       - name: Build it with Cr8 itself
         run: |
-          (cd linux && cargo build --release)
-          sudo linux/target/release/cr8 install --owner "$(id -u)"
-          CR8=linux/target/release/cr8 macos/vm/build.sh
+          (cd linux && cargo build) # only builds the machine, which gets an engine of its own
+          sudo linux/target/debug/cr8 install --owner "$(id -u)"
+          CR8=linux/target/debug/cr8 macos/vm/build.sh
       - uses: actions/upload-artifact@v4
         with:
           name: machine
