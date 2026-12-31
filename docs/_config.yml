@@ -1,4 +1,5 @@
 title: Cr8
+baseurl: /Cr8
 repo: https://github.com/Admin-or-Admin/Cr8
 defaults:
   - scope: {path: ""}
@@ -11,3 +12,10 @@ nav:
   - {name: Benchmarks, url: /benchmarks.html}
   - {name: FAQ, url: /faq.html}
   - {name: Community, url: /community.html}
+exclude:
+  - concepts
+  - PUBLISH.md
+markdown: kramdown
+kramdown:
+  input: GFM
+  toc_levels: 2..3

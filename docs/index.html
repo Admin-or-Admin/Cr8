@@ -2,29 +2,34 @@
 title: Cr8
 description: Cr8 is a free and open source container platform for Linux, Windows and macOS.
 ---
-<div class="hero"><div class="wrap">
-  <h1>The container engine that belongs to its community</h1>
-  <p>Cr8 is a container platform for Linux, Windows and macOS, with its own engine, command line and native window. No account and no paid plans.</p>
-  <a class="button" href="install.html">Install Cr8</a>
-  <a class="button" href="{{ site.repo }}">See the code</a>
-  <picture><source srcset="shots/dark.png" media="(prefers-color-scheme: dark)"><img src="shots/containers.png" width="1600" height="1031" alt="The Cr8 window: a list of containers with their state, ports, processor and memory use, and the log of the selected one"></picture>
-</div></div>
+<div class="express">
+  <div class="wrap launch">
+    <h1>Containers at<br>full speed.</h1>
+    <div>
+      <p>Run your Compose projects with Cr8, a free, open-source container engine and desktop app for Linux, macOS and Windows. No account required.</p>
+      <a class="button" href="install.html">Install Cr8 ↗</a>
+      <a class="button" href="guide.html">Quickstart →</a>
+    </div>
+  </div>
+  {% include train.html %}
+</div>
 
-<section><div class="wrap two">
+<section class="timing"><div class="wrap two">
   <div>
-    <h2>A container starts in 38 ms</h2>
-    <p>Docker took 333 ms for the same <code>hello-world</code> image on the same Linux laptop. While it waits for work, the engine of Cr8 uses 3 MB of memory, and Docker's 57 MB.</p>
+    <h2>38 ms to start.</h2>
+    <p>On our Linux laptop, the median time to run hello-world was 38 ms for Cr8 and 333 ms for Docker. At idle, the engines used 3 MB and 57 MB respectively.</p>
     <p><a href="benchmarks.html">All benchmarks, and how we measured</a></p>
   </div>
   <div>
     <div class="race">Cr8 <span class="cr8"></span> <b>38 ms</b> Docker <span></span> <b>333 ms</b></div>
-    <button id="again">Run it again</button>
-    <p class="note">Shown ten times slower than it is, because you would not see it otherwise.</p>
+    <button id="again">↻ Replay at 1/10 speed</button>
+
   </div>
 </div></section>
 
 <section><div class="wrap">
-  <h2>Made for what people complain about</h2>
+  <h2>Working with containers in Cr8</h2>
+  <picture><source srcset="shots/dark.png" media="(prefers-color-scheme: dark)"><img src="shots/containers.png" width="1600" height="1031" alt="The Cr8 window: a list of containers with their state, ports, processor and memory use, and the log of the selected one"></picture>
   <div class="three">
     <div><h3>Save a file, see the change</h3><p>Hot reload builds and swaps in the new version in the background. If the build fails, the old one keeps running. <a href="guide.html#hot-reload">Hot reload</a></p></div>
     <div><h3>Your disk stays yours</h3><p>See what takes space and when it was last used. Cr8 asks before it deletes, and never picks volumes by itself. <a href="guide.html#free-up-space">Free up space</a></p></div>
