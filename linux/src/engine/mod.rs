@@ -11,6 +11,7 @@ mod registry;
 mod run;
 mod web;
 
+mod allow;
 mod build;
 mod child;
 pub mod devices;
@@ -23,6 +24,7 @@ mod sys;
 mod upgrade;
 
 pub use run::container_main;
+pub use sys::{place_share, remove_share};
 pub use web::fetch_main;
 
 use crate::{Res, platform};

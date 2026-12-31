@@ -8,6 +8,7 @@ static int failures = 0;
 static void check(bool ok, const char *what) {
     if (!ok) failures++;
     std::printf("%s window: %s\n", ok ? "PASS" : "FAIL", what); // Qt's own output can end up in the system journal
+    std::fflush(stdout); // so that a crash does not swallow the last lines
 }
 
 static bool waitFor(const std::function<bool()> &ready) {
@@ -24,6 +25,7 @@ static bool waitFor(const std::function<bool()> &ready) {
 class FakeService : public QLocalServer {
 public:
     bool stopped = false;
+    bool windows = false; // answers about settings as for Windows containers
     QByteArray sent; // the body of the last request
     QJsonDocument edited, changed;
     QStringList snapped{""};
@@ -89,6 +91,7 @@ private:
         if (path.startsWith("/_cr8/snapshots") && method != "GET") return snapped << method + " " + path, object({{"Id", "1"}});
         if (path == "/_cr8/snapshots") return list({QJsonObject{{"Id", "20261229140000"}, {"Name", "before the migration"}, {"Volume", "shop_pgdata"}, {"Created", QDateTime::currentSecsSinceEpoch() * 1e9 - 7200e9}, {"Size", 612e6}, {"New", 9.4e6}}, QJsonObject{{"Id", "20261228090000"}, {"Name", ""}, {"Volume", "shop_pgdata"}, {"Created", QDateTime::currentSecsSinceEpoch() * 1e9 - 100000e9}, {"Size", 598e6}, {"New", 598e6}}});
         if (path == "/_cr8/settings" && method == "POST") return changed = QJsonDocument::fromJson(sent), object({});
+        if (path == "/_cr8/settings" && windows) return object({{"storage", "C:\\ProgramData\\Cr8"}, {"temp", QJsonValue()}, {"used", 21.4e9}, {"free", 310e9}});
         if (path == "/_cr8/settings") return object({{"storage", "/Volumes/SSD/Cr8"}, {"temp", QJsonValue()}, {"folders", QJsonArray{"/Users", "/Volumes"}}, {"memory", 4294967296.0}, {"macMemory", 17179869184.0}, {"cpus", 6}, {"macCpus", 8}, {"used", 21.4e9}, {"free", 310e9}});
         if ((path.startsWith("/networks/") || path == "/_cr8/networks/move") && method != "GET") return asked << method + ' ' + path + ' ' + sent, object({{"Id", "new"}}, path.endsWith("/create") ? 201 : 200);
         if (path == "/networks") {
@@ -227,7 +230,7 @@ int main(int argc, char **argv) {
             if (all.contains("logout")) github["user"] = QJsonValue();
             const auto repo = [](const char *name, const char *about, const char *language, const char *kind, int days, bool closed, const char *with = "") { return QJsonObject{{"Name", name}, {"With", with}, {"About", about}, {"Language", language}, {"Kind", kind}, {"Pushed", QDateTime::currentSecsSinceEpoch() - days * 86400}, {"Private", closed}}; };
             const QJsonArray list{repo("me/shop", "The shop, with its database", "TypeScript", "compose", 1, true), repo("me/site", "My home page", "Go", "dockerfile", 9, false), repo("team/notes", "", "", "", 40, true), repo("team/api", "Orders and payments", "Rust", "compose", 80, true), repo("me/blog", "", "JavaScript", "guess", 90, false, "Node.js in server"), repo("me/notepad", "", "JavaScript", "", 95, false, "a desktop program (Electron)")};
-            return QTimer::singleShot(20, &w, [=, &github] { done(true, all.contains("repos") ? QJsonDocument(list).toJson() : QJsonDocument(github).toJson()); });
+            return QTimer::singleShot(all.contains("repos") ? 400 : 20, &w, [=, &github] { done(true, all.contains("repos") ? QJsonDocument(list).toJson() : QJsonDocument(github).toJson()); });
         }
         if (args[0] == "doctor") return QTimer::singleShot(20, &w, [=] { done(true, "Port 5432 is used by postgres.\n"); });
         if (all == "upgrade --json") return QTimer::singleShot(20, &w, [=] { done(true, R"([{"Name":"shop-web","Image":"shop/frontend:2.4","State":"newer","Before":null},{"Name":"shop-db","Image":"postgres:17-alpine","State":"newest","Before":{"At":1798452000,"Volumes":["shop_pgdata"]}},{"Name":"grafana","Image":"grafana/grafana:12.1.0","State":"unknown","Problem":"docker.io says you have reached its download limit","Before":null}])"); });
@@ -263,7 +266,8 @@ int main(int argc, char **argv) {
     shot("list");
     bool apart = true;
     const auto buttons = w.findChild<QWidget *>("side")->findChildren<QPushButton *>();
-    for (auto *a : buttons) for (auto *b : buttons) apart &= a == b || !a->geometry().intersects(b->geometry());
+    // A hidden button has no place in the layout: it keeps the geometry it was made with.
+    for (auto *a : buttons) for (auto *b : buttons) apart &= a == b || a->isHidden() || b->isHidden() || !a->geometry().intersects(b->geometry());
     check(apart, "keeps the rows of the sidebar apart");
     if (auto *web = find(w.containers, "web")) web->setSelected(true);
     check(waitFor([&] { return w.log->toPlainText().contains(real ? "hello from web" : "listening on 3000"); }), "shows the log");
@@ -367,16 +371,31 @@ int main(int argc, char **argv) {
             waitFor([t = QDeadlineTimer(200)] { return t.hasExpired(); });
             d->grab().save(out.filePath("preferences.png"));
             QJsonObject want{{"memory", "6g"}};
-#ifdef Q_OS_MACOS
             d->findChild<QLineEdit *>("storage")->setText("/Volumes/Other");
             want["storage"] = "/Volumes/Other";
-#endif
             d->findChild<QSpinBox *>("memory")->setValue(6);
             confirm("Save and restart");
             for (auto *b : d->findChildren<QPushButton *>()) if (b->text() == "Save") b->click();
             check(waitFor([&] { return !service.changed.isNull(); }) && service.changed == QJsonDocument(want), "sends only the settings that changed");
             check(waitFor([&] { return !w.findChild<QDialog *>("preferences"); }), "closes the settings after saving");
         }
+#ifdef Q_OS_WIN
+        // Windows containers: no machine to limit, but the folders can still be chosen.
+        service.windows = true;
+        service.changed = {};
+        w.prefs->click();
+        check(w.prefs->isVisible() && waitFor([&] { return w.findChild<QDialog *>("preferences"); }), "has settings for Windows containers too");
+        if (auto *d = w.findChild<QDialog *>("preferences")) {
+            waitFor([t = QDeadlineTimer(200)] { return t.hasExpired(); });
+            d->grab().save(out.filePath("preferences-windows.png"));
+            check(!d->findChild<QSpinBox *>("memory") && !d->findChild<QSpinBox *>("cpus"), "without the limits that they do not have");
+            d->findChild<QLineEdit *>("temp")->setText("D:/temp");
+            confirm("Save and restart");
+            for (auto *b : d->findChildren<QPushButton *>()) if (b->text() == "Save") b->click();
+            check(waitFor([&] { return !service.changed.isNull() && !w.findChild<QDialog *>("preferences"); }) && service.changed == QJsonDocument(QJsonObject{{"temp", "D:/temp"}}), "and saves a folder there");
+        }
+        service.windows = false;
+#endif
     }
 #endif
     w.look(Window::Log);
@@ -684,6 +703,10 @@ int main(int argc, char **argv) {
         test("shop-web", "The internet");
         check(port->currentText() == "443" && waitFor([&] { return says(&w, "Its DNS server does not answer"); }), "explains when names do not work");
     }
+#ifdef Q_OS_WIN
+    w.go(Window::Devices);
+    check(!w.devices->isVisible(), "does not open devices, which are not possible on Windows yet");
+#else
     if (!real) {
         w.go(Window::Devices);
         check(waitFor([&] { return w.devices->topLevelItemCount() == 3; }) && find(w.devices, "zigbee")->text(1) == "grafana, worker" && find(w.devices, "photos")->data(0, List::Sub).toString().contains("unplugged"), "lists devices and who shares them");
@@ -711,6 +734,7 @@ int main(int argc, char **argv) {
             check(waitFor([&] { return service.plugged.size() == 3; }) && service.plugged[0].startsWith("POST /_cr8/devices?id=usb%3A2341") && service.plugged.contains("POST /_cr8/devices/arduino-uno/connect?container=shop-db"), "takes a device in and gives it to two containers at once");
         }
     }
+#endif
     w.go(Window::Clean);
     check(waitFor([&] { return w.junk->topLevelItemCount(); }), "lists what can be deleted");
     bool ticked = false;
@@ -748,7 +772,11 @@ int main(int argc, char **argv) {
         github["user"] = "me";
         end(true, "{}");
         const auto row = [&](const char *name) { return find(w.repos, name); };
-        check(waitFor([&] { return row("me/site"); }) && row("me/shop")->data(2, List::Links).toStringList() == QStringList{"Build and run"} && row("team/notes")->data(2, List::Links).toStringList().isEmpty(), "lists the repositories, and which can run");
+        check(waitFor([&] { return w.gitWait->isVisible() && w.gitWait->moves(); }) && says(&w, "Getting your repositories") && !says(&w, "0 repositories"), "shows that the repositories are on their way");
+        waitFor([t = QDeadlineTimer(150)] { return t.hasExpired(); });
+        w.grab().save(out.filePath("github-loading.png")); // at once, before the list is there
+        check(waitFor([&] { return row("me/site"); }) && !w.gitWait->moves(), "and stops moving when they are there");
+        check(row("me/site") && row("me/shop")->data(2, List::Links).toStringList() == QStringList{"Build and run"} && row("team/notes")->data(2, List::Links).toStringList().isEmpty(), "lists the repositories, and which can run");
         check(row("me/blog")->data(2, List::Links).toStringList() == QStringList{"Build and run"} && row("me/blog")->data(1, List::Sub) == "Cr8 sees Node.js in server" && row("me/notepad")->data(2, List::Links).toStringList().isEmpty() && row("me/notepad")->data(1, List::Sub) == "Is a desktop program (Electron)", "says what one without a Dockerfile is");
         waitFor([t = QDeadlineTimer(5000)] { return t.hasExpired(); }); // the message goes away
         shot("github");

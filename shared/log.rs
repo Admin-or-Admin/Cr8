@@ -63,6 +63,12 @@ impl Log {
         Ok(())
     }
 
+    /// Lets go of the file, so that the folder it is in can be moved. The next write opens it again.
+    #[allow(dead_code)] // only the Windows engine moves its folder
+    pub fn close(&self) {
+        *self.file.lock().unwrap() = None;
+    }
+
     /// Forgets everything written so far. Whoever follows goes on with what comes next.
     pub fn clear(&self) -> Res<()> {
         let mut slot = self.file.lock().unwrap();

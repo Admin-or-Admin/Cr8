@@ -87,6 +87,13 @@ impl System {
         Ok(sys)
     }
 
+    /// Adds something to a running machine, or takes it away.
+    pub fn modify(&self, what: Value) -> Res<()> {
+        let doc = wide(&what.to_string());
+        // SAFETY: the document is NUL-terminated and outlives the call; without an identity the service's own is used.
+        operate("changing the machine failed", 30, None, |op| unsafe { HcsModifyComputeSystem(self.0, op, doc.as_ptr(), null_mut()) }).map(drop)
+    }
+
     /// Ends every process inside.
     pub fn end(&self) {
         // SAFETY: the handle is valid; ending a container that already ended only returns an error.

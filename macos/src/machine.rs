@@ -20,8 +20,9 @@ use tokio::{
 
 type Done = extern "C" fn(*mut c_void, c_int, *const c_char);
 unsafe extern "C" {
-    fn cr8_vm_start(kernel: *const c_char, initrd: *const c_char, root: *const c_char, data: *const c_char, temp: *const c_char, log: *const c_char, cpus: c_uint, memory: u64, folders: *const *const c_char, names: *const *const c_char, count: usize, done: Done, context: *mut c_void) -> *mut c_void;
+    fn cr8_vm_start(kernel: *const c_char, initrd: *const c_char, root: *const c_char, data: *const c_char, temp: *const c_char, log: *const c_char, cpus: c_uint, memory: u64, folders: *const *const c_char, names: *const *const c_char, count: usize, slots: c_uint, done: Done, context: *mut c_void) -> *mut c_void;
     fn cr8_vm_connect(vm: *mut c_void, port: u32, done: Done, context: *mut c_void);
+    fn cr8_vm_share(vm: *mut c_void, tag: *const c_char, folder: *const c_char);
     fn cr8_vm_running(vm: *mut c_void) -> c_int;
     fn cr8_vm_memory(vm: *mut c_void, bytes: u64);
     fn cr8_vm_free(vm: *mut c_void);
@@ -105,8 +106,38 @@ const API: u32 = 1;
 /// (tcp or udp, address, number)
 type Port = (String, IpAddr, u16);
 
+/// How many folders can be added while the machine runs, before the first of them is let go again.
+/// The framework takes no more than 28 devices of all kinds, and the machine has 10 others.
+const SLOTS: usize = 16;
+
+/// A folder of the Mac that the machine can see.
+struct Share {
+    path: String,
+    /// Which folder it was then. One that was deleted and made again is another one.
+    id: Option<(u64, u64)>,
+    /// None: it was there when the machine started.
+    slot: Option<usize>,
+    wanted: Instant,
+}
+
+impl Share {
+    fn new(path: &str, slot: Option<usize>) -> Share {
+        Share { path: path.into(), id: folder_id(path), slot, wanted: Instant::now() }
+    }
+
+    fn has(&self, path: &str) -> bool {
+        Path::new(path).starts_with(&self.path) && self.id == folder_id(&self.path)
+    }
+}
+
+fn folder_id(path: &str) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().filter(|m| m.is_dir()).map(|m| (m.dev(), m.ino()))
+}
+
 pub struct Machine {
     vm: Vm,
+    shares: tokio::sync::Mutex<Vec<Share>>,
     temp: Option<PathBuf>,
     ports: Mutex<HashMap<Port, AbortHandle>>,
     trim: mpsc::Sender<()>,
@@ -200,6 +231,7 @@ impl Machine {
         if cfg.made_at.as_ref() == Some(&data) && !data.exists() {
             return Err(format!("{} is gone. Put it back, or start with an empty one: cr8 settings storage --new", data.display()).into());
         }
+        let new = !data.exists();
         grow(&data, disk_limit(cfg))?;
         // Not on the disk itself, because macOS locks that one too.
         let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(cfg.data_root.join("cr8.lock"))?;
@@ -227,21 +259,21 @@ impl Machine {
         let c = |p: &Path| CString::new(p.as_os_str().as_encoded_bytes());
         let (kernel, initrd, root, data, log) = (c(&kernel)?, c(&initrd)?, c(&root)?, c(&data)?, c(&log_file())?);
         let extra = temp.as_deref().map(c).transpose()?;
-        let shared: Vec<String> = folders(cfg).into_iter().filter(|f| Path::new(f).is_dir()).collect();
-        let texts = shared.iter().map(|f| CString::new(f.as_str())).collect::<Result<Vec<_>, _>>()?;
+        let shares: Vec<Share> = at_start(cfg, new).iter().filter(|f| Path::new(f).is_dir()).map(|f| Share::new(f, None)).collect();
+        let texts = shares.iter().map(|s| CString::new(s.path.as_str())).collect::<Result<Vec<_>, _>>()?;
         // A share cannot have a slash in its name; the machine turns this back into the path.
-        let names = shared.iter().map(|f| CString::new(f.replace('%', "%25").replace('/', "%2F"))).collect::<Result<Vec<_>, _>>()?;
+        let names = shares.iter().map(|s| CString::new(s.path.replace('%', "%25").replace('/', "%2F"))).collect::<Result<Vec<_>, _>>()?;
         let (rx, vm) = {
             let (paths, names): (Vec<_>, Vec<_>) = (texts.iter().map(|t| t.as_ptr()).collect(), names.iter().map(|t| t.as_ptr()).collect());
             let (context, rx) = asking();
             // SAFETY: all texts and lists outlive the call, which copies them; `context` goes to `answered` once.
-            let vm = unsafe { cr8_vm_start(kernel.as_ptr(), initrd.as_ptr(), root.as_ptr(), data.as_ptr(), extra.as_ref().map_or(std::ptr::null(), |t| t.as_ptr()), log.as_ptr(), cpus(cfg), memory(cfg), paths.as_ptr(), names.as_ptr(), paths.len(), answered, context) };
+            let vm = unsafe { cr8_vm_start(kernel.as_ptr(), initrd.as_ptr(), root.as_ptr(), data.as_ptr(), extra.as_ref().map_or(std::ptr::null(), |t| t.as_ptr()), log.as_ptr(), cpus(cfg), memory(cfg), paths.as_ptr(), names.as_ptr(), paths.len(), SLOTS as c_uint, answered, context) };
             (rx, (!vm.is_null()).then(|| Vm(vm)))
         };
         rx.await?.map_err(|e| format!("the Linux machine could not start: {e}"))?;
         let (trim, trims) = mpsc::channel(1);
         let (files, changes) = mpsc::unbounded_channel();
-        let m = Arc::new(Machine { vm: vm.ok_or("the Linux machine could not start")?, temp, ports: Default::default(), trim, watch: Default::default(), files, lock: Some(lock).into(), full: memory(cfg), roomy: Default::default() });
+        let m = Arc::new(Machine { vm: vm.ok_or("the Linux machine could not start")?, shares: shares.into(), temp, ports: Default::default(), trim, watch: Default::default(), files, lock: Some(lock).into(), full: memory(cfg), roomy: Default::default() });
         let begin = Instant::now();
         while !matches!(tokio::time::timeout(Duration::from_secs(2), m.call(Method::GET, "/_ping")).await, Ok(Ok(_))) {
             let log = std::fs::read(log_file()).unwrap_or_default();
@@ -264,6 +296,57 @@ impl Machine {
             tokio::spawn(tidy(Arc::downgrade(&m), tidy_days(cfg)));
         }
         Ok(m)
+    }
+
+    /// Lets the machine see these folders too, at the same place as on the Mac.
+    pub async fn share(&self, wanted: &[String]) -> Res<()> {
+        let mut shares = self.shares.lock().await;
+        for path in wanted.iter().filter(|p| Path::new(p).is_dir()) { // what is missing is for the engine to complain about
+            if let Some(s) = shares.iter_mut().find(|s| s.has(path)) {
+                s.wanted = Instant::now();
+                continue;
+            }
+            let slot = match (0..SLOTS).find(|n| !shares.iter().any(|s| s.slot == Some(*n))) {
+                Some(n) => n,
+                None => self.free_slot(&mut shares).await?,
+            };
+            let (tag, folder) = (format!("mac{slot}"), CString::new(path.as_str())?);
+            // SAFETY: the machine lives as long as `self`, and the call copies both texts.
+            unsafe { cr8_vm_share(self.vm.0, CString::new(tag.as_str())?.as_ptr(), folder.as_ptr()) };
+            shares.push(Share::new(path, Some(slot)));
+            self.tell("/_vm/share", &serde_json::json!({ "tag": tag, "path": path })).await.inspect_err(|_| drop(shares.pop()))?;
+        }
+        Ok(())
+    }
+
+    /// Lets go of a folder that no running container uses.
+    async fn free_slot(&self, shares: &mut Vec<Share>) -> Res<usize> {
+        for _ in 0..10 {
+            // One that was only made counts as well, because it is about to start.
+            let list = self.call(Method::GET, "/containers/json?all=1").await?;
+            let used: Vec<String> = list.as_array().into_iter().flatten().filter(|c| c["State"] != "exited" && c["State"] != "dead").flat_map(|c| bound(c, &[])).collect();
+            // One that is just being made is not on the list yet.
+            let free = |s: &Share| s.wanted.elapsed() > Duration::from_secs(1) && !used.iter().any(|u| Path::new(u).starts_with(&s.path));
+            for i in (0..shares.len()).filter(|i| shares[*i].slot.is_some() && free(&shares[*i])).collect::<Vec<_>>() {
+                let slot = shares[i].slot.unwrap();
+                if self.tell("/_vm/unshare", &serde_json::json!({ "tag": format!("mac{slot}") })).await.is_ok() {
+                    shares.remove(i);
+                    return Ok(slot);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        Err(format!("containers already use {SLOTS} folders that were added since the Linux machine started. Restart it, then there is room for all of them: cr8 engine stop").into())
+    }
+
+    async fn tell(&self, path: &str, what: &Value) -> Res<()> {
+        checked(send(self.dial().await?, request(Method::POST, path, full(what.to_string()))?).await?).await.map(drop)
+    }
+
+    /// The folders that containers use, also those that do not run.
+    pub async fn used_folders(&self, allowed: &[String]) -> Res<Vec<String>> {
+        let list = self.call(Method::GET, "/containers/json?all=1").await?;
+        Ok(outermost(list.as_array().into_iter().flatten().flat_map(|c| bound(c, allowed)).collect()))
     }
 
     pub fn running(&self) -> bool {
@@ -371,8 +454,7 @@ impl Machine {
     }
 
     /// Says which wanted port another program on the Mac has, before a container starts that needs it.
-    pub async fn ports_free(&self, container: &str) -> Res<()> {
-        let c = self.call(Method::GET, &format!("/containers/{container}/json")).await?;
+    pub async fn ports_free(&self, c: &Value) -> Res<()> {
         for b in c["HostConfig"]["PortBindings"].as_object().into_iter().flatten().filter(|(k, _)| !k.ends_with("/udp")).flat_map(|(_, v)| v.as_array().into_iter().flatten()) {
             let Ok(port) = b["HostPort"].as_str().unwrap_or("").parse::<u16>() else { continue };
             let ours = self.ports.lock().unwrap().keys().any(|p| p.2 == port);
@@ -679,10 +761,58 @@ pub fn real_path(path: &str) -> String {
     path.to_owned()
 }
 
-/// Changes what a new container asks for into what the machine can give, or says why it cannot.
-pub fn translate(body: &mut Value, shared: &[String]) -> Res<()> {
+/// The folder to share for something that a container uses: itself, or for a file the one it is in. For what is inside a compose
+/// project it is the project, if containers may use all of it, because it often has more small folders than can be added one by one.
+fn folder_of(path: &str, labels: &Value, allowed: &[String]) -> Option<String> {
+    let p = Path::new(path);
+    if path == "/run/cr8.sock" || !p.is_absolute() {
+        return None;
+    }
+    let project = labels["com.docker.compose.project.working_dir"].as_str().map(real_path).filter(|d| p.starts_with(d) && allowed.iter().any(|a| Path::new(d).starts_with(a)));
+    if let Some(d) = project.filter(|d| !Path::new(&crate::platform::home()).starts_with(d)) {
+        return Some(d);
+    }
+    // What is not there now may be a drive that comes back.
+    Some(if p.is_dir() || !p.exists() { p } else { p.parent()? }.to_string_lossy().into_owned())
+}
+
+/// The Mac's folders in a container's description.
+pub fn bound(c: &Value, allowed: &[String]) -> Vec<String> {
+    let labels = if c["Labels"].is_object() { &c["Labels"] } else { &c["Config"]["Labels"] };
+    c["Mounts"].as_array().into_iter().flatten().filter(|m| m["Type"] == "bind").filter_map(|m| folder_of(m["Source"].as_str()?, labels, allowed)).collect()
+}
+
+/// Leaves out what is inside of another one.
+pub fn outermost(mut all: Vec<String>) -> Vec<String> {
+    all.sort_by_key(|f| Path::new(f).components().count());
+    let mut out: Vec<String> = vec![];
+    for f in all {
+        if !out.iter().any(|o| Path::new(&f).starts_with(o)) {
+            out.push(f);
+        }
+    }
+    out
+}
+
+/// What the machine sees from its first moment on, because containers may start by themselves: only what they use.
+/// Before Cr8 kept a list of that, it was every folder that may be used at all. That is still so once, for the containers from then.
+fn at_start(cfg: &Config, new: bool) -> Vec<String> {
+    let allowed = folders(cfg);
+    match &cfg.shared {
+        Some(list) => outermost(list.iter().filter(|f| allowed.iter().any(|a| Path::new(f).starts_with(a))).cloned().collect()),
+        None if new => vec![],
+        None => allowed,
+    }
+}
+
+/// Changes what a new container asks for into what the machine can give, or says why it cannot. Returns the folders it needs for that.
+pub fn translate(body: &mut Value, shared: &[String]) -> Res<Vec<String>> {
+    let (mut needs, mut make) = (vec![], vec![]);
     let fix = |path: &str| -> Res<String> {
         let real = real_path(path);
+        if Path::new(&real).components().any(|c| c == std::path::Component::ParentDir) {
+            return Err(format!("{path} leads through a folder that does not exist").into());
+        }
         if real != "/run/cr8.sock" && !shared.iter().any(|s| Path::new(&real).starts_with(s)) {
             return Err(format!("{path} is not in a folder that containers may use. Those are {}. Add one with: cr8 settings folders {},{real}", shared.join(", "), shared.join(",")).into());
         }
@@ -690,12 +820,20 @@ pub fn translate(body: &mut Value, shared: &[String]) -> Res<()> {
     };
     for b in body["HostConfig"]["Binds"].as_array_mut().into_iter().flatten() {
         if let Some((from, rest)) = b.as_str().and_then(|b| b.split_once(':')).filter(|(from, _)| from.starts_with('/')) {
-            *b = format!("{}:{rest}", fix(from)?).into();
+            let real = fix(from)?;
+            needs.push(real.clone());
+            make.push(real.clone()); // as Docker does with a folder that is missing
+            *b = format!("{real}:{rest}").into();
         }
     }
     for m in body["HostConfig"]["Mounts"].as_array_mut().into_iter().flatten().filter(|m| m["Type"] == "bind") {
         if let Some(from) = m["Source"].as_str() {
-            m["Source"] = fix(from)?.into();
+            let real = fix(from)?;
+            needs.push(real.clone());
+            if m["BindOptions"]["CreateMountpoint"] == true {
+                make.push(real.clone());
+            }
+            m["Source"] = real.into();
         }
     }
     for b in body["HostConfig"]["PortBindings"].as_object().into_iter().flatten().flat_map(|(_, v)| v.as_array().into_iter().flatten()) {
@@ -705,7 +843,10 @@ pub fn translate(body: &mut Value, shared: &[String]) -> Res<()> {
             return Err(format!("ports can be published to every address or to 127.0.0.1, but not to {ip} yet").into());
         }
     }
-    Ok(())
+    for f in make.iter().filter(|f| *f != "/run/cr8.sock" && !Path::new(f).exists()) {
+        std::fs::create_dir_all(f).map_err(|e| format!("{f}: {e}"))?;
+    }
+    Ok(needs.iter().filter_map(|f| folder_of(f, &body["Labels"], shared)).collect())
 }
 
 #[cfg(test)]
@@ -716,13 +857,40 @@ mod tests {
     #[test]
     fn requests_fit_the_machine() {
         let shared = ["/Users".to_owned(), "/private".to_owned()];
-        let mut b = json!({ "HostConfig": { "Binds": ["/tmp/x/y:/a:ro", "data:/b", "/var/run/docker.sock:/var/run/docker.sock"], "Mounts": [{ "Type": "bind", "Source": "/tmp" }, { "Type": "volume", "Source": "v" }] } });
-        translate(&mut b, &shared).unwrap();
-        assert_eq!(b["HostConfig"]["Binds"], json!(["/private/tmp/x/y:/a:ro", "data:/b", "/run/cr8.sock:/var/run/docker.sock"]));
+        let base = std::path::PathBuf::from(format!("/tmp/cr8-translate-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("file"), "").unwrap();
+        let (tmp, real) = (base.display().to_string(), format!("/private{}", base.display()));
+        let mut b = json!({ "HostConfig": { "Binds": [format!("{tmp}/x/y:/a:ro"), format!("{tmp}/file:/f"), "data:/b", "/var/run/docker.sock:/var/run/docker.sock"], "Mounts": [{ "Type": "bind", "Source": "/tmp" }, { "Type": "volume", "Source": "v" }] } });
+        // Only what it uses is shared, a missing folder is made, and for a file it is the folder around it.
+        assert_eq!(translate(&mut b, &shared).unwrap(), [format!("{real}/x/y"), real.clone(), "/private/tmp".into()]);
+        assert!(base.join("x/y").is_dir());
+        std::fs::remove_dir_all(&base).unwrap();
+        assert_eq!(b["HostConfig"]["Binds"], json!([format!("{real}/x/y:/a:ro"), format!("{real}/file:/f"), "data:/b", "/run/cr8.sock:/var/run/docker.sock"]));
         assert_eq!((&b["HostConfig"]["Mounts"][0]["Source"], &b["HostConfig"]["Mounts"][1]["Source"]), (&json!("/private/tmp"), &json!("v")));
         assert!(translate(&mut json!({ "HostConfig": { "Binds": ["/opt/x:/x"] } }), &shared).is_err());
+        assert!(translate(&mut json!({ "HostConfig": { "Binds": ["/Users/not-there/../../opt/x:/x"] } }), &shared).is_err());
         assert!(translate(&mut json!({ "HostConfig": { "Binds": ["/Users2/x:/x"] } }), &shared).is_err());
         assert!(translate(&mut json!({ "HostConfig": { "PortBindings": { "80/tcp": [{ "HostIp": "192.168.1.2" }] } } }), &shared).is_err());
+    }
+
+    #[test]
+    fn only_used_folders_are_shared() {
+        let list = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut cfg = Config::default();
+        assert_eq!(at_start(&cfg, true), list(&[]));
+        assert_eq!(at_start(&cfg, false), list(&["/Users", "/Volumes", "/private"]));
+        cfg.shared = Some(list(&["/Users/a/p/sub", "/Users/a/p", "/Users/a/p2", "/opt/x"]));
+        assert_eq!(at_start(&cfg, false), list(&["/Users/a/p", "/Users/a/p2"]));
+        // A compose project counts as one folder, but the home folder and what is around it never do.
+        let (home, mut allowed) = (crate::platform::home(), list(&["/Users"]));
+        let of = |dir: &str| folder_of(&format!("{home}/p/x"), &json!({ "com.docker.compose.project.working_dir": dir }), &allowed).unwrap();
+        assert_eq!([of(&format!("{home}/p")), of(&home), of("/Users"), of("/")], [format!("{home}/p"), format!("{home}/p/x"), format!("{home}/p/x"), format!("{home}/p/x")]);
+        allowed = vec![format!("{home}/p/x")];
+        assert_eq!(folder_of(&format!("{home}/p/x"), &json!({ "com.docker.compose.project.working_dir": format!("{home}/p") }), &allowed).unwrap(), format!("{home}/p/x"));
+        cfg.folders = list(&["/Users/a/p2"]);
+        assert_eq!(at_start(&cfg, false), list(&["/Users/a/p2"]));
+        assert_eq!(bound(&json!({ "Mounts": [{ "Type": "bind", "Source": "/run/cr8.sock" }, { "Type": "volume", "Source": "/data/x" }, { "Type": "bind", "Source": "/Users" }, { "Type": "bind", "Source": "/etc/hosts" }] }), &[]), list(&["/Users", "/etc"]));
     }
 
     #[test]

@@ -34,6 +34,7 @@ mod engine;
 mod machine;
 mod platform;
 mod settings;
+mod storage;
 #[path = "engine/mod.rs"]
 mod windows_engine;
 

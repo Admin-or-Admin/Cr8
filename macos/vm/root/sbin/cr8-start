@@ -15,7 +15,7 @@ mount -t cgroup2 cgroup2 /sys/fs/cgroup
 mount --make-rshared /
 # What does not depend on each other happens side by side: the network, the disks and the firewall.
 modules() { modprobe -a "$@" || echo "cr8: some kernel modules are missing"; }
-# What Windows says about the network and its drives. A Mac says nothing here.
+# What Windows says about the network and its folders. A Mac says nothing here.
 arg() { sed -n "s/.*\bcr8\.$1=\([^ ]*\).*/\1/p" /proc/cmdline; }
 net=$(arg net)
 network() {
@@ -43,6 +43,9 @@ network &
 modules $(grep -E '^(nf|nft|xt|br)_|^(bridge|veth|tun)$' /etc/modules-at-start) & firewall=$!
 modules $(grep -vE '^(nf|nft|xt|br)_|^(bridge|veth|tun)$' /etc/modules-at-start)
 hostname cr8
+# Containers with a network of their own get no line to the Mac or to Windows. Older kernels do not have this, and there the filter
+# for system calls does it alone.
+[ ! -e /proc/sys/net/vsock/child_ns_mode ] || echo local > /proc/sys/net/vsock/child_ns_mode
 sysctl -qw fs.inotify.max_user_watches=1048576 fs.inotify.max_user_instances=8192 vm.max_map_count=1048576 net.ipv4.ip_unprivileged_port_start=0 vm.overcommit_memory=1
 
 # Disks are told apart by the name the Mac gives them, never by their order.
@@ -76,9 +79,13 @@ fi
 temp=$(disk temp)
 [ -n "$temp" ] && mkfs.ext4 -q -F -m 0 -O ^has_journal "$temp" && mount -o noatime "$temp" /temp
 
-# The drives of Windows. C: is /mnt/c.
-for d in $(arg drives | tr , ' '); do mkdir -p /mnt/$d && cr8 __share $d /mnt/$d || echo "cr8: drive $d cannot be used"; done
-# The Mac's folders, at the same place as on the Mac.
+# The folders of Windows that containers use. C:\Users is /mnt/c/Users. More can come later, see guest.rs.
+if [ -n "$(arg shares)" ]; then
+  mkdir -p /run/shares && cr8 __share "$(arg shares)" /run/shares || echo "cr8: the folders of Windows cannot be used"
+  while read -r name to; do mkdir -p "$to" && cr8 __share "$name" "$to" || echo "cr8: $to cannot be used"; done < /run/shares/list
+  umount /run/shares
+fi
+# The Mac's folders, at the same place as on the Mac. More can come later, see guest.rs.
 if [ -z "$net" ] && mount -t virtiofs mac /mac 2>/dev/null; then
   for d in /mac/*; do
     to=$(echo "${d#/mac/}" | sed 's/%2F/\//g; s/%25/%/g')

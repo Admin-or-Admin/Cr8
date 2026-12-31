@@ -84,13 +84,19 @@ fn token() -> Res<String> {
         // A login only ever goes to the GitHub it is for.
         (Some(_), _) if text(&v["site"]) != site() => None,
         (Some(_), Some("gh")) => return gh().ok_or_else(|| "the program gh is no longer signed in. Run: gh auth login, or: cr8 github login".into()),
-        (Some(user), _) => v["token"].as_str().map(str::to_owned).or_else(|| login::secret(&key(), user)),
+        (Some(user), _) => match v["token"].as_str() {
+            Some(t) => {
+                login::move_secret(&home()?.join("github.json"), v.clone(), &["token"], &key(), user);
+                Some(t.to_owned())
+            }
+            None => login::secret(&key(), user),
+        },
         _ => None,
     };
     found.ok_or_else(|| "GitHub is not connected. Run: cr8 github login".into())
 }
 
-/// The login's name in the Mac's keychain.
+/// The login's name where the system keeps passwords.
 fn key() -> String {
     let site = site();
     if site == "https://github.com" { "GitHub".into() } else { format!("GitHub {site}") }
@@ -172,9 +178,7 @@ async fn login(args: &[String]) -> Res<u8> {
     v["site"] = json!(site());
     if from != "gh" {
         // gh's stays with gh.
-        if cfg!(target_os = "macos") {
-            login::keep_secret(&key(), &user, &token)?;
-        } else {
+        if let Some(token) = login::keep(&key(), &user, &token)? {
             v["token"] = json!(token);
         }
     }

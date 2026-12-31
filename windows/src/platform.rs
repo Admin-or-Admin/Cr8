@@ -23,7 +23,7 @@ use windows_service::{
     service_dispatcher,
     service_manager::{ServiceManager, ServiceManagerAccess},
 };
-use windows_sys::Win32::{Foundation::*, Security::Authorization::*, Security::*, Storage::FileSystem::*, System::SystemInformation::*, System::Threading::*, UI::Shell::*, UI::WindowsAndMessaging::*};
+use windows_sys::Win32::{Foundation::*, Security::Authorization::*, Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData}, Security::*, Storage::FileSystem::*, System::SystemInformation::*, System::Threading::*, UI::Shell::*, UI::WindowsAndMessaging::*};
 use winreg::{RegKey, enums::*};
 
 /// What `cr8 engine status` says when there is no engine.
@@ -126,6 +126,13 @@ impl Listener {
     }
 }
 
+/// Ends this program, so that it starts again with the settings that are saved now. Windows does that two seconds after its service
+/// ended without a word, see `install`. Starting over in here does not work: tokio keeps the pipe open.
+pub fn serve_again() -> ! {
+    eprintln!("The settings have changed, so Cr8 starts again.");
+    std::process::exit(1)
+}
+
 define_windows_service!(ffi_service_main, service_main);
 
 pub fn run_daemon(cfg: Config) -> Res<u8> {
@@ -212,7 +219,11 @@ pub fn stop_service() -> Res<()> {
     Err("the Cr8 service did not stop".into())
 }
 
+/// What everyone who runs Windows containers with Cr8 should know.
+pub const SHARED_KERNEL: &str = "Containers on this Windows share its kernel (process isolation). Microsoft does not call that a border against hostile programs, so only run images that you trust.";
+
 pub fn install(dir: &Path) -> Res<()> {
+    protect_data(&crate::load_config(&[]).data_root)?;
     let feature = if is_home() { "VirtualMachinePlatform" } else { "Containers" };
     println!("Turning on the Windows feature {feature}...");
     let dism = Command::new(r"C:\Windows\System32\dism.exe").args(["/online", "/enable-feature", &format!("/featurename:{feature}"), "/all", "/norestart", "/quiet"]).status()?;
@@ -248,6 +259,9 @@ pub fn install(dir: &Path) -> Res<()> {
     }
     service.start::<&str>(&[])?;
     println!("\nInstalled and running.");
+    if !is_home() {
+        println!("\n{SHARED_KERNEL}");
+    }
     Ok(())
 }
 
@@ -343,6 +357,175 @@ pub fn random_token() -> Res<String> {
     Ok(b.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// Encrypts with a key that Windows only gives to programs of this user.
+pub fn encrypt(data: &[u8]) -> Res<Vec<u8>> {
+    // SAFETY: see `crypt`; a null description is allowed.
+    crypt(data, |from, to| unsafe { CryptProtectData(from, null(), null(), null(), null(), CRYPTPROTECT_UI_FORBIDDEN, to) })
+}
+
+pub fn decrypt(data: &[u8]) -> Res<Vec<u8>> {
+    // SAFETY: see `crypt`; without a place for the description Windows gives none.
+    crypt(data, |from, to| unsafe { CryptUnprotectData(from, null_mut(), null(), null(), null(), CRYPTPROTECT_UI_FORBIDDEN, to) })
+}
+
+fn crypt(data: &[u8], f: impl FnOnce(*const CRYPT_INTEGER_BLOB, *mut CRYPT_INTEGER_BLOB) -> i32) -> Res<Vec<u8>> {
+    let from = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr().cast_mut() };
+    let mut to = CRYPT_INTEGER_BLOB { cbData: 0, pbData: null_mut() };
+    if f(&from, &mut to) == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: on success Windows filled this many bytes, which are ours to free, once.
+    unsafe {
+        let out = std::slice::from_raw_parts(to.pbData, to.cbData as usize).to_vec();
+        LocalFree(to.pbData.cast());
+        Ok(out)
+    }
+}
+
+/// What Cr8 keeps is for the system and admins only. Programs in containers may use volumes as their user, whom no one outside can be.
+const PRIVATE: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+const VOLUMES: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;S-1-5-93-2-2)";
+
+/// A security descriptor made from its text form. Freed when dropped.
+struct Descriptor(PSECURITY_DESCRIPTOR);
+impl Descriptor {
+    fn new(text: &str) -> Res<Self> {
+        let (text, mut d) = (wide(text), null_mut());
+        // SAFETY: both pointers are valid for the call.
+        if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(text.as_ptr(), SDDL_REVISION_1, &mut d, null_mut()) } == 0 { Err(io::Error::last_os_error().into()) } else { Ok(Descriptor(d)) }
+    }
+}
+impl Drop for Descriptor {
+    fn drop(&mut self) {
+        // SAFETY: allocated by Windows, and freed once.
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+/// Who owns a file or folder, as a user id, and whether it has rights of its own instead of those of the folder around it.
+fn owner_and_state(path: &Path) -> Res<(String, bool)> {
+    let (name, mut owner, mut d, mut text) = (wide(path), null_mut(), null_mut(), null_mut());
+    // SAFETY: every pointer is to a live local, and what Windows allocated is freed once, after its last use.
+    unsafe {
+        let r = GetNamedSecurityInfoW(name.as_ptr(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &mut owner, null_mut(), null_mut(), null_mut(), &mut d);
+        if r != 0 {
+            return Err(format!("{}: {}", path.display(), io::Error::from_raw_os_error(r as i32)).into());
+        }
+        let (mut control, mut revision) = (0, 0);
+        let known = GetSecurityDescriptorControl(d, &mut control, &mut revision) != 0 && ConvertSidToStringSidW(owner, &mut text) != 0;
+        let out = if known {
+            let len = (0..).take_while(|i| *text.add(*i) != 0).count();
+            let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+            LocalFree(text.cast());
+            Ok((sid, control & SE_DACL_PROTECTED != 0))
+        } else {
+            Err(format!("{}: its owner cannot be read", path.display()).into())
+        };
+        LocalFree(d);
+        out
+    }
+}
+
+/// Makes a folder that only the system and admins can open, or makes sure an existing one is like that and was not put there by someone else.
+/// Returns whether it was like that already.
+fn private_folder(path: &Path, rights: &str, me: &str) -> Res<bool> {
+    let d = Descriptor::new(rights)?;
+    let name = wide(path);
+    let attrs = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: d.0, bInheritHandle: 0 };
+    // SAFETY: the name is NUL-terminated and both structs live during the call.
+    if unsafe { CreateDirectoryW(name.as_ptr(), &attrs) } != 0 {
+        return Ok(true);
+    }
+    let e = io::Error::last_os_error();
+    if e.kind() != io::ErrorKind::AlreadyExists {
+        return Err(format!("{}: {e}", path.display()).into());
+    }
+    let own_rights = check_folder(path, me)?;
+    if !own_rights {
+        set_rights(path, &d)?;
+    }
+    Ok(own_rights)
+}
+
+/// Makes sure that nobody else put this folder there. Returns whether it has rights of its own.
+fn check_folder(path: &Path, me: &str) -> Res<bool> {
+    let kind = std::fs::symlink_metadata(path)?.file_type();
+    if kind.is_symlink() || !kind.is_dir() {
+        return Err(format!("{} is not a real folder but a link or a file. Choose another one with: cr8 install --data FOLDER", path.display()).into());
+    }
+    let (owner, own_rights) = owner_and_state(path)?;
+    if !["S-1-5-18", "S-1-5-32-544", me].contains(&owner.as_str()) {
+        return Err(format!("{} belongs to another user of this PC ({owner}), who could change what containers run. Delete that folder if you do not know it, or choose another one with: cr8 install --data FOLDER", path.display()).into());
+    }
+    Ok(own_rights)
+}
+
+/// Changes only this one, not what is in it: the files of images have rights of their own, which containers need.
+fn set_rights(path: &Path, d: &Descriptor) -> Res<()> {
+    let name = wide(path);
+    // SAFETY: the name is NUL-terminated and the descriptor is alive.
+    if unsafe { SetFileSecurityW(name.as_ptr(), DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, d.0) } == 0 {
+        return Err(format!("protecting {}: {}", path.display(), io::Error::last_os_error()).into());
+    }
+    Ok(())
+}
+
+/// The same for everything in a folder too, where it has no rights of its own.
+fn set_rights_below(path: &Path, d: &Descriptor) -> Res<()> {
+    let (name, mut list, mut present, mut usual) = (wide(path), null_mut(), 0, 0);
+    // SAFETY: the pointers are to live locals, and the list is a part of the descriptor, which is alive.
+    let r = unsafe {
+        if GetSecurityDescriptorDacl(d.0, &mut present, &mut list, &mut usual) == 0 || present == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        SetNamedSecurityInfoW(name.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, null_mut(), null_mut(), list, null())
+    };
+    if r == 0 { Ok(()) } else { Err(format!("protecting {}: {}", path.display(), io::Error::from_raw_os_error(r as i32)).into()) }
+}
+
+/// Keeps other users of this PC away from images, volumes and settings of containers. Below C:\ProgramData they could otherwise read
+/// everything, and add files. Folders of an earlier version are changed once.
+pub fn protect_data(root: &Path) -> Res<()> {
+    let me = crate::load_config(&[]).owner; // may choose a folder of their own
+    std::fs::create_dir_all(root.parent().ok_or_else(|| format!("{} is a whole drive. Choose a folder on it with: cr8 install --data FOLDER", root.display()))?)?;
+    // Someone's own files must not become private to admins by accident.
+    let ours = ["images.json", "layers", "cr8.vhdx"].iter().any(|f| root.join(f).exists());
+    if !ours && std::fs::read_dir(root).is_ok_and(|mut d| d.next().is_some()) {
+        return Err(format!("{} has other files in it already. Choose an empty folder with: cr8 install --data FOLDER", root.display()).into());
+    }
+    let done = private_folder(root, PRIVATE, &me)?;
+    let (private, volumes) = (Descriptor::new(PRIVATE)?, root.join("volumes"));
+    if !is_home() {
+        for d in ["layers", "containers", "downloads"] {
+            private_folder(&root.join(d), PRIVATE, &me)?;
+        }
+        // An existing one is changed last, see below, so that an interrupted change starts over.
+        if volumes.exists() { check_folder(&volumes, &me)? } else { private_folder(&volumes, VOLUMES, &me)? };
+    }
+    let files = |dir: &Path| -> Res<()> {
+        for f in std::fs::read_dir(dir)?.flatten().filter(|f| f.file_type().is_ok_and(|t| t.is_file()) && f.path().extension().is_some_and(|e| ["json", "log", "vhdx"].iter().any(|k| e == *k))) {
+            set_rights(&f.path(), &private)?;
+        }
+        Ok(())
+    };
+    if !done {
+        files(root)?;
+    }
+    if !is_home() && !owner_and_state(&volumes)?.1 {
+        for c in std::fs::read_dir(root.join("containers"))?.flatten().filter(|c| c.file_type().is_ok_and(|t| t.is_dir())) {
+            set_rights(&c.path(), &private)?;
+            files(&c.path())?;
+        }
+        set_rights_below(&volumes, &Descriptor::new(VOLUMES)?)?;
+    }
+    Ok(())
+}
+
+/// A folder of our own inside the one for temporary files.
+pub fn protect_temp(dir: &Path) -> Res<()> {
+    private_folder(dir, PRIVATE, &crate::load_config(&[]).owner).map(drop)
+}
+
 pub fn port_blocked(port: u16) -> Option<String> {
     let out = Command::new(r"C:\Windows\System32\netsh.exe").args(["int", "ipv4", "show", "excludedportrange", "protocol=tcp"]).creation_flags(CREATE_NO_WINDOW).output().ok()?;
     if let Some((a, b)) = reserved_range(&String::from_utf8_lossy(&out.stdout), port) {
@@ -391,11 +574,11 @@ pub fn serving(engine: &Arc<Engine>) -> Res<()> {
 }
 /// The service in the machine is next to the data, so on Windows Home it answers all but what starts and stops it.
 pub async fn before(engine: &Arc<Engine>, req: Request<Incoming>) -> Result<Response<Body>, Box<Request<Incoming>>> {
+    if req.uri().path() == "/_cr8/settings" && engine.cfg.attach.is_empty() {
+        return Ok(crate::settings::handle(engine, req).await.map_or_else(|e| crate::http::fail(hyper::StatusCode::CONFLICT, e), |v| crate::http::reply(&v)));
+    }
     if !is_home() || !engine.cfg.attach.is_empty() || req.uri().path().starts_with("/_cr8/engine/") {
         return Err(req.into());
-    }
-    if req.uri().path() == "/_cr8/settings" {
-        return Ok(crate::settings::handle(engine, req).await.map_or_else(|e| crate::http::fail(hyper::StatusCode::CONFLICT, e), |v| crate::http::reply(&v)));
     }
     Ok(match crate::engine::machine(engine).await {
         Ok(m) => m.handle(req).await,
@@ -421,6 +604,35 @@ mod tests {
         let text = "Start Port    End Port\n----------    --------\n      5357        5357\n     50000       50059     *\n";
         assert_eq!(reserved_range(text, 50010), Some((50000, 50059)));
         assert_eq!(reserved_range(text, 5432), None);
+    }
+
+    #[test]
+    fn passwords_are_encrypted() {
+        let long = "p\u{e4}ss ".repeat(1000);
+        let hidden = encrypt(long.as_bytes()).unwrap();
+        assert!(!hidden.windows(4).any(|w| w == &long.as_bytes()[..4]));
+        assert_eq!(decrypt(&hidden).unwrap(), long.as_bytes());
+        assert!(decrypt(b"nonsense").is_err());
+    }
+
+    #[test]
+    fn data_is_private() {
+        let me = current_owner();
+        let base = std::env::temp_dir().join(format!("cr8-private-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let (new, old) = (base.join("new"), base.join("old"));
+        assert!(private_folder(&new, PRIVATE, &me).unwrap() && owner_and_state(&new).unwrap().1);
+        std::fs::create_dir(&old).unwrap();
+        assert!(!owner_and_state(&old).unwrap().1);
+        assert!(!private_folder(&old, PRIVATE, &me).unwrap());
+        assert!(owner_and_state(&old).unwrap().1 && private_folder(&old, PRIVATE, &me).unwrap());
+        std::fs::write(base.join("file"), "").unwrap();
+        assert!(private_folder(&base.join("file"), PRIVATE, &me).is_err());
+        // Without admin rights they cannot be opened any more, but their owner can still give them back.
+        for d in [&new, &old] {
+            set_rights(d, &Descriptor::new(&format!("D:P(A;OICI;FA;;;{me})")).unwrap()).unwrap();
+        }
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

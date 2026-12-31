@@ -62,7 +62,7 @@ On Windows, nearly all of the time is Windows itself, so both take about as long
 - **Start:** [Features](#features) · [Install](#install) · [Quick start](#quick-start) · [Commands](#use) · [Coming from Docker Desktop or Colima](#coming-from-colima-or-docker-desktop-macos)
 - **Develop:** [Hot reload](#hot-reload) · [Your GitHub repositories](#your-github-repositories) · [Projects without a Dockerfile](#without-a-dockerfile) · [A shell for every container](#a-shell-for-every-container) · [AI tools](#ai-tools-mcp)
 - **Connect:** [Networks](#networks) · [Names in the browser](#names-in-the-browser) · [USB devices](#usb-and-other-devices) · [Graphics cards](#graphics-cards)
-- **Look after your data:** [Snapshots](#snapshots) · [Backups](#backups) · [Updates](#updates) · [Where things are kept](#where-things-are-kept-macos) · [Disk space](#disk-space-macos)
+- **Look after your data:** [Snapshots](#snapshots) · [Backups](#backups) · [Updates](#updates) · Where things are kept on [macOS](#where-things-are-kept-macos) and [Windows](#where-things-are-kept-windows) · [Disk space](#disk-space-macos)
 - **Measured:** [Linux](#linux-against-docker) · [macOS](#macos-against-docker-in-colima) · [Windows](#windows-against-dockers-windows-engine) · [Features](#other-things-we-measured) · [Tests](#what-is-tested)
 - **Limits:** [Command line](#command-line-limits) · [Linux](#linux-limits) · [macOS](#macos-limits) · [Windows](#windows-limits)
 
@@ -147,7 +147,7 @@ These are problems people often report with Docker and Docker Desktop, and what 
 | On a Mac, [deleting images does not make the disk file smaller](https://dev.to/nixeton/docker-ate-your-disk-reclaiming-20-50gb-on-macos-4k86) | Space goes back to the Mac after you delete something. A new disk takes 10 MB, not 2.1 GB |
 | Leftovers of builds and endless logs pile up | Build leftovers go after a week without use. Hot reload deletes the version before. Logs stop at about 20 MB per container |
 | [Logs cannot be cleared](https://github.com/moby/moby/issues/27414) without looking for a file as root | `cr8 logs --clear NAME`, or the bin beside the log in the window |
-| Everything sits on the system drive | You choose where images, volumes and temporary files go, [also later on a Mac](#where-things-are-kept-macos) |
+| Everything sits on the system drive | You choose where images, volumes and temporary files go, also later on a [Mac](#where-things-are-kept-macos) or [Windows](#where-things-are-kept-windows) |
 | It needs a lot of memory, even when idle | The idle engine takes 3 MB on Linux. On a Mac, the Linux machine stops after a minute with nothing to do, and then about 10 MB are left |
 | It starts slowly | On a Mac the engine is ready in 0.37 s instead of 12.4 s, and a container runs in 15 ms instead of 140 ms. On Linux a container starts in 38 ms instead of 333 ms |
 | [Compose Watch misses changes](https://forums.docker.com/t/compose-watch-only-detecting-new-files/140840), or [restarts other services too](https://github.com/docker/compose/issues/11695) | [Hot reload](#hot-reload) compares the files themselves, on your timer, and replaces only the service that changed |
@@ -192,7 +192,7 @@ Each has `--help`; [what they do not do](#command-line-limits) is listed below.
 | `cr8 upgrade` | shows which containers have a newer image; `cr8 upgrade NAME` [changes over to it](#updates), and `--undo` goes back |
 | `cr8 github run REPO` | clones a repository of yours, builds it and starts it, [all at once](#your-github-repositories) |
 | `cr8 init` | writes a Dockerfile and a compose file for a project that has [none](#without-a-dockerfile) |
-| `cr8 settings` | on a Mac and Windows Home: how much containers may use, and on a Mac where things are kept |
+| `cr8 settings` | on a Mac and Windows: where things are kept, and on a Mac and Windows Home how much containers may use |
 | `cr8 doctor 5432` | says what is using or blocking a port |
 
 When you run an image from the window, **Parameters** takes the same options as `cr8 run`, such as `-it --memory 512m`, and the button beside it
@@ -219,7 +219,12 @@ On Linux also:
 - `host.docker.internal` leads to your computer without any setup. It reaches programs that listen on every address,
   not those that only listen on 127.0.0.1.
 - A container sees the real address of whoever connects to its published ports.
-- Logins from `cr8 login` are kept in the Mac's keychain, elsewhere in `~/.cr8/logins.json`, which only you can read.
+- Logins from `cr8 login` are kept in the Mac's keychain, in the keyring on Linux (with `secret-tool`, from libsecret), and on
+  Windows encrypted for your account. A Linux without a keyring has them in `~/.cr8/logins.json`, which only you can read, and says so.
+  Those from an earlier version move by themselves.
+- A container may have 8192 processes and threads, so that one gone wild cannot stop the computer. `--pids-limit` changes that, and `-1` takes it away.
+- `--device /dev/X:/dev/X:r` really is only for reading, and a container can open no other devices than those it was given.
+- Nothing can be mounted over `/proc`, and over `/sys` only what this computer has in its own `/sys`.
 - `cr8 build --secret id=token,src=FILE --ssh default` works with `RUN --mount=type=secret` and `type=ssh`.
 
 Both labels are ticks in the window as well, and work in compose files under `labels:`.
@@ -280,7 +285,7 @@ After that, the row links to the page. The same in a terminal:
 - **Running it again gets what is new.** If you changed files yourself and git cannot bring both together, yours stay and are what runs.
 - **Settings:** if there is an `.env.example` and no `.env`, it is copied, and Cr8 says so. Passwords that are not in there are up to you.
 - **It never replaces something else:** not a folder with other files, and not the containers of another project with the same name.
-- **The login** is kept in the Mac's keychain, elsewhere in `~/.cr8/github.json`, which only you can read. It is never in a clone or on a command line.
+- **The login** is kept where other logins are, never in a file that others can read. It is never in a clone or on a command line.
   With `--gh` it stays with `gh`. The access that GitHub calls `repo` also allows writing, because there is none for only reading private repositories. Cr8 never writes.
 - It needs `git` and `curl`. A company's own GitHub works with `CR8_GITHUB=https://github.example.com`.
 - On Windows, only projects that build nothing work, because the engine there cannot build images yet.
@@ -489,6 +494,19 @@ The window has these under Settings, and the command line under `cr8 settings`:
 - Everything is in one file, `cr8.img`. It grows as needed and shrinks again a few seconds after something is deleted.
   Finder shows the size it may grow to; `cr8 settings` shows what it really takes.
 
+## Where things are kept (Windows)
+
+The window has these under Settings, and the command line under `cr8 settings`:
+
+    cr8 settings storage D:\Cr8      # moves images, containers and volumes there
+    cr8 settings temp D:\Cr8-temp    # downloads and builds; "default" keeps them with the rest
+
+- Running containers stop for this. Those with a restart policy come back by themselves.
+- On the same drive a move is done at once. To another drive it is a copy, and the original stays until you delete it.
+- The new folder must be empty or not there yet, on a drive of this PC with the format NTFS.
+- Without a choice of your own it is all in `C:\ProgramData\Cr8`.
+- Windows Home also has `memory` and `cpus`, for its Linux machine. Windows containers use the PC's directly.
+
 ## Disk space (macOS)
 
 What happens by itself:
@@ -544,7 +562,8 @@ of the commands, including those that delete things, so keep your AI tool's conf
 
 On Windows Home, the [Linux limits](#linux-limits) count instead, and:
 
-- Containers can use folders on the drives that were there when the Linux machine started. `C:\Users` is `/mnt/c/Users` in there.
+- Containers can use folders on every built-in drive. `C:\Users` is `/mnt/c/Users` in there. The Linux machine only sees the folders that a container uses.
+  After an update from a version that shared whole drives, that counts from its second start on.
 - Programs in a container do not notice when a file in such a folder changes on Windows. Those that look at the files themselves now and then do; `cr8 compose watch` works too.
 - The machine may use a quarter of the memory, between 2 and 8 GB. Large projects need more: change it under Settings in the window, or with `cr8 settings memory 5g`. Its disk may use up to 256 GB. The file gets smaller again when the machine stops, a minute after the last container and window.
 - Services that listen only on 127.0.0.1 of Windows cannot be reached from a container.
@@ -559,6 +578,12 @@ The engine of the other editions cannot do this yet:
 - make extra networks. All containers share one, `nat`, and compose puts every service there
 
 An image must be made for your Windows version or a compatible older one.
+
+**Only run images there that you trust.** These containers share the kernel of Windows (process isolation), and Microsoft does not call that a
+border against hostile programs. Cr8 cannot run them in virtual machines (`--isolation=hyperv`) yet. Protections that Windows containers
+do not have are refused, not ignored: `--read-only`, `--cap-drop`, `--security-opt`, `--pids-limit`, `--tmpfs` and others like them.
+
+The folder with images and volumes is only open to admins and the system.
 
 ## Linux limits
 
@@ -576,6 +601,9 @@ An image must be made for your Windows version or a compatible older one.
 - The Linux limits count here too.
 - Images for Intel run through Apple's Rosetta, if that is installed (`softwareupdate --install-rosetta`).
 - Containers can use folders in `/Users`, `/Volumes` and `/private` (so also `/tmp`). `cr8 settings folders` changes that.
+  The Linux machine only sees those that a container uses: the folder itself, the one around a single file, or a compose project.
+  After an update from a version that shared all of them, that counts from its second start on.
+- Up to 16 folders can be added while containers use all of them. After `cr8 engine stop` there is room again.
 - `host.docker.internal` reaches programs on the Mac that listen on every address, not those that only listen on 127.0.0.1.
 - `cr8 build --ssh` does not work, and a container does not see the real address of whoever connects.
 - It has only been tried on Apple processors. Intel Macs need `cr8 settings engine auto` and another engine.
@@ -746,12 +774,12 @@ What we found, for anyone who builds something similar:
 | | Tests | Run |
 |---|---|---|
 | Linux engine with real containers: networks, volumes, builds, compose, hot reload, restarts, GitHub, snapshots, updates, devices | about 450 checks | on every change to it |
-| Rust code | 75 tests on Linux, 66 on Windows, 54 on macOS | on every change |
+| Rust code | 79 tests on Linux, 69 on Windows, 55 on macOS | on every change |
 | Windows engine with real containers: the command line, volumes, compose, hot reload | 34 checks | on every change to it |
-| The window, against sample data | 128 checks on macOS, a few less on the others | on every change to it |
+| The window, against sample data | 130 checks on macOS, a few less on the others | on every change to it |
 | Real images on Linux: nginx, Postgres, Redis, Python, Debian, hello-world | 16 checks | by hand |
 | The window against the real Windows engine | 20 checks | by hand |
-| The engine on a Mac: ports, shared folders, volumes, snapshots, builds, compose, sleep | 34 checks | by hand |
+| The engine on a Mac: ports, shared folders, volumes, snapshots, builds, compose, sleep, protections | 48 checks | by hand |
 
 **Not tested with real hardware yet:** USB devices and graphics cards. The checks use stand-ins for them.
 Not tested on Windows yet: recovery after a crash, interactive terminals and UDP traffic.

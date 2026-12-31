@@ -29,7 +29,7 @@ static VZStorageDeviceConfiguration *disk(const char *path, NSString *name, BOOL
 
 // Returns the machine, or NULL and calls `done` with the reason. Otherwise `done` is called once it runs or failed to.
 void *cr8_vm_start(const char *kernel, const char *initrd, const char *root, const char *data, const char *temp, const char *log, unsigned cpus, uint64_t memory,
-                  const char *const *folders, const char *const *names, size_t count, Done done, void *context) {
+                  const char *const *folders, const char *const *names, size_t count, unsigned slots, Done done, void *context) {
     @autoreleasepool {
         NSError *e = nil;
         VZVirtualMachineConfiguration *c = [[VZVirtualMachineConfiguration alloc] init];
@@ -75,6 +75,9 @@ void *cr8_vm_start(const char *kernel, const char *initrd, const char *root, con
         VZVirtioFileSystemDeviceConfiguration *mac = [[VZVirtioFileSystemDeviceConfiguration alloc] initWithTag:@"mac"];
         mac.share = [[VZMultipleDirectoryShare alloc] initWithDirectories:shared];
         NSMutableArray *shares = [NSMutableArray arrayWithObject:mac];
+        // Empty ones, for folders that are shared while the machine runs. Whoever uses a folder loses it when its share changes, so
+        // each of those gets one of its own.
+        for (unsigned i = 0; i < slots; i++) [shares addObject:[[VZVirtioFileSystemDeviceConfiguration alloc] initWithTag:[NSString stringWithFormat:@"mac%u", i]]];
         if (VZLinuxRosettaDirectoryShare.availability == VZLinuxRosettaAvailabilityInstalled) {
             VZLinuxRosettaDirectoryShare *r = [[VZLinuxRosettaDirectoryShare alloc] initWithError:nil];
             if (r) {
@@ -108,6 +111,17 @@ void cr8_vm_connect(void *machine, uint32_t port, Done done, void *context) {
             [c close];
             done(context, fd, fd < 0 ? "too many open files" : NULL);
         }];
+    });
+}
+
+// Puts a folder into one of the empty shares, while the machine runs.
+void cr8_vm_share(void *machine, const char *tag, const char *folder) {
+    Cr8Machine *m = (__bridge Cr8Machine *)machine;
+    dispatch_sync(m.queue, ^{
+        for (VZDirectorySharingDevice *d in m.vm.directorySharingDevices) {
+            if (![d isKindOfClass:VZVirtioFileSystemDevice.class] || ![((VZVirtioFileSystemDevice *)d).tag isEqualToString:@(tag)]) continue;
+            ((VZVirtioFileSystemDevice *)d).share = [[VZSingleDirectoryShare alloc] initWithDirectory:[[VZSharedDirectory alloc] initWithURL:[NSURL fileURLWithPath:@(folder)] readOnly:NO]];
+        }
     });
 }
 

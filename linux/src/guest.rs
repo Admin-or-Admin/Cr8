@@ -95,9 +95,9 @@ pub fn network_ready() {
     }
 }
 
-/// Mounts a drive of Windows, which offers them over the same kind of line, on port 564.
+/// Mounts a folder of Windows, which offers them over the same kind of line, on port 564.
 pub fn share(args: &[String]) -> Res<()> {
-    let [name, to] = args else { return Err("name a drive and a folder".into()) };
+    let [name, to] = args else { return Err("name a share and a folder".into()) };
     let c = |s: &str| std::ffi::CString::new(s);
     // SAFETY: the address is a live local of the size that is passed, the texts are NUL-terminated, and the descriptor is ours alone.
     unsafe {
@@ -164,11 +164,20 @@ fn accept(port: u32) -> Res<tokio::sync::mpsc::Receiver<OwnedFd>> {
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     std::thread::spawn(move || {
         loop {
-            // SAFETY: a null address is allowed; the new descriptor is ours alone.
-            let fd = unsafe { libc::accept4(socket.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC) };
+            // SAFETY: the address is a live local and its real size is passed; the new descriptor is ours alone.
+            let (fd, from) = unsafe {
+                let mut from: libc::sockaddr_vm = std::mem::zeroed();
+                let mut size = size_of_val(&from) as libc::socklen_t;
+                (libc::accept4(socket.as_raw_fd(), (&raw mut from).cast(), &mut size, libc::SOCK_CLOEXEC), from.svm_cid)
+            };
             if fd < 0 {
                 std::thread::sleep(std::time::Duration::from_millis(50));
-            } else if tx.blocking_send(unsafe { OwnedFd::from_raw_fd(fd) }).is_err() {
+                continue;
+            }
+            // SAFETY: as above.
+            let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+            // Only the Mac or Windows may ask here, never something in this machine: whoever does controls the engine.
+            if from == libc::VMADDR_CID_HOST && tx.blocking_send(fd).is_err() {
                 return;
             }
         }
@@ -284,6 +293,26 @@ pub async fn handle(engine: &Arc<Engine>, req: Request<Incoming>) -> Response<Bo
             })
             .await;
             reply(&json!("ok"))
+        }
+        // One more folder of the Mac or of Windows, which offers it since a moment ago, or one less.
+        "/_vm/share" | "/_vm/unshare" => {
+            let Ok(body) = req.into_body().collect().await else { return fail(StatusCode::BAD_REQUEST, "no folder") };
+            let v: serde_json::Value = serde_json::from_slice(&body.to_bytes()).unwrap_or_default();
+            let done = tokio::task::spawn_blocking(move || {
+                let (tag, to) = (v["tag"].as_str().ok_or("no name")?, v["path"].as_str());
+                match to {
+                    None => crate::engine::remove_share(tag),
+                    Some(to) if v["windows"] == true => {
+                        std::fs::create_dir_all(to)?;
+                        share(&[tag.into(), to.into()])
+                    }
+                    Some(to) => crate::engine::place_share(tag, to),
+                }
+            });
+            match done.await.unwrap_or_else(|e| Err(e.into())) {
+                Ok(()) => reply(&json!("ok")),
+                Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, e),
+            }
         }
         "/_vm/off" => {
             LEAVING.store(true, std::sync::atomic::Ordering::SeqCst);

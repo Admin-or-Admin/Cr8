@@ -167,7 +167,10 @@ impl Native {
             ("POST", ["containers", "create"]) => {
                 let name = q("name");
                 let c = self.create(&name, json_in(req).await?).await?;
-                Ok(created(&json!({ "Id": c.id, "Warnings": [] })))
+                // Once per start of the service is enough to be known, and not so much that nobody reads it.
+                static SAID: AtomicBool = AtomicBool::new(false);
+                let warnings: Vec<&str> = if SAID.swap(true, SeqCst) { vec![] } else { vec![platform::SHARED_KERNEL] };
+                Ok(created(&json!({ "Id": c.id, "Warnings": warnings })))
             }
             ("POST", ["containers", "prune"]) => {
                 let f = Filters::read(&req)?.only(&["until"])?;
@@ -412,10 +415,14 @@ impl Native {
             }
             ("POST", ["update"]) => {
                 let v = json_in(req).await?;
+                unsupported(&v)?;
+                if ["Memory", "NanoCpus", "CpuShares", "CpuCount", "CpuPercent"].iter().any(|k| v[k].as_i64().is_some_and(|n| n > 0)) {
+                    return Err(bad("limits of a Windows container can only be set when it is made. Only its restart policy can be changed later"));
+                }
                 if v["RestartPolicy"]["Name"].as_str().is_some_and(|n| !n.is_empty()) {
                     c.change(|m| m.host["RestartPolicy"] = v["RestartPolicy"].clone());
                 }
-                Ok(reply(&json!({ "Warnings": ["only the restart policy can be changed"] })))
+                Ok(reply(&json!({ "Warnings": [] })))
             }
             ("POST", ["wait"]) => Ok(wait(&c, &q("condition"))),
             ("POST", ["resize"]) => {
@@ -700,7 +707,7 @@ impl Native {
         json!({ "ID": NETWORK_ID, "Containers": list.len(), "ContainersRunning": running, "ContainersPaused": paused, "ContainersStopped": list.len() - running - paused, "Images": self.images.lock().unwrap().len(),
             "Driver": DRIVER, "DriverStatus": [["Cr8", env!("CARGO_PKG_VERSION")]], "Plugins": { "Volume": ["local"], "Network": ["nat"], "Authorization": null, "Log": ["json-file"] }, "NCPU": std::thread::available_parallelism().map_or(1, |n| n.get()), "MemTotal": platform::memory_total(),
             "DockerRootDir": self.root, "Name": platform::computer_name(), "ServerVersion": env!("CARGO_PKG_VERSION"), "SystemTime": stamp(now()), "OSType": OS, "Architecture": std::env::consts::ARCH, "OperatingSystem": "Cr8 on Windows", "KernelVersion": platform::kernel_version(), "OSVersion": platform::kernel_version(),
-            "Isolation": "process", "CgroupDriver": "", "CgroupVersion": "", "MemoryLimit": true, "SwapLimit": true, "CpuCfsPeriod": true, "CpuCfsQuota": true, "CPUShares": true, "CPUSet": true, "PidsLimit": true, "IPv4Forwarding": true, "InitBinary": "cr8", "LoggingDriver": "json-file", "IndexServerAddress": "https://index.docker.io/v1/", "Swarm": { "LocalNodeState": "inactive" }, "LiveRestoreEnabled": false, "Warnings": null, "Labels": [], "SecurityOptions": [], "RegistryConfig": { "IndexConfigs": {}, "InsecureRegistryCIDRs": ["127.0.0.0/8"], "Mirrors": [] } })
+            "Isolation": "process", "CgroupDriver": "", "CgroupVersion": "", "MemoryLimit": true, "SwapLimit": false, "CpuCfsPeriod": false, "CpuCfsQuota": false, "CPUShares": true, "CPUSet": false, "PidsLimit": false, "IPv4Forwarding": true, "InitBinary": "cr8", "LoggingDriver": "json-file", "IndexServerAddress": "https://index.docker.io/v1/", "Swarm": { "LocalNodeState": "inactive" }, "LiveRestoreEnabled": false, "Warnings": [platform::SHARED_KERNEL], "Labels": [], "SecurityOptions": [], "RegistryConfig": { "IndexConfigs": {}, "InsecureRegistryCIDRs": ["127.0.0.0/8"], "Mirrors": [] } })
     }
 }
 
@@ -733,6 +740,7 @@ fn disk_size(c: &Container) -> u64 {
     layer::disk_size(&c.disk())
 }
 
+/// Links are not followed.
 pub fn folder_size(dir: &Path) -> u64 {
     let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
     entries.filter_map(|e| Some((e.path(), e.metadata().ok()?))).map(|(p, m)| if m.is_dir() { folder_size(&p) } else { m.len() }).sum()

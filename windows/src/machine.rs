@@ -21,8 +21,10 @@ const DISK: &str = "cr8.vhdx";
 const LOG_PIPE: &str = r"\\.\pipe\cr8-machine";
 /// Where the guest listens, see guest.rs.
 const API: u32 = 1;
-/// Where Windows offers its drives to the guest.
+/// Where Windows offers its folders to the guest.
 const FILES: u32 = 564;
+/// The folder that tells the machine at its start which others there are.
+const LIST: &str = "shares";
 
 /// (tcp or udp, address, number)
 type Port = (String, IpAddr, u16);
@@ -33,6 +35,21 @@ pub struct Machine {
     vm: GUID,
     ports: Mutex<HashMap<Port, AbortHandle>>,
     trim: mpsc::Sender<()>,
+    shares: tokio::sync::Mutex<Shares>,
+}
+
+/// The folders of Windows that the machine can see, as it knows them.
+struct Shares {
+    seen: Vec<String>,
+    /// How many names were given so far.
+    names: usize,
+    /// What containers wanted since it started.
+    wanted: Vec<String>,
+}
+
+/// One folder for the machine, as Windows wants it described.
+fn offer(name: &str, folder: &str) -> Value {
+    json!({ "Name": name, "AccessName": name, "Path": outside(folder).unwrap_or_default(), "Port": FILES, "Flags": 4 }) // 4: keep Linux' rights and owners
 }
 
 fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
@@ -175,9 +192,10 @@ impl Machine {
         if ![&kernel, &initrd, &system].iter().all(|f| f.exists()) {
             return Err(format!("Cr8's Linux machine is missing from {}", files.display()).into());
         }
-        std::fs::create_dir_all(root)?;
+        crate::platform::protect_data(root)?;
         let data = root.join(DISK);
-        if !data.exists() {
+        let new = !data.exists();
+        if new {
             make_disk(&data)?;
         }
         for f in [&kernel, &initrd, &system, &data] {
@@ -185,12 +203,21 @@ impl Machine {
         }
         keep_log()?;
         let (adapter, Address { ip, gateway, mac, prefix }) = machine_address()?;
-        let drives = drives();
-        let shares: Vec<Value> = drives.iter().map(|d| json!({ "Name": d, "AccessName": d, "Path": format!("{}:\\", d.to_ascii_uppercase()), "Port": FILES, "Flags": 4 })).collect(); // 4: keep Linux' rights and owners
-        let letters = drives.iter().map(char::to_string).collect::<Vec<_>>().join(",");
-        // As on a Mac, see vm.m. The first ones skip looking for hardware that is not there.
-        let line = format!("8250_core.nr_uarts=1 8250_core.skip_txen_test=1 console=ttyS0,115200 pci=off quiet loglevel=4 panic=-1 init_on_alloc=0 rcupdate.rcu_expedited=1 rcutree.jiffies_till_first_fqs=0 rcutree.jiffies_till_next_fqs=1 cr8.net={ip}/{prefix},{gateway} cr8.dns={} cr8.drives={letters}", dns_servers().join(","));
         let cfg = crate::load_config(&[]); // read at every start, because the settings may have changed
+        // Only what containers use, and the list of that. Cr8 had no such list once, and shared whole drives; that is still so one
+        // more time, for the containers from then.
+        let folders: Vec<String> = match &cfg.shared {
+            Some(list) => outermost(list.clone()).into_iter().filter(|f| outside(f).is_some_and(|f| Path::new(&f).is_dir())).collect(),
+            None if new => vec![],
+            None => drives().iter().map(|d| format!("/mnt/{d}")).collect(),
+        };
+        let list = install_dir().join(LIST);
+        std::fs::create_dir_all(&list)?;
+        std::fs::write(list.join("list"), folders.iter().enumerate().map(|(i, f)| format!("s{i} {f}\n")).collect::<String>())?;
+        let mut shares: Vec<Value> = folders.iter().enumerate().map(|(i, f)| offer(&format!("s{i}"), f)).collect();
+        shares.push(json!({ "Name": LIST, "AccessName": LIST, "Path": text(&list)?, "Port": FILES, "Flags": 5 })); // and 1: only to read
+        // As on a Mac, see vm.m. The first ones skip looking for hardware that is not there.
+        let line = format!("8250_core.nr_uarts=1 8250_core.skip_txen_test=1 console=ttyS0,115200 pci=off quiet loglevel=4 panic=-1 init_on_alloc=0 rcupdate.rcu_expedited=1 rcutree.jiffies_till_first_fqs=0 rcutree.jiffies_till_next_fqs=1 cr8.net={ip}/{prefix},{gateway} cr8.dns={} cr8.shares={LIST}", dns_servers().join(","));
         let ours = "D:P(A;;FA;;;SY)(A;;FA;;;BA)"; // only this service and admins may connect
         let disk = |p: &Path, fixed: bool| -> Res<Value> { Ok(json!({ "Type": "VirtualDisk", "Path": text(p)?, "ReadOnly": fixed })) };
         let system = System::start(ID, json!({
@@ -215,11 +242,47 @@ impl Machine {
         .map_err(|e| format!("the Linux machine could not start: {e}"))?;
         let vm = system.state()?["RuntimeId"].as_str().unwrap_or(ID).replace('-', "");
         let (trim, trims) = mpsc::channel(1);
-        let m = Arc::new(Machine { system, vm: GUID::from_u128(u128::from_str_radix(&vm, 16)?), ports: Default::default(), trim });
+        let m = Arc::new(Machine { system, vm: GUID::from_u128(u128::from_str_radix(&vm, 16)?), ports: Default::default(), trim, shares: Shares { names: folders.len(), seen: folders, wanted: vec![] }.into() });
         tokio::spawn(follow(Arc::downgrade(&m)));
         tokio::spawn(give_back(Arc::downgrade(&m), trims));
         tokio::spawn(keep(Arc::downgrade(&m)));
+        // From the next start on, folders whose containers are gone are not shared any more.
+        let now = m.clone();
+        tokio::spawn(async move {
+            if let Ok(list) = now.call(Method::GET, "/containers/json?all=1").await {
+                let shares = now.shares.lock().await; // so that nothing is added meanwhile
+                let used = list.as_array().into_iter().flatten().flat_map(bound).chain(shares.wanted.iter().cloned()).collect();
+                if let Err(e) = settings::update(|c| { c.shared = Some(outermost(used)); Ok(()) }) {
+                    eprintln!("the list of shared folders could not be saved: {e}");
+                }
+            }
+        });
         Ok(m)
+    }
+
+    /// Lets the machine see these folders too, now and when it starts the next time.
+    async fn share(&self, wanted: Vec<String>) -> Res<()> {
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let mut shares = self.shares.lock().await;
+        let there = |f: &&String| outside(f).is_some_and(|f| Path::new(&f).is_dir()); // what is missing is for the engine to complain about
+        shares.wanted.extend(wanted.iter().cloned());
+        for folder in wanted.iter().filter(there) {
+            if shares.seen.iter().any(|s| within(folder, s)) {
+                continue;
+            }
+            let name = format!("s{}", shares.names);
+            shares.names += 1;
+            self.system.modify(json!({ "ResourcePath": "VirtualMachine/Devices/Plan9/Shares", "RequestType": "Add", "Settings": offer(&name, folder) })).map_err(|e| format!("{folder} cannot be shared with the Linux machine: {e}"))?;
+            let body = json!({ "tag": name, "path": folder, "windows": true }).to_string();
+            checked(send(self.dial().await?, request(Method::POST, "/_vm/share", full(body))?).await?).await?;
+            shares.seen.push(folder.clone());
+        }
+        settings::update(|c| {
+            c.shared = Some(outermost(c.shared.take().unwrap_or_default().into_iter().chain(wanted).collect()));
+            Ok(())
+        })
     }
 
     pub fn running(&self) -> bool {
@@ -302,8 +365,7 @@ impl Machine {
     }
 
     /// Says which wanted port another program has, before a container starts that needs it.
-    async fn ports_free(&self, container: &str) -> Res<()> {
-        let c = self.call(Method::GET, &format!("/containers/{container}/json")).await?;
+    async fn ports_free(&self, c: &Value) -> Res<()> {
         for b in c["HostConfig"]["PortBindings"].as_object().into_iter().flatten().filter(|(k, _)| !k.ends_with("/udp")).flat_map(|(_, v)| v.as_array().into_iter().flatten()) {
             let Ok(port) = b["HostPort"].as_str().unwrap_or("").parse::<u16>() else { continue };
             if port == 0 || self.ports.lock().unwrap().keys().any(|p| p.2 == port) {
@@ -325,21 +387,35 @@ impl Machine {
         let method = req.method().clone();
         let starts = method == Method::POST && matches!(parts[..], ["containers", _, "start" | "restart"] | ["_cr8", "containers", _, "edit"] | ["_cr8", "snapshots", _, _, "restore"]);
         let deletes = method == Method::DELETE || parts.last() == Some(&"prune") || path == "/_cr8/junk" && method == Method::POST;
-        if let (true, ["containers", id, _]) = (starts, &parts[..])
-            && let Err(e) = self.ports_free(id).await
-        {
-            // As when a start fails: one that was made with --rm does not stay.
-            if self.call(Method::GET, &format!("/containers/{id}/json")).await.is_ok_and(|c| c["HostConfig"]["AutoRemove"] == true && c["State"]["Status"] == "created") {
-                let _ = self.call(Method::DELETE, &format!("/containers/{id}")).await;
+        if let (true, ["containers", id, _]) = (starts, &parts[..]) {
+            let c = self.call(Method::GET, &format!("/containers/{id}/json")).await?;
+            let ready = async {
+                self.ports_free(&c).await?;
+                self.share(bound(&c)).await
+            };
+            if let Err(e) = ready.await {
+                // As when a start fails: one that was made with --rm does not stay.
+                if c["HostConfig"]["AutoRemove"] == true && c["State"]["Status"] == "created" {
+                    let _ = self.call(Method::DELETE, &format!("/containers/{id}")).await;
+                }
+                return Err(e);
             }
-            return Err(e);
         }
         let (mut head, body) = req.into_parts();
-        let body = if method == Method::POST && parts == ["containers", "create"] {
+        let edits = matches!(parts[..], ["_cr8", "containers", _, "edit"]);
+        let body = if method == Method::POST && (edits || parts == ["containers", "create"]) {
             let raw = Limited::new(body, 16 << 20).collect().await?.to_bytes();
             let raw = match serde_json::from_slice::<Value>(&raw) {
                 Ok(mut v) => {
-                    translate(&mut v)?;
+                    let needs = if edits {
+                        let mut new = json!({ "HostConfig": { "Binds": v["Binds"].take() } });
+                        let needs = translate(&mut new)?;
+                        v["Binds"] = new["HostConfig"]["Binds"].take();
+                        needs
+                    } else {
+                        translate(&mut v)?
+                    };
+                    self.share(needs).await?;
                     v.to_string().into()
                 }
                 Err(_) => raw,
@@ -390,35 +466,80 @@ async fn keep(m: Weak<Machine>) {
 
 /// C:\Users\me is /mnt/c/Users/me in the machine.
 fn inside(path: &str) -> Res<String> {
-    let path = path.trim_start_matches(r"\\?\").replace('\\', "/");
+    let path = path.trim_start_matches(r"\\?\").replace('/', r"\");
     let b = path.as_bytes();
     if b.len() < 2 || b[1] != b':' || !b[0].is_ascii_alphabetic() {
-        return Ok(path);
+        return Ok(path.replace('\\', "/"));
     }
     // The engine's own socket: inside the machine, that is the engine there. The command line makes it C:\var\run\docker.sock.
-    if path[2..].eq_ignore_ascii_case("/var/run/docker.sock") {
+    if path[2..].eq_ignore_ascii_case(r"\var\run\docker.sock") {
         return Ok("/run/cr8.sock".into());
     }
     let letter = b[0].to_ascii_lowercase() as char;
     if !drives().contains(&letter) {
         return Err(format!("{path} is not on a drive that containers may use").into());
     }
-    Ok(format!("/mnt/{letter}{}", path[2..].trim_end_matches('/')))
+    // Without any ".." in it.
+    let whole = std::path::absolute(format!("{}\\", path.trim_end_matches('\\')))?;
+    Ok(format!("/mnt/{letter}{}", text(&whole)?[2..].replace('\\', "/").trim_end_matches('/')))
 }
 
-/// Changes what a new container asks for into what the machine can give, or says why it cannot.
-fn translate(body: &mut Value) -> Res<()> {
+/// And the way back. None: it is not a folder of Windows.
+fn outside(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/mnt/")?;
+    let (letter, rest) = rest.split_once('/').unwrap_or((rest, ""));
+    (letter.len() == 1).then(|| format!("{}:\\{}", letter.to_ascii_uppercase(), rest.replace('/', r"\")))
+}
+
+/// The folder to share for something that a container uses, as the machine knows it: itself, or for a file the one it is in.
+fn folder_of(path: &str) -> Option<String> {
+    let there = outside(path)?;
+    if Path::new(&there).is_file() { path.rsplit_once('/').map(|(up, _)| up.to_owned()) } else { Some(path.to_owned()) }
+}
+
+/// The folders of Windows in a container's description.
+fn bound(c: &Value) -> Vec<String> {
+    c["Mounts"].as_array().into_iter().flatten().filter(|m| m["Type"] == "bind").filter_map(|m| folder_of(m["Source"].as_str()?)).collect()
+}
+
+/// Leaves out what is inside of another one.
+fn outermost(mut all: Vec<String>) -> Vec<String> {
+    all.sort_by_key(|f| f.split('/').count());
+    let mut out: Vec<String> = vec![];
+    for f in all {
+        if !out.iter().any(|o| within(&f, o)) {
+            out.push(f);
+        }
+    }
+    out
+}
+
+fn within(path: &str, folder: &str) -> bool {
+    path.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Changes what a new container asks for into what the machine can give, or says why it cannot. Returns the folders it needs for that.
+fn translate(body: &mut Value) -> Res<Vec<String>> {
+    let (mut needs, mut make) = (vec![], vec![]);
     for b in body["HostConfig"]["Binds"].as_array_mut().into_iter().flatten() {
         let Some(t) = b.as_str().map(str::to_owned) else { continue };
         // The colon after a drive's letter does not end the path.
         let from = if t.as_bytes().get(1) == Some(&b':') { 2 } else { 0 };
         if let Some(end) = t[from..].find(':').map(|i| i + from).filter(|_| from == 2 || t.starts_with('/')) {
-            *b = format!("{}{}", inside(&t[..end])?, &t[end..]).into();
+            let there = inside(&t[..end])?;
+            *b = format!("{there}{}", &t[end..]).into();
+            make.push(there.clone()); // as Docker does with a folder that is missing
+            needs.push(there);
         }
     }
     for m in body["HostConfig"]["Mounts"].as_array_mut().into_iter().flatten().filter(|m| m["Type"] == "bind") {
         if let Some(from) = m["Source"].as_str() {
-            m["Source"] = inside(from)?.into();
+            let there = inside(from)?;
+            if m["BindOptions"]["CreateMountpoint"] == true {
+                make.push(there.clone());
+            }
+            needs.push(there.clone());
+            m["Source"] = there.into();
         }
     }
     for b in body["HostConfig"]["PortBindings"].as_object().into_iter().flatten().flat_map(|(_, v)| v.as_array().into_iter().flatten()) {
@@ -428,7 +549,10 @@ fn translate(body: &mut Value) -> Res<()> {
             return Err(format!("ports can be published to every address or to 127.0.0.1, but not to {ip} yet").into());
         }
     }
-    Ok(())
+    for f in make.iter().filter_map(|f| outside(f)).filter(|f| !Path::new(f).exists()) {
+        std::fs::create_dir_all(&f).map_err(|e| format!("{f}: {e}"))?;
+    }
+    Ok(needs.iter().filter_map(|f| folder_of(f)).collect())
 }
 
 #[cfg(test)]
@@ -437,10 +561,18 @@ mod tests {
 
     #[test]
     fn paths_of_windows() {
-        let mut b = json!({ "HostConfig": { "Binds": [r"C:\Users\me:/a:ro", "data:/b", r"C:\var\run\docker.sock:/var/run/docker.sock"], "Mounts": [{ "Type": "bind", "Source": r"C:\" }, { "Type": "volume", "Source": "v" }] } });
-        translate(&mut b).unwrap();
-        assert_eq!(b["HostConfig"]["Binds"], json!(["/mnt/c/Users/me:/a:ro", "data:/b", "/run/cr8.sock:/var/run/docker.sock"]));
+        let temp = std::env::temp_dir().join(format!("cr8-paths-{}", std::process::id())); // is made, as Docker does
+        let base = inside(temp.to_str().unwrap()).unwrap();
+        let mut b = json!({ "HostConfig": { "Binds": [format!("{}:/a:ro", temp.display()), "data:/b", r"C:\var\run\docker.sock:/var/run/docker.sock"], "Mounts": [{ "Type": "bind", "Source": r"C:\" }, { "Type": "volume", "Source": "v" }] } });
+        assert_eq!(translate(&mut b).unwrap(), [base.as_str(), "/mnt/c"]);
+        assert_eq!(b["HostConfig"]["Binds"], json!([format!("{base}:/a:ro"), "data:/b", "/run/cr8.sock:/var/run/docker.sock"]));
         assert_eq!(b["HostConfig"]["Mounts"], json!([{ "Type": "bind", "Source": "/mnt/c" }, { "Type": "volume", "Source": "v" }]));
         assert!(translate(&mut json!({ "HostConfig": { "PortBindings": { "80/tcp": [{ "HostIp": "10.0.0.1" }] } } })).is_err());
+        assert!(temp.is_dir());
+        std::fs::remove_dir(&temp).unwrap();
+        assert_eq!((inside(r"C:\Users\..\x y\").unwrap().as_str(), inside("c:/a").unwrap().as_str()), ("/mnt/c/x y", "/mnt/c/a"));
+        assert_eq!((outside("/mnt/c/x y"), outside("/mnt/c"), outside("/run/cr8.sock")), (Some(r"C:\x y".into()), Some(r"C:\".into()), None));
+        let list = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(outermost(list(&["/mnt/c/a/b", "/mnt/c/a", "/mnt/c/ab"])), list(&["/mnt/c/a", "/mnt/c/ab"]));
     }
 }

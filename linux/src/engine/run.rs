@@ -1,5 +1,5 @@
 //! Runs containers with the kernel's own tools: namespaces keep them apart, control groups limit and count them.
-use super::{child, sys::*};
+use super::{allow, child, devices::Gifts, sys::*};
 use crate::Res;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -60,14 +60,24 @@ pub struct Setup {
     pub processes: Option<RawFd>,
     pub hostname: String,
     pub mounts: Vec<Mount>,
-    /// Path here, path in the container.
-    pub devices: Vec<(String, String)>,
+    pub devices: Vec<DeviceFile>,
+    /// More that may be opened, as `--device-cgroup-rule` has it.
+    pub device_rules: Vec<String>,
     /// What Cr8 hands out itself, by the path in the container.
     pub gifts: std::collections::BTreeMap<String, super::devices::Gift>,
     pub shm: u64,
     pub settings: Vec<(String, String)>,
     pub read_only: bool,
     pub init: bool,
+}
+
+/// A device file or a folder of them.
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct DeviceFile {
+    pub source: String,
+    pub target: String,
+    /// See allow.rs.
+    pub access: u32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -193,8 +203,14 @@ impl System {
         end_group(&group);
         std::fs::create_dir(&group)?;
         let s = System { group, plan, main: OnceLock::new() };
-        s.limit(&s.plan.limits).inspect_err(|_| s.end())?;
+        s.limit(&s.plan.limits).and_then(|()| s.allow(&s.plan.setup.gifts)).inspect_err(|_| s.end())?;
         Ok(s)
+    }
+
+    /// Decides which devices can be opened in here: its own, and these.
+    pub fn allow(&self, gifts: &Gifts) -> Res<()> {
+        // Without full root the kernel takes no such list, and then nobody in here can make device files either.
+        if self.plan.sandbox.privileged || rootless() { Ok(()) } else { allow::apply(&self.group, &self.plan.setup, gifts) }
     }
 
     pub fn limit(&self, limits: &[(&str, String)]) -> Res<()> {
@@ -328,13 +344,26 @@ impl System {
         let mut helper = at(cmd.spawn(), "starting the container's process")?;
         drop(theirs);
         let (mut pid, mut terminal, mut problem) = (0, None, None);
+        let end = std::time::Instant::now() + PATIENCE;
         loop {
-            let (data, file) = receive(&ours)?;
+            let (data, file) = match receive(&ours, end.saturating_duration_since(std::time::Instant::now())) {
+                Ok(m) => m,
+                Err(e) => {
+                    problem = Some(if e.kind() == std::io::ErrorKind::TimedOut { format!("the container's process did not start within {} seconds", PATIENCE.as_secs()) } else { e.to_string() });
+                    let _ = helper.kill();
+                    if pid != 0 {
+                        // SAFETY: plain call; it is our own child, and nobody has collected it yet.
+                        unsafe { libc::kill(pid, libc::SIGKILL) };
+                    }
+                    break;
+                }
+            };
             match data.split_first() {
                 None => break, // the connection closed: the program runs, or everything ended
-                Some((b'p', n)) => pid = String::from_utf8_lossy(n).parse()?,
-                Some((b't', _)) => terminal = file.map(File::from),
-                Some((_, e)) => problem = Some(String::from_utf8_lossy(e).into_owned()),
+                Some((b'p', n)) if pid == 0 => pid = std::str::from_utf8(n).ok().and_then(|n| n.parse().ok()).filter(|n| *n > 1).ok_or("the container's process gave no number")?,
+                Some((b't', _)) if terminal.is_none() => terminal = file.map(File::from),
+                Some((b'e', e)) => problem = Some(String::from_utf8_lossy(e).into_owned()),
+                Some(_) => {} // each is said once
             }
         }
         let stdin = helper.stdin.take(); // waiting would close it
@@ -366,6 +395,9 @@ impl System {
         Ok((Process { id: pid as u32, fd, terminal }, pipes))
     }
 }
+
+/// How long a container's process may take until its program runs. A slow network drive among its folders can need a while.
+const PATIENCE: Duration = Duration::from_secs(120);
 
 pub type Reader = Box<dyn AsyncRead + Send + Unpin>;
 pub type Writer = Box<dyn AsyncWrite + Send + Unpin>;
@@ -487,6 +519,9 @@ pub fn sandbox(host: &Value) -> Res<Sandbox> {
     Ok(s)
 }
 
+/// How many processes and threads a container may have when nothing else was asked for. -1 stands for no limit.
+const PROCESSES: u32 = 8192;
+
 /// Memory, processor and process limits as control group settings.
 pub fn limits(host: &Value) -> Vec<(&'static str, String)> {
     let n = |k: &str| host[k].as_i64().unwrap_or(0);
@@ -516,9 +551,12 @@ pub fn limits(host: &Value) -> Vec<(&'static str, String)> {
             out.push((file, v.into()));
         }
     }
-    if n("PidsLimit") > 0 {
-        out.push(("pids.max", n("PidsLimit").to_string()));
-    }
+    // Without a limit, one program that starts itself again and again would stop the whole computer.
+    out.push(("pids.max", match n("PidsLimit") {
+        0 => PROCESSES.to_string(),
+        n if n < 0 => "max".into(),
+        n => n.to_string(),
+    }));
     out
 }
 
@@ -559,11 +597,11 @@ mod tests {
     #[test]
     fn limits_follow_docker() {
         let l = |v: Value| limits(&v).into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ");
-        assert_eq!(l(json!({})), "");
-        assert_eq!(l(json!({ "Memory": 100, "MemorySwap": 0 })), "memory.max=100 memory.swap.max=100");
-        assert_eq!(l(json!({ "Memory": 100, "MemorySwap": 100 })), "memory.max=100 memory.swap.max=0");
-        assert_eq!(l(json!({ "Memory": 100, "MemorySwap": -1 })), "memory.max=100 memory.swap.max=max");
+        assert_eq!(l(json!({})), "pids.max=8192");
+        assert_eq!(l(json!({ "Memory": 100, "MemorySwap": 0 })), "memory.max=100 memory.swap.max=100 pids.max=8192");
+        assert_eq!(l(json!({ "Memory": 100, "MemorySwap": 100 })), "memory.max=100 memory.swap.max=0 pids.max=8192");
+        assert_eq!(l(json!({ "Memory": 100, "MemorySwap": -1 })), "memory.max=100 memory.swap.max=max pids.max=8192");
         assert_eq!(l(json!({ "NanoCpus": 1_500_000_000i64, "PidsLimit": 5 })), "cpu.max=150000 100000 pids.max=5");
-        assert_eq!(l(json!({ "CpuShares": 1024, "PidsLimit": -1 })), "cpu.weight=39");
+        assert_eq!(l(json!({ "CpuShares": 1024, "PidsLimit": -1 })), "cpu.weight=39 pids.max=max");
     }
 }
