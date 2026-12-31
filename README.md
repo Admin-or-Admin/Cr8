@@ -62,7 +62,7 @@ On Windows, nearly all of the time is Windows itself, so both take about as long
 - **Start:** [Features](#features) · [Install](#install) · [Quick start](#quick-start) · [Commands](#use) · [Coming from Docker Desktop or Colima](#coming-from-colima-or-docker-desktop-macos)
 - **Develop:** [Hot reload](#hot-reload) · [Your GitHub repositories](#your-github-repositories) · [Projects without a Dockerfile](#without-a-dockerfile) · [A shell for every container](#a-shell-for-every-container) · [AI tools](#ai-tools-mcp)
 - **Connect:** [Networks](#networks) · [Names in the browser](#names-in-the-browser) · [USB devices](#usb-and-other-devices) · [Graphics cards](#graphics-cards)
-- **Look after your data:** [Snapshots](#snapshots) · [Backups](#backups) · [Updates](#updates) · [Where things are kept](#where-things-are-kept-macos) · [Disk space](#disk-space-macos)
+- **Look after your data:** [Snapshots](#snapshots) · [Backups](#backups) · [Updates](#updates) · Where things are kept on [macOS](#where-things-are-kept-macos) and [Windows](#where-things-are-kept-windows) · [Disk space](#disk-space-macos)
 - **Measured:** [Linux](#linux-against-docker) · [macOS](#macos-against-docker-in-colima) · [Windows](#windows-against-dockers-windows-engine) · [Features](#other-things-we-measured) · [Tests](#what-is-tested)
 - **Limits:** [Command line](#command-line-limits) · [Linux](#linux-limits) · [macOS](#macos-limits) · [Windows](#windows-limits)
 
@@ -147,7 +147,7 @@ These are problems people often report with Docker and Docker Desktop, and what 
 | On a Mac, [deleting images does not make the disk file smaller](https://dev.to/nixeton/docker-ate-your-disk-reclaiming-20-50gb-on-macos-4k86) | Space goes back to the Mac after you delete something. A new disk takes 10 MB, not 2.1 GB |
 | Leftovers of builds and endless logs pile up | Build leftovers go after a week without use. Hot reload deletes the version before. Logs stop at about 20 MB per container |
 | [Logs cannot be cleared](https://github.com/moby/moby/issues/27414) without looking for a file as root | `cr8 logs --clear NAME`, or the bin beside the log in the window |
-| Everything sits on the system drive | You choose where images, volumes and temporary files go, [also later on a Mac](#where-things-are-kept-macos) |
+| Everything sits on the system drive | You choose where images, volumes and temporary files go, also later on a [Mac](#where-things-are-kept-macos) or [Windows](#where-things-are-kept-windows) |
 | It needs a lot of memory, even when idle | The idle engine takes 3 MB on Linux. On a Mac, the Linux machine stops after a minute with nothing to do, and then about 10 MB are left |
 | It starts slowly | On a Mac the engine is ready in 0.37 s instead of 12.4 s, and a container runs in 15 ms instead of 140 ms. On Linux a container starts in 38 ms instead of 333 ms |
 | [Compose Watch misses changes](https://forums.docker.com/t/compose-watch-only-detecting-new-files/140840), or [restarts other services too](https://github.com/docker/compose/issues/11695) | [Hot reload](#hot-reload) compares the files themselves, on your timer, and replaces only the service that changed |
@@ -192,7 +192,7 @@ Each has `--help`; [what they do not do](#command-line-limits) is listed below.
 | `cr8 upgrade` | shows which containers have a newer image; `cr8 upgrade NAME` [changes over to it](#updates), and `--undo` goes back |
 | `cr8 github run REPO` | clones a repository of yours, builds it and starts it, [all at once](#your-github-repositories) |
 | `cr8 init` | writes a Dockerfile and a compose file for a project that has [none](#without-a-dockerfile) |
-| `cr8 settings` | on a Mac and Windows Home: how much containers may use, and on a Mac where things are kept |
+| `cr8 settings` | on a Mac and Windows: where things are kept, and on a Mac and Windows Home how much containers may use |
 | `cr8 doctor 5432` | says what is using or blocking a port |
 
 When you run an image from the window, **Parameters** takes the same options as `cr8 run`, such as `-it --memory 512m`, and the button beside it
@@ -493,6 +493,19 @@ The window has these under Settings, and the command line under `cr8 settings`:
 - Without a choice of your own it is all in `~/Library/Application Support/Cr8`.
 - Everything is in one file, `cr8.img`. It grows as needed and shrinks again a few seconds after something is deleted.
   Finder shows the size it may grow to; `cr8 settings` shows what it really takes.
+
+## Where things are kept (Windows)
+
+The window has these under Settings, and the command line under `cr8 settings`:
+
+    cr8 settings storage D:\Cr8      # moves images, containers and volumes there
+    cr8 settings temp D:\Cr8-temp    # downloads and builds; "default" keeps them with the rest
+
+- Running containers stop for this. Those with a restart policy come back by themselves.
+- On the same drive a move is done at once. To another drive it is a copy, and the original stays until you delete it.
+- The new folder must be empty or not there yet, on a drive of this PC with the format NTFS.
+- Without a choice of your own it is all in `C:\ProgramData\Cr8`.
+- Windows Home also has `memory` and `cpus`, for its Linux machine. Windows containers use the PC's directly.
 
 ## Disk space (macOS)
 

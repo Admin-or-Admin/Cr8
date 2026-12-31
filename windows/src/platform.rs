@@ -126,6 +126,13 @@ impl Listener {
     }
 }
 
+/// Ends this program, so that it starts again with the settings that are saved now. Windows does that two seconds after its service
+/// ended without a word, see `install`. Starting over in here does not work: tokio keeps the pipe open.
+pub fn serve_again() -> ! {
+    eprintln!("The settings have changed, so Cr8 starts again.");
+    std::process::exit(1)
+}
+
 define_windows_service!(ffi_service_main, service_main);
 
 pub fn run_daemon(cfg: Config) -> Res<u8> {
@@ -567,11 +574,11 @@ pub fn serving(engine: &Arc<Engine>) -> Res<()> {
 }
 /// The service in the machine is next to the data, so on Windows Home it answers all but what starts and stops it.
 pub async fn before(engine: &Arc<Engine>, req: Request<Incoming>) -> Result<Response<Body>, Box<Request<Incoming>>> {
+    if req.uri().path() == "/_cr8/settings" && engine.cfg.attach.is_empty() {
+        return Ok(crate::settings::handle(engine, req).await.map_or_else(|e| crate::http::fail(hyper::StatusCode::CONFLICT, e), |v| crate::http::reply(&v)));
+    }
     if !is_home() || !engine.cfg.attach.is_empty() || req.uri().path().starts_with("/_cr8/engine/") {
         return Err(req.into());
-    }
-    if req.uri().path() == "/_cr8/settings" {
-        return Ok(crate::settings::handle(engine, req).await.map_or_else(|e| crate::http::fail(hyper::StatusCode::CONFLICT, e), |v| crate::http::reply(&v)));
     }
     Ok(match crate::engine::machine(engine).await {
         Ok(m) => m.handle(req).await,

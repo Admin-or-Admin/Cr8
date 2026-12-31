@@ -368,7 +368,6 @@ private:
         versionKnown = true;
         get("/version", [this](const QJsonDocument &v) {
             os = v["Os"].toString();
-            if (prefs) prefs->setVisible(os != "windows"); // Windows containers have nothing to set
             get("/_cr8/status", [this](const QJsonDocument &s) { ownEngine = !s["Attached"].toBool(true); enableActions(); }, [](auto &, int) {});
             engine->setText(QString("Engine %1\n%2 containers").arg(v["Version"].toString(), os == "windows" ? "Windows" : "Linux"));
             shelf(Containers)->code->setText(os == "windows" ? "cr8 run -d -p 8222:8222 nats" : "cr8 run -d -p 8080:80 nginx");
@@ -4135,7 +4134,7 @@ fi)";
 
     // Runs an image, or changes a container that is there.
 #ifndef Q_OS_LINUX
-    // How much containers may use, and on a Mac where things are kept.
+    // Where things are kept, and how much containers may use together.
     void settingsDialog() {
         if (findChild<QDialog *>("preferences")) return;
         get("/_cr8/settings", [this](const QJsonDocument &now) {
@@ -4156,6 +4155,9 @@ fi)";
             };
 #ifdef Q_OS_MACOS
             const QString here = "This Mac";
+#else
+            const QString here = "This PC";
+#endif
             const auto folder = [=](const QString &name, const QString &value) {
                 auto *line = new QHBoxLayout;
                 auto *f = new QLineEdit(value);
@@ -4173,14 +4175,13 @@ fi)";
             auto *storage = folder("storage", now["storage"].toString());
             title("Temporary files", "For downloads and builds. Empty keeps them with the storage.");
             auto *temp = folder("temp", now["temp"].toString());
+#ifdef Q_OS_MACOS
             title("Folders", "The folders of this Mac that containers may use, with commas between them. The Linux machine only sees those that one does use.");
             QStringList shared;
             for (const QJsonValue f : now["folders"].toArray()) shared << f.toString();
             auto *folders = new QLineEdit(shared.join(", "));
             folders->setObjectName("folders");
             all->addWidget(folders);
-#else
-            const QString here = "This PC";
 #endif
             const double gb = 1 << 30;
             const auto number = [=](const QString &name, int least, int most, int value, const QString &unit) {
@@ -4193,11 +4194,15 @@ fi)";
                 all->addWidget(n);
                 return n;
             };
-            title("Memory", QString("The most that all containers use together. %1 has %2 GB, and needs some for itself.").arg(here).arg(qRound(now["macMemory"].toDouble() / gb)));
-            auto *memory = number("memory", 1, int(now["macMemory"].toDouble() / gb), qRound(now["memory"].toDouble() / gb), " GB");
-            title("Processors", QString("%1 has %2.").arg(here).arg(now["macCpus"].toInt()));
-            auto *cpus = number("cpus", 1, now["macCpus"].toInt(), now["cpus"].toInt(), {});
-            const int memoryBefore = memory->value(), cpusBefore = cpus->value();
+            QSpinBox *memory = nullptr, *cpus = nullptr; // Windows containers use the PC's directly, so there is nothing to set
+            if (now["memory"].isDouble()) {
+                title("Memory", QString("The most that all containers use together. %1 has %2 GB, and needs some for itself.").arg(here).arg(qRound(now["macMemory"].toDouble() / gb)));
+                memory = number("memory", 1, int(now["macMemory"].toDouble() / gb), qRound(now["memory"].toDouble() / gb), " GB");
+                title("Processors", QString("%1 has %2.").arg(here).arg(now["macCpus"].toInt()));
+                cpus = number("cpus", 1, now["macCpus"].toInt(), now["cpus"].toInt(), {});
+            }
+            const int memoryBefore = memory ? memory->value() : 0, cpusBefore = cpus ? cpus->value() : 0;
+            const QStringList before{storage->text(), temp->text()};
 #ifdef Q_OS_MACOS
             auto *tidy = new Tick("Delete what builds leave behind when nothing used it for a week");
             tidy->setToolTip("The build cache, and images that lost their name to a newer one. Never containers, volumes or images with a name.");
@@ -4205,7 +4210,7 @@ fi)";
             all->addSpacing(8);
             all->addWidget(tidy);
             const bool tidied = tidy->isChecked();
-            const QStringList before{storage->text(), temp->text(), folders->text()};
+            const QString foldersBefore = folders->text();
 #endif
             auto *status = words({});
             status->setMinimumWidth(500);
@@ -4225,22 +4230,24 @@ fi)";
             connect(cancel, &QPushButton::clicked, d, &QDialog::reject);
             connect(save, &QPushButton::clicked, d, [=, this] {
                 QJsonObject change;
-#ifdef Q_OS_MACOS
                 if (storage->text().trimmed() != before[0]) change["storage"] = storage->text().trimmed();
                 if (temp->text() != before[1]) change["temp"] = temp->text().trimmed();
-                if (folders->text() != before[2]) change["folders"] = folders->text();
+#ifdef Q_OS_MACOS
+                if (folders->text() != foldersBefore) change["folders"] = folders->text();
                 if (tidy->isChecked() != tidied) change["tidy"] = tidy->isChecked() ? "7" : "off";
 #endif
-                if (memory->value() != memoryBefore) change["memory"] = QString::number(memory->value()) + "g";
-                if (cpus->value() != cpusBefore) change["cpus"] = QString::number(cpus->value());
+                if (memory && memory->value() != memoryBefore) change["memory"] = QString::number(memory->value()) + "g";
+                if (cpus && cpus->value() != cpusBefore) change["cpus"] = QString::number(cpus->value());
                 if (change.isEmpty()) return d->accept();
                 if (!sure("Restart the engine?", QString("Running containers stop for this.%1").arg(change.contains("storage") ? " Everything moves to " + change["storage"].toString() + ". To another drive that can take a while." : ""), "Save and restart")) return;
                 save->setEnabled(false);
                 status->setText(change.contains("storage") ? "Moving everything. You can close this window; the move goes on." : "Restarting the engine");
                 status->setStyleSheet("color: " + Colors::now().text.name());
-                call("POST", "/_cr8/settings", QJsonDocument(change).toJson(QJsonDocument::Compact), [=, this, d = QPointer(d)](auto &) {
+                call("POST", "/_cr8/settings", QJsonDocument(change).toJson(QJsonDocument::Compact), [=, this, d = QPointer(d)](const QJsonDocument &saved) {
                     if (d) d->accept();
-                    good("The settings are saved");
+                    // Until someone closes it, because nothing else says where the copy is.
+                    if (const QString left = saved["left"].toString(); !left.isEmpty()) toast->say("Everything is in the new folder. The old copy is still in " + left + ". Delete it when everything works.", Tone::Good, 0);
+                    else good("The settings are saved");
                     refresh();
                 }, [=, this, d = QPointer(d)](const QString &e, int) {
                     if (!d) return warn(e);

@@ -740,6 +740,7 @@ fn disk_size(c: &Container) -> u64 {
     layer::disk_size(&c.disk())
 }
 
+/// Links are not followed.
 pub fn folder_size(dir: &Path) -> u64 {
     let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
     entries.filter_map(|e| Some((e.path(), e.metadata().ok()?))).map(|(p, m)| if m.is_dir() { folder_size(&p) } else { m.len() }).sum()

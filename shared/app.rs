@@ -75,7 +75,7 @@ const USAGE: &str = "Cr8
   cr8 init [DIR]          write a Dockerfile and a compose file for a project that has none
   cr8 doctor [PORT]       find problems, or what is blocking a port
   cr8 engine status|start|stop
-  cr8 settings            macOS and Windows Home: how much may be used, and on a Mac where things are kept
+  cr8 settings            macOS and Windows: where things are kept, and how much may be used
   cr8 mcp                 MCP server for AI tools, e.g. claude mcp add cr8 -- cr8 mcp
   cr8 install [--data DIR] [--attach SOCKET]
                           --attach uses a Docker engine that already runs instead of our own (Linux)

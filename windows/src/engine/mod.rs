@@ -12,6 +12,7 @@ mod run;
 mod web;
 
 pub use net::{Address, dns_servers, machine_address, remove_network};
+pub use api::folder_size;
 pub use run::System;
 
 use crate::{Res, platform};
@@ -287,7 +288,15 @@ impl Native {
             layer::unmount(&dir.join("disk"));
             net::disconnect(&id);
             match read(dir.join("container.json")).and_then(|b| serde_json::from_slice::<Meta>(&b).ok()) {
-                Some(meta) => containers.push(Container::new(id, dir, meta)),
+                Some(mut meta) => {
+                    // The storage may have moved since this was written.
+                    for v in meta.mounts.iter_mut().filter(|v| v["Type"] == "volume") {
+                        if let Some(name) = v["Name"].as_str() {
+                            v["Source"] = json!(root.join("volumes").join(name).join("_data"));
+                        }
+                    }
+                    containers.push(Container::new(id, dir, meta));
+                }
                 None => {
                     let _ = layer::remove_tree(&dir.join("disk"));
                     let _ = std::fs::remove_dir_all(&dir);
@@ -331,6 +340,9 @@ impl Native {
             all.spawn(async move { n.halt(&c, 10).await });
         }
         while all.join_next().await.is_some() {}
+        for c in self.list() {
+            c.log.close();
+        }
     }
 
     fn leave_networks(&self, id: &str) {

@@ -25,6 +25,7 @@ static bool waitFor(const std::function<bool()> &ready) {
 class FakeService : public QLocalServer {
 public:
     bool stopped = false;
+    bool windows = false; // answers about settings as for Windows containers
     QByteArray sent; // the body of the last request
     QJsonDocument edited, changed;
     QStringList snapped{""};
@@ -90,6 +91,7 @@ private:
         if (path.startsWith("/_cr8/snapshots") && method != "GET") return snapped << method + " " + path, object({{"Id", "1"}});
         if (path == "/_cr8/snapshots") return list({QJsonObject{{"Id", "20261229140000"}, {"Name", "before the migration"}, {"Volume", "shop_pgdata"}, {"Created", QDateTime::currentSecsSinceEpoch() * 1e9 - 7200e9}, {"Size", 612e6}, {"New", 9.4e6}}, QJsonObject{{"Id", "20261228090000"}, {"Name", ""}, {"Volume", "shop_pgdata"}, {"Created", QDateTime::currentSecsSinceEpoch() * 1e9 - 100000e9}, {"Size", 598e6}, {"New", 598e6}}});
         if (path == "/_cr8/settings" && method == "POST") return changed = QJsonDocument::fromJson(sent), object({});
+        if (path == "/_cr8/settings" && windows) return object({{"storage", "C:\\ProgramData\\Cr8"}, {"temp", QJsonValue()}, {"used", 21.4e9}, {"free", 310e9}});
         if (path == "/_cr8/settings") return object({{"storage", "/Volumes/SSD/Cr8"}, {"temp", QJsonValue()}, {"folders", QJsonArray{"/Users", "/Volumes"}}, {"memory", 4294967296.0}, {"macMemory", 17179869184.0}, {"cpus", 6}, {"macCpus", 8}, {"used", 21.4e9}, {"free", 310e9}});
         if ((path.startsWith("/networks/") || path == "/_cr8/networks/move") && method != "GET") return asked << method + ' ' + path + ' ' + sent, object({{"Id", "new"}}, path.endsWith("/create") ? 201 : 200);
         if (path == "/networks") {
@@ -369,16 +371,31 @@ int main(int argc, char **argv) {
             waitFor([t = QDeadlineTimer(200)] { return t.hasExpired(); });
             d->grab().save(out.filePath("preferences.png"));
             QJsonObject want{{"memory", "6g"}};
-#ifdef Q_OS_MACOS
             d->findChild<QLineEdit *>("storage")->setText("/Volumes/Other");
             want["storage"] = "/Volumes/Other";
-#endif
             d->findChild<QSpinBox *>("memory")->setValue(6);
             confirm("Save and restart");
             for (auto *b : d->findChildren<QPushButton *>()) if (b->text() == "Save") b->click();
             check(waitFor([&] { return !service.changed.isNull(); }) && service.changed == QJsonDocument(want), "sends only the settings that changed");
             check(waitFor([&] { return !w.findChild<QDialog *>("preferences"); }), "closes the settings after saving");
         }
+#ifdef Q_OS_WIN
+        // Windows containers: no machine to limit, but the folders can still be chosen.
+        service.windows = true;
+        service.changed = {};
+        w.prefs->click();
+        check(w.prefs->isVisible() && waitFor([&] { return w.findChild<QDialog *>("preferences"); }), "has settings for Windows containers too");
+        if (auto *d = w.findChild<QDialog *>("preferences")) {
+            waitFor([t = QDeadlineTimer(200)] { return t.hasExpired(); });
+            d->grab().save(out.filePath("preferences-windows.png"));
+            check(!d->findChild<QSpinBox *>("memory") && !d->findChild<QSpinBox *>("cpus"), "without the limits that they do not have");
+            d->findChild<QLineEdit *>("temp")->setText("D:/temp");
+            confirm("Save and restart");
+            for (auto *b : d->findChildren<QPushButton *>()) if (b->text() == "Save") b->click();
+            check(waitFor([&] { return !service.changed.isNull() && !w.findChild<QDialog *>("preferences"); }) && service.changed == QJsonDocument(QJsonObject{{"temp", "D:/temp"}}), "and saves a folder there");
+        }
+        service.windows = false;
+#endif
     }
 #endif
     w.look(Window::Log);

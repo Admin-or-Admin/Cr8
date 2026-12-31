@@ -10,6 +10,7 @@ pub enum Native {
 
 impl Native {
     pub fn open(root: PathBuf, temp: Option<PathBuf>) -> Res<Arc<Self>> {
+        settled()?;
         Ok(Arc::new(if platform::is_home() { Native::Linux(Machine::start(&root)?) } else { Native::Windows(windows_engine::Native::open(root, temp)?) }))
     }
 
@@ -26,6 +27,13 @@ impl Native {
             Native::Linux(m) => m.stop().await,
         }
     }
+}
+
+/// Set from the moment the storage has moved until this program ends and starts again. The old place must not be opened any more.
+pub static MOVED: AtomicBool = AtomicBool::new(false);
+
+fn settled() -> Res<()> {
+    if MOVED.load(SeqCst) { Err("Cr8 is starting again with its new settings. Try again in a moment".into()) } else { Ok(()) }
 }
 
 /// How many programs are connected, and whether one was since the last look.
@@ -49,6 +57,7 @@ pub async fn machine(e: &service::Engine) -> Res<Arc<Machine>> {
         }
         *slot = None; // it ended by itself
     }
+    settled()?;
     let m = Machine::start(&e.cfg.data_root)?;
     *slot = Some(Arc::new(Native::Linux(m.clone())));
     Ok(m)
