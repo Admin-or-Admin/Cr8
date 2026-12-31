@@ -1,6 +1,7 @@
 ---
 title: Features
-description: What Cr8 does about the problems people often have with Docker and Docker Desktop.
+search_title: Container management features
+description: Explore Cr8 hot reload, volume snapshots, network tools, image updates and disk cleanup for local container projects.
 lead: Problems people often report with Docker and Docker Desktop, and what Cr8 does about them.
 ---
 * toc

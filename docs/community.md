@@ -1,6 +1,7 @@
 ---
 title: Community
-description: Report a problem, suggest an idea or help to build Cr8.
+search_title: Community and contributing
+description: Report issues, share feature ideas, disclose security problems privately or contribute code to the open-source Cr8 project.
 lead: Cr8 gets better through the people who use it. You do not have to write code to help.
 ---
 ## Tell us something

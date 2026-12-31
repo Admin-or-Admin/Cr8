@@ -1,6 +1,7 @@
 ---
 title: FAQ
-description: Common questions about Cr8.
+search_title: Container compatibility and installation FAQ
+description: Find answers about Cr8 licensing, Docker compatibility, Compose files, system requirements, virtual machines and unsigned downloads.
 lead: Short answers to common questions.
 ---
 <details open><summary>Is Cr8 based on Docker?</summary><p>No. The engine, the command line and Compose are written from scratch in Rust. It runs the same images and understands the same commands.</p></details>

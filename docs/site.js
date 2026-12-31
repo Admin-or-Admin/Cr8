@@ -23,7 +23,7 @@ for (const table of document.querySelectorAll("table")) {
   box.append(table);
 }
 const race = document.querySelector(".race");
-if (race) {
+if (race && !document.documentElement.classList.contains("reader")) {
   const run = () =>
     race.querySelectorAll("span").forEach((bar) =>
       bar.getAnimations().forEach((a) => {
@@ -40,7 +40,7 @@ if (race) {
   ).observe(race);
 }
 const motion = document.querySelector("#motion");
-if (motion) {
+if (motion && !document.documentElement.classList.contains("reader")) {
   const reduced = matchMedia("(prefers-reduced-motion: reduce)");
   const journey = motion.closest(".journey");
   function setMotion(paused) {
@@ -75,10 +75,14 @@ document.addEventListener("keydown", (event) => {
     menu.focus();
   }
 });
-document.documentElement.classList.add("enhanced");
+if (document.documentElement.classList.contains("reader")) {
+  for (const section of document.querySelectorAll("details")) section.open = true;
+} else {
+  document.documentElement.classList.add("enhanced");
+}
 
 const toc = document.querySelector("#markdown-toc");
-if (toc) {
+if (toc && !document.documentElement.classList.contains("reader")) {
   const panel = document.createElement("details");
   const label = document.createElement("summary");
   label.textContent = "On this page";

@@ -1,6 +1,7 @@
 ---
 title: Reference
-description: Every command, setting and limit of Cr8 in detail.
+search_title: CLI commands, settings and platform limits
+description: Look up Cr8 commands, Docker compatibility, networking, storage, hardware support and limitations on Linux, macOS and Windows.
 lead: Every command, setting and limit in detail. New to Cr8? Start with the guide.
 ---
 * toc

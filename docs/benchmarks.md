@@ -1,6 +1,7 @@
 ---
 title: Benchmarks
-description: Cr8 measured against Docker on Linux, macOS and Windows.
+search_title: Cr8 vs Docker benchmarks
+description: Compare measured container startup times, memory use and other results on Linux, macOS and Windows. See the hardware and test conditions.
 lead: Measured in December 2026, on computers in normal use. Your numbers will differ.
 ---
 * toc

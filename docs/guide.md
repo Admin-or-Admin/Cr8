@@ -1,6 +1,7 @@
 ---
 title: Guide
-description: How to use hot reload, snapshots, backups, updates and more in Cr8.
+search_title: Guide to running containers and Compose projects
+description: Learn how to build from GitHub, reload services, name containers, back up data and roll back updates with Cr8.
 lead: The parts of Cr8 that you may not know from Docker. Most of it is in the window as well.
 ---
 * toc

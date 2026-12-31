@@ -1,6 +1,7 @@
 ---
 title: Install
-description: How to install Cr8 on Linux, macOS and Windows.
+search_title: Install Cr8 on Linux, Windows or macOS
+description: Download Cr8, check operating system requirements and use the installation commands to start your first container or Compose project.
 lead: Download one file, unpack it and run one command.
 ---
 * toc
