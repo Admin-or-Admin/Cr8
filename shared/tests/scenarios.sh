@@ -108,5 +108,5 @@ together() {
 
 everything() {
   { together running ports files building snapshots compose reloading "$@"; together restarting; } | tee result.txt
-  local bad; bad=$(grep -c '^\[[a-z_]*\] FAIL' result.txt); echo "$(grep -c '^\[[a-z_]*\] PASS' result.txt) passed, $bad failed"; [ "$bad" = 0 ]
+  local bad; bad=$(grep -c '^\[[a-z_]*\] FAIL' result.txt); echo "$(grep -c '^\[[a-z_]*\] PASS' result.txt) passed, $bad failed"; [ "$bad" = 0 ] || { tail -n 5 */*.txt */*/*.txt 2>/dev/null; false; }
 }

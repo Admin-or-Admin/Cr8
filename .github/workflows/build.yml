@@ -84,11 +84,12 @@ jobs:
       - name: Window, with sample data
         if: contains(matrix.part, 'window') && !contains(matrix.part, 'real')
         run: ctest --test-dir ${{ matrix.system }}/target/window -C Release --output-on-failure
+      # What failed is also shown as a note on the pull request.
       - name: Windows engine, with real containers
         if: matrix.system == 'windows' && contains(matrix.part, 'code')
         run: |
           (cd windows && cargo build)
-          CR8_BIN=$PWD/windows/target/debug/cr8.exe NANO=ltsc$(powershell -c "(Get-CimInstance Win32_OperatingSystem).Caption" | grep -oE '20[0-9]{2}') bash windows/tests/e2e.sh "$RUNNER_TEMP/engine"
+          CR8_BIN=$PWD/windows/target/debug/cr8.exe NANO=ltsc$(powershell -c "(Get-CimInstance Win32_OperatingSystem).Caption" | grep -oE '20[0-9]{2}') bash windows/tests/e2e.sh "$RUNNER_TEMP/engine" 2>&1 | tee engine.txt || { echo "::error::$(grep -vE '^(\[[a-z_]*\] )?(PASS|TIME)' engine.txt | tail -c 4000 | tr -d '\r' | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"; exit 1; }
       - name: Linux engine, with real containers
         if: matrix.system == 'linux' && contains(matrix.part, 'code')
         run: |
@@ -101,7 +102,7 @@ jobs:
           sudo systemctl restart "user@$(id -u)"
           export XDG_RUNTIME_DIR=/run/user/$(id -u)
           (cd linux && cargo build)
-          CR8_BIN=$PWD/linux/target/debug/cr8 bash linux/tests/e2e.sh "$RUNNER_TEMP/engine"
+          CR8_BIN=$PWD/linux/target/debug/cr8 bash linux/tests/e2e.sh "$RUNNER_TEMP/engine" 2>&1 | tee engine.txt || { echo "::error::$(grep -vE '^(\[[a-z_]*\] )?(PASS|TIME)' engine.txt | tail -c 4000 | tr -d '\r' | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"; exit 1; }
 
   machine: # the Linux that runs containers on a Mac, with the engine from `linux`
     needs: changes
