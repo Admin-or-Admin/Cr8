@@ -1,5 +1,26 @@
 <div class="journey">
   <div class="railway" aria-hidden="true">
+    <svg class="crane" viewBox="0 0 200 128" fill="none" stroke="currentColor"
+         stroke-width="1.4" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <pattern id="bracing" width="12" height="12" patternUnits="userSpaceOnUse">
+          <path d="M0 0 6 6 12 0M0 12 6 6 12 12" stroke-width=".85"/>
+        </pattern>
+      </defs>
+      <g opacity=".55">
+        <path d="M48 128V36h12v92M48 24 54 3l6 21" fill="url(#bracing)"/>
+        <path d="M4 24h188l-8 12H4Z" fill="url(#bracing)"/>
+        <path d="M8 24 54 3l47 21M54 3l112 21" stroke-width=".95"/>
+        <path d="M4 36h23v10H4zM44 21h20v5H44zM153 36h18v3h-18z" fill="currentColor"/>
+        <path d="M60 37h15v11H60zM48 48 30 36m30 19 24-19M54 3V0"/>
+        <path d="M63 40h9v5h-9z" fill="currentColor"/>
+      </g>
+      <g class="load">
+        <path d="M160 39v17l2 3 2-3V39M162 59v4l-7 5m7-5 7 5" stroke-width="1"/>
+        <circle cx="162" cy="58" r="2" fill="currentColor"/>
+        <image href="{{ '/cr8.svg' | relative_url }}" x="152" y="64" width="20" height="33.25"/>
+      </g>
+    </svg>
     <div class="yard"></div>
     <div class="wires"></div>
     <div class="engine"></div>
