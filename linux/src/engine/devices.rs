@@ -775,9 +775,17 @@ pub(super) fn open_gift(path: &str, g: &Gift) -> Res<Option<OwnedFd>> {
             restrict(t.as_raw_fd(), "", READ_ONLY | NO_DEVICES, libc::MS_PRIVATE, false)?;
             Some(t)
         }
-        Gift::Node(..) if rootless() && Path::new(path).exists() => Some(tree(Path::new(path))?),
+        Gift::Node(major, minor) if rootless() => own_file(path, *major, *minor).map(|p| tree(&p)).transpose()?,
         Gift::Node(..) => None,
     })
+}
+
+/// This computer's own file for a device. In the container it can have another name, such as /dev/cr8/NAME.
+fn own_file(path: &str, major: u32, minor: u32) -> Option<PathBuf> {
+    let named = std::fs::read_to_string(format!("/sys/dev/char/{major}:{minor}/uevent")).ok();
+    let named = named.as_deref().and_then(|u| u.lines().find_map(|l| l.strip_prefix("DEVNAME="))).map(|n| Path::new("/dev").join(n));
+    let same = |p: &PathBuf| std::fs::metadata(p).is_ok_and(|m| m.file_type().is_char_device() && (libc::major(m.rdev()), libc::minor(m.rdev())) == (major, minor));
+    [Some(path.into()), named].into_iter().flatten().find(same)
 }
 
 /// Puts one of them at its place. Runs inside the container's own root.
@@ -808,6 +816,14 @@ pub(super) fn give(path: &str, g: &Gift, tree: Option<&OwnedFd>) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_file_of_a_device() {
+        for path in ["/dev/full", "/dev/cr8/other", "/dev/null"] {
+            assert_eq!(own_file(path, 1, 7), Some("/dev/full".into()), "{path}");
+        }
+        assert_eq!(own_file("/dev/full", 1, 4095), None);
+    }
 
     #[test]
     fn finds_usb_devices() {
