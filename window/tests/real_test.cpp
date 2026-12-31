@@ -1,4 +1,4 @@
-// Checks the window with a real engine: the service at CR8_SOCKET, which must have a running container called web and the image test:1.
+// Checks the window with a real engine: the service at CR8_SOCKET, which must have a running container called seen and the image test:1.
 #include "fake_service.h"
 
 class RealTest : public QObject {
@@ -14,10 +14,10 @@ private slots:
     void containers() {
         Window w;
         w.show();
-        QTRY_VERIFY_WITH_TIMEOUT(find(w.containers, "web"), 10000);
-        find(w.containers, "web")->setSelected(true);
-        QTRY_VERIFY(w.log->toPlainText().contains("hello from web"));
-        QTRY_VERIFY(find(w.containers, "web")->text(5).endsWith("B")); // memory
+        QTRY_VERIFY_WITH_TIMEOUT(find(w.containers, "seen"), 10000);
+        find(w.containers, "seen")->setSelected(true);
+        QTRY_VERIFY(w.log->toPlainText().contains("hello from here"));
+        QTRY_VERIFY(find(w.containers, "seen")->text(5).endsWith("B")); // memory
 
         // Runs an image, stops the container and deletes it.
         for (auto *s : w.findChildren<QShortcut *>()) if (s->key() == QKeySequence::New) emit s->activated();
