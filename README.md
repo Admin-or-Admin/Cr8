@@ -40,13 +40,13 @@ files work, and so do the commands you know, with a few [limits](#command-line-l
 | | Runs | How |
 |---|---|---|
 | **Linux** | Linux images | directly on the Linux kernel |
-| **macOS** | Linux images | the same engine, in a small Linux machine that is part of Cr8 and starts in 0.37 s. No Docker Desktop, OrbStack or Colima |
+| **macOS** | Linux images | the same engine, in a small Linux machine that is part of Cr8 and starts in less than half a second. No Docker Desktop, OrbStack or Colima |
 | **Windows** Pro and Server | Windows images | directly on the Windows kernel. Linux images do not run there yet |
 | **Windows** Home | Linux images | the same small Linux machine, without WSL |
 
 ## The numbers
 
-Cr8 against Docker's engine, on the same computer with the same images. Bold is the better one.
+Cr8 against Docker's engine, on the same computer with the same images, measured in December 2026 before version 0.1.5. Bold is the better one.
 
 | | Linux | macOS | Windows |
 |---|---|---|---|
@@ -94,11 +94,6 @@ On Windows, nearly all of the time is Windows itself, so both take about as long
 Which of these work on your system is in the limits for [Linux](#linux-limits), [macOS](#macos-limits) and [Windows](#windows-limits). The engine for Windows images is the youngest, and can do the least.
 
 ## Install
-
-> [!NOTE]
-> This page describes the newest code, on the branch `dev`. **Version 0.1.4 does not have these yet:** Windows Home, the Networks and Devices pages, names in the browser,
-> logs of a whole project, the map, updates, backups, the shell for every container, USB devices and graphics cards, Parameters when you run an image, and looking into volumes.
-> To try them now, [build it yourself](CONTRIBUTING.md#build-and-run).
 
 Download the file for your system from the [newest release](https://github.com/Admin-or-Admin/Cr8/releases/latest) and unpack it.
 
@@ -149,7 +144,7 @@ These are problems people often report with Docker and Docker Desktop, and what 
 | [Logs cannot be cleared](https://github.com/moby/moby/issues/27414) without looking for a file as root | `cr8 logs --clear NAME`, or the bin beside the log in the window |
 | Everything sits on the system drive | You choose where images, volumes and temporary files go, also later on a [Mac](#where-things-are-kept-macos) or [Windows](#where-things-are-kept-windows) |
 | It needs a lot of memory, even when idle | The idle engine takes 3 MB on Linux. On a Mac, the Linux machine stops after a minute with nothing to do, and then about 10 MB are left |
-| It starts slowly | On a Mac the engine is ready in 0.37 s instead of 12.4 s, and a container runs in 15 ms instead of 140 ms. On Linux a container starts in 38 ms instead of 333 ms |
+| It starts slowly | On a Mac the engine is ready in less than half a second instead of 12.4 s, and a container runs in 15 ms instead of 140 ms. On Linux a container starts in 38 ms instead of 333 ms |
 | [Compose Watch misses changes](https://forums.docker.com/t/compose-watch-only-detecting-new-files/140840), or [restarts other services too](https://github.com/docker/compose/issues/11695) | [Hot reload](#hot-reload) compares the files themselves, on your timer, and replaces only the service that changed |
 | Files made by a container [belong to root](https://github.com/moby/moby/issues/2259) | On Linux, one tick or `--label cr8.own-files=true` makes them yours |
 | A port is taken, and nobody says by what | `cr8 doctor 5432` tells you |
@@ -735,11 +730,11 @@ Cr8 alone, without a comparison:
 | Going back to that snapshot | 1.5 s |
 | PostgreSQL's image on a Mac, stored compressed | 199 MB instead of 498 MB |
 
-The downloads of version 0.1.4, with the engine, the command line, Compose and the window:
+The downloads of version 0.1.5, with the engine, the command line, Compose and the window:
 
 | | Linux | Windows | macOS, with its Linux machine |
 |---|---:|---:|---:|
-| Size | 2.5 MB | 23 MB | 49 MB |
+| Size | 3.1 MB | 52 MB | 50 MB |
 
 ### What made it faster on a Mac
 
