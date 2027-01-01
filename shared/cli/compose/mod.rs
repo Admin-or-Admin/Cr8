@@ -42,7 +42,7 @@ pub fn project_name(file: Option<&str>, dir: &str) -> Res<String> {
 }
 
 pub async fn main(args: &[String]) -> Res<u8> {
-    let a = args::read("compose", args, &["f,file=", "p,project-name=", ",project-directory=", ",env-file=", ",profile=", ",ansi=", ",progress=", ",parallel=", ",compatibility", ",all-resources", ",verbose", "v,version", "h,help"], false).map_err(|e| if e.to_string().starts_with(args::HELP) { USAGE.into() } else { e })?;
+    let a = args::read("compose", args, &["f,file=", "p,project-name=", ",project-directory=", ",env-file=", ",profile=", ",ansi=", ",progress=", ",parallel=", ",compatibility", ",all-resources", ",verbose", "v,version", "h,help"], false)?;
     if a.on("version") {
         return version(&[]);
     }

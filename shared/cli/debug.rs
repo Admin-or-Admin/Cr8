@@ -35,11 +35,15 @@ pub async fn shell(args: &[String]) -> Res<u8> {
     for s in own {
         let test: &[&str] = if *s == "cmd" { &["cmd", "/c", "exit"] } else { &[s, "-c", ":"] };
         if containers::feed(name, test, "", b"").await.is_ok() {
-            return containers::exec(&["-it", name, s].map(str::to_owned)).await;
+            return containers::exec(&[if at_terminal() { "-it" } else { "-i" }, name, s].map(str::to_owned)).await;
         }
     }
     eprintln!("{name} has no shell of its own, so this one is beside it. See: cr8 debug --help");
     beside(name, &[], TOOLS, &[]).await
+}
+
+fn at_terminal() -> bool {
+    std::io::IsTerminal::is_terminal(&std::io::stdin()) && std::io::IsTerminal::is_terminal(&std::io::stdout())
 }
 
 async fn running(name: &str) -> Res<Value> {
@@ -62,9 +66,8 @@ async fn beside(name: &str, command: &[String], image: &str, env: &[String]) -> 
         return Err(format!("{name} shares the processes of the whole system, so there is no telling which files are its own").into());
     }
     let id = text(&c["Id"]);
-    let tty = std::io::IsTerminal::is_terminal(&std::io::stdin()) && std::io::IsTerminal::is_terminal(&std::io::stdout());
     let mut run: Vec<String> = ["--rm", "-i", "--user", "0", "--cap-add", "SYS_PTRACE", "--label", "cr8.debug=true", "--entrypoint", ""].map(str::to_owned).into();
-    if tty {
+    if at_terminal() {
         run.push("-t".into());
     }
     if c["HostConfig"]["Privileged"] == true {

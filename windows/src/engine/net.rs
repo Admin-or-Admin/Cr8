@@ -125,6 +125,17 @@ pub fn connect(id: &str, ports: &[(String, String, u16, u16)]) -> Res<Address> {
     result
 }
 
+/// What went through the network card of a container so far.
+pub fn traffic(id: &str) -> Res<Value> {
+    let (mut end, mut stats, query) = (null_mut(), null_mut(), wide(&json!({ "SchemaVersion": { "Major": 2, "Minor": 0 } })));
+    // SAFETY: the id and the out pointers are live locals, the query is NUL-terminated, and the card is closed once.
+    call("finding the network card failed", |e| unsafe { HcnOpenEndpoint(&guid(id), &mut end, e) })?;
+    let read = call("reading the network card failed", |e| unsafe { HcnQueryEndpointStats(end, query.as_ptr(), &mut stats, e) });
+    unsafe { HcnCloseEndpoint(end) };
+    read?;
+    Ok(serde_json::from_str(&take_text(stats))?)
+}
+
 pub fn namespace(id: &str) -> String {
     super::layer::guid_text(&guid(id))
 }

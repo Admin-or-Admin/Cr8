@@ -68,7 +68,8 @@ pub fn read(command: &str, args: &[String], spec: Spec, mixed: bool) -> Res<Args
         }
         if let Some(long) = a.strip_prefix("--") {
             let (name, value) = long.split_once('=').map_or((long, None), |(n, v)| (n, Some(v.to_owned())));
-            if name == "help" {
+            // A command that knows the option itself has a better text.
+            if name == "help" && !known(spec).any(|k| k.long == name) {
                 return Err(help(command, spec).into());
             }
             let k = known(spec).find(|k| k.long == name).ok_or_else(|| unknown(&format!("--{name}")))?;
@@ -133,5 +134,6 @@ mod tests {
             assert!(try_read(bad, true).is_err(), "{bad}");
         }
         assert!(try_read("--help", true).unwrap_err().to_string().starts_with(HELP));
+        assert!(read("x", &["--help".into()], &["h,help"], true).unwrap().on("help"));
     }
 }

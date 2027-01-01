@@ -789,7 +789,7 @@ What we found, for anyone who builds something similar:
 
 **Not tested with real hardware yet:** USB devices and graphics cards. The checks use stand-ins for them.
 Not tested on Windows yet: recovery after a crash, interactive terminals and UDP traffic.
-Known there: `cr8 stats` always shows 0 for the network. On macOS, the automatic checks build the Linux machine but cannot start it.
+On macOS, the automatic checks build the Linux machine but cannot start it.
 
 ## Contributing
 

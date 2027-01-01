@@ -573,12 +573,17 @@ impl Native {
                 async move {
                     let mut out = json!({ "id": c.id, "name": format!("/{}", c.meta().name), "read": "0001-01-01T00:00:00Z", "preread": "0001-01-01T00:00:00Z", "num_procs": cores, "cpu_stats": { "cpu_usage": { "total_usage": 0 } }, "precpu_stats": { "cpu_usage": { "total_usage": 0 } }, "memory_stats": {}, "storage_stats": {} });
                     if let Some(s) = system
-                        && let Ok(v) = blocking(move || s.statistics()).await
+                        && let Ok((v, processes, net)) = blocking({ let c = c.clone(); move || Ok((s.statistics()?, s.processes(), net::traffic(&c.id))) }).await
                     {
                         out["read"] = json!(stamp(now()));
                         out["cpu_stats"] = json!({ "cpu_usage": { "total_usage": v["Processor"]["TotalRuntime100ns"], "usage_in_kernelmode": v["Processor"]["RuntimeKernel100ns"], "usage_in_usermode": v["Processor"]["RuntimeUser100ns"] } });
                         out["memory_stats"] = json!({ "commitbytes": v["Memory"]["MemoryUsageCommitBytes"], "commitpeakbytes": v["Memory"]["MemoryUsageCommitPeakBytes"], "privateworkingset": v["Memory"]["MemoryUsagePrivateWorkingSetBytes"] });
                         out["storage_stats"] = json!({ "read_count_normalized": v["Storage"]["ReadCountNormalized"], "read_size_bytes": v["Storage"]["ReadSizeBytes"], "write_count_normalized": v["Storage"]["WriteCountNormalized"], "write_size_bytes": v["Storage"]["WriteSizeBytes"] });
+                        out["pids_stats"] = json!({ "current": processes.ok().and_then(|p| p.as_array().map(Vec::len)) });
+                        // Without a network there is no card to ask.
+                        if let Ok(n) = net {
+                            out["networks"] = json!({ "nat": { "rx_bytes": n["BytesReceived"], "rx_packets": n["PacketsReceived"], "rx_dropped": n["DroppedPacketsIncoming"], "tx_bytes": n["BytesSent"], "tx_packets": n["PacketsSent"], "tx_dropped": n["DroppedPacketsOutgoing"] } });
+                        }
                     }
                     out
                 }
