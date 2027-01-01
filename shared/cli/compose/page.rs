@@ -1,5 +1,6 @@
 //! Stands between the browser and a published port, and adds one line to each web page: with it, the page reloads itself
 //! when a service is new, and shows what went wrong when it could not be built. detour.rs leads visitors of the port here.
+use super::body::PROJECT;
 use crate::{Res, cli::containers::raw, http::*, service::serve_connection};
 use hyper::{HeaderMap, Method, Request, Response, StatusCode, body::{Bytes, Frame, Incoming, SizeHint}, header};
 use serde_json::{Value, json};
@@ -31,6 +32,28 @@ const SCRIPT: &str = r#"(async () => {
   }
 })();"#;
 
+/// For a page at another address than usual. The project's other services often accept requests only from the usual one
+/// (CORS), so what the page asks them goes through here. Comes before all other scripts.
+const THROUGH: &str = r#"(ports => {
+  const local = ['localhost', '127.0.0.1', '[::1]'], own = window.fetch, open = XMLHttpRequest.prototype.open;
+  const way = url => {
+    try {
+      const u = new URL(url, document.baseURI), port = u.port || '80';
+      if (!local.includes(u.hostname) || !['http:', 'ws:'].includes(u.protocol) || port === location.port || !ports.includes(+port)) return url;
+      return u.protocol + '//' + location.host + '/_cr8/to/' + port + u.pathname + u.search;
+    } catch { return url; }
+  };
+  window.fetch = (what, how) => {
+    if (!(what instanceof Request)) return own(way(what), how);
+    const to = way(what.url);
+    return own(to === what.url ? what : new Request(to, what), how);
+  };
+  XMLHttpRequest.prototype.open = function (method, url, ...rest) { return open.call(this, method, way(url), ...rest); };
+  for (const name of ['WebSocket', 'EventSource']) {
+    window[name] = new Proxy(window[name], { construct: (kind, [url, ...rest], self) => Reflect.construct(kind, [way(url), ...rest], self) });
+  }
+})"#;
+
 #[derive(Clone)]
 struct State {
     /// Another one means that there is something new to see.
@@ -57,6 +80,10 @@ struct Door {
 }
 
 impl Door {
+    fn moved(self) -> bool {
+        self.seen != self.port
+    }
+
     async fn dial(self) -> Res<Box<dyn Io>> {
         if self.detour {
             return Ok(Box::new(raw(&format!("/_cr8/page?port={}", self.port), Value::Null).await?));
@@ -167,8 +194,15 @@ impl Page {
     }
 
     async fn answer(self, req: Request<Incoming>, door: Door) -> Response<Body> {
+        // The browser may also know this computer by its number.
+        let me = if req.headers().get(header::HOST).is_some_and(|h| h.as_bytes().starts_with(b"127.0.0.1:")) { "127.0.0.1" } else { "localhost" };
+        let (mine, its) = (format!("{me}:{}", door.seen), format!("{me}:{}", door.port));
         match req.uri().path() {
-            "/_cr8/reload.js" => return Response::builder().header(header::CONTENT_TYPE, "text/javascript").header(header::CACHE_CONTROL, "no-store").body(full(SCRIPT)).unwrap(),
+            "/_cr8/reload.js" => {
+                let first = if door.moved() { format!("{THROUGH}({});\n", json!(neighbours(door.port).await)) } else { String::new() };
+                return Response::builder().header(header::CONTENT_TYPE, "text/javascript").header(header::CACHE_CONTROL, "no-store").body(full(first + SCRIPT)).unwrap();
+            }
+            p if door.moved() && p.starts_with("/_cr8/to/") => return through(req, door, &mine, &its).await,
             "/_cr8/changed" => {
                 let known = query(req.uri(), "state").parse().unwrap_or(0);
                 let mut state = self.state.subscribe();
@@ -180,7 +214,6 @@ impl Page {
         }
         let page = req.headers().get(header::ACCEPT).and_then(|a| a.to_str().ok()).is_some_and(|a| a.contains("text/html"));
         let mut req = req.map(stream);
-        let (mine, its) = (format!("localhost:{}", door.seen), format!("localhost:{}", door.port));
         swap(req.headers_mut(), &[header::HOST, header::ORIGIN, header::REFERER], &mine, &its);
         if page {
             // Packed pages could not be added to, and a page that is known already would come without the line.
@@ -199,8 +232,56 @@ impl Page {
             return res;
         }
         res.headers_mut().remove(header::CONTENT_LENGTH);
-        res.map(|b| Longer(b, Some(LINE.into())).boxed_unsync())
+        res.map(|b| Longer { body: b, line: Some(LINE.into()), early: door.moved() }.boxed_unsync())
     }
+}
+
+/// The ports that the project of this one publishes. Nothing else on this computer can be reached through the page.
+async fn neighbours(port: u16) -> Vec<u16> {
+    let all = get("/containers/json").await.unwrap_or_default();
+    let ports = |c: &Value| c["Ports"].as_array().into_iter().flatten().filter(|p| p["Type"] == "tcp").filter_map(|p| p["PublicPort"].as_u64()?.try_into().ok()).collect::<Vec<u16>>();
+    let all = all.as_array().map_or(&[][..], Vec::as_slice);
+    let project = all.iter().find(|c| ports(c).contains(&port)).map_or(&Value::Null, |c| &c["Labels"][PROJECT]);
+    let mut out: Vec<u16> = all.iter().filter(|c| !project.is_null() && c["Labels"][PROJECT] == *project).flat_map(ports).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// `/_cr8/to/8000/login` is /login of the service at port 8000, which sees a visitor from the page's usual address.
+async fn through(req: Request<Incoming>, door: Door, mine: &str, its: &str) -> Response<Body> {
+    let no = |why: String| Response::builder().status(StatusCode::BAD_GATEWAY).body(full(why)).unwrap();
+    // Another name here means a web site that says it is this computer.
+    if req.headers().get(header::HOST).is_none_or(|h| h.as_bytes() != mine.as_bytes()) {
+        return no("only for this computer".into());
+    }
+    let asked = req.uri().path_and_query().map_or("", |p| p.as_str()).trim_start_matches("/_cr8/to/").to_owned();
+    let at = asked.find(['/', '?']).unwrap_or(asked.len());
+    let (port, path) = (asked[..at].parse().unwrap_or(0), if asked[at..].starts_with('/') { asked[at..].to_owned() } else { format!("/{}", &asked[at..]) });
+    if !neighbours(door.port).await.contains(&port) {
+        return no(format!("no service of this project is at port {port}"));
+    }
+    let mut req = req.map(stream);
+    let Ok(uri) = path.parse() else { return no("not an address".into()) };
+    *req.uri_mut() = uri;
+    swap(req.headers_mut(), &[header::ORIGIN, header::REFERER], mine, its);
+    let service = format!("localhost:{port}");
+    req.headers_mut().insert(header::HOST, service.parse().unwrap());
+    match async { forward(Door { seen: port, port, detour: false }.dial().await?, req).await }.await {
+        Ok(mut r) => {
+            if let Some(to) = r.headers().get(header::LOCATION).and_then(|l| l.to_str().ok()).and_then(|l| follow(l, &service, mine, port).parse().ok()) {
+                r.headers_mut().insert(header::LOCATION, to);
+            }
+            r
+        }
+        Err(e) => no(format!("port {port} does not answer: {e}")),
+    }
+}
+
+/// Where a service sends the page next: if that is the service itself, also through here.
+fn follow(to: &str, service: &str, mine: &str, port: u16) -> String {
+    let path = to.strip_prefix("http://").and_then(|t| t.strip_prefix(service)).unwrap_or(to);
+    if path.starts_with('/') && !path.starts_with("//") { format!("http://{mine}/_cr8/to/{port}{path}") } else { to.to_owned() }
 }
 
 /// Whoever had it before may just be leaving.
@@ -241,24 +322,40 @@ fn swap(headers: &mut HeaderMap, names: &[header::HeaderName], from: &str, to: &
     }
 }
 
-/// A body with something added at its end.
-struct Longer(Body, Option<Bytes>);
+/// A body with a line added: at its end, or early, so that it comes before all scripts.
+struct Longer {
+    body: Body,
+    line: Option<Bytes>,
+    early: bool,
+}
 
 impl hyper::body::Body for Longer {
     type Data = Bytes;
     type Error = crate::Error;
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, crate::Error>>> {
-        match Pin::new(&mut self.0).poll_frame(cx) {
-            Poll::Ready(None) => Poll::Ready(self.1.take().map(|b| Ok(Frame::data(b)))),
+        match Pin::new(&mut self.body).poll_frame(cx) {
+            Poll::Ready(None) => Poll::Ready(self.line.take().map(|b| Ok(Frame::data(b)))),
+            Poll::Ready(Some(Ok(f))) if self.early && self.line.is_some() && f.is_data() => {
+                let data = f.into_data().unwrap_or_default();
+                let Some(at) = after_head(&data) else { return Poll::Ready(Some(Ok(Frame::data(data)))) };
+                let line = self.line.take().unwrap();
+                Poll::Ready(Some(Ok(Frame::data([&data[..at], &line, &data[at..]].concat().into()))))
+            }
             p => p,
         }
     }
     fn is_end_stream(&self) -> bool {
-        self.1.is_none() && self.0.is_end_stream()
+        self.line.is_none() && self.body.is_end_stream()
     }
     fn size_hint(&self) -> SizeHint {
         SizeHint::default()
     }
+}
+
+/// Right behind `<head>`.
+fn after_head(html: &[u8]) -> Option<usize> {
+    let at = html.windows(6).position(|w| w[..5].eq_ignore_ascii_case(b"<head") && (w[5] == b'>' || w[5].is_ascii_whitespace()))?;
+    Some(at + html[at..].iter().position(|c| *c == b'>')? + 1)
 }
 
 #[cfg(test)]
@@ -269,6 +366,15 @@ mod tests {
     fn port_texts() {
         assert_eq!((ports("3000").unwrap(), ports("8000:3000").unwrap(), ports("60000").unwrap()), ((None, 3000), (Some(8000), 3000), (None, 60000)));
         assert!(ports("web").is_err() && ports("0").is_err() && ports("1:2:3").is_err());
+    }
+
+    #[test]
+    fn other_services_through_the_page() {
+        assert_eq!(after_head(b"<!doctype html><HEAD lang=en><title>"), Some(29));
+        assert_eq!((after_head(b"<header>hi</header>"), after_head(b"<head")), (None, None));
+        let to = |l| follow(l, "localhost:8000", "localhost:3000", 8000);
+        assert_eq!((to("/a/?b=1"), to("http://localhost:8000/a")), ("http://localhost:3000/_cr8/to/8000/a/?b=1".into(), "http://localhost:3000/_cr8/to/8000/a".into()));
+        assert_eq!((to("https://example.com/"), to("//example.com/")), ("https://example.com/".into(), "//example.com/".into()));
     }
 
     #[test]
