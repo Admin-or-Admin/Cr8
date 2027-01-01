@@ -29,6 +29,8 @@ Build, run and manage containers from one small program, in a native window or i
   <a href="#contributing">Contributing</a>
 </p>
 
+<p align="center"><a href="https://admin-or-admin.github.io/Cr8/demo.mp4"><img src="docs/shots/demo-play.jpg" alt="Watch the demo: 48 seconds" width="820"></a></p>
+
 <picture>
   <source srcset="docs/shots/dark.png" media="(prefers-color-scheme: dark)">
   <img src="docs/shots/containers.png" alt="The Cr8 window: containers with their state, ports, processor and memory use, and the log of the selected one">
