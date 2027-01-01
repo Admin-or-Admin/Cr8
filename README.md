@@ -34,6 +34,10 @@ Build, run and manage containers from one small program, in a native window or i
   <img src="docs/shots/containers.png" alt="The Cr8 window: containers with their state, ports, processor and memory use, and the log of the selected one">
 </picture>
 
+> [!IMPORTANT]
+> **Cr8 is in beta.** It runs real projects, but it is young, and you will find rough edges. Do not keep the only copy of important data in it yet.
+> [Tell us what breaks](https://github.com/Admin-or-Admin/Cr8/issues/new/choose), or ask in the [discussions](https://github.com/Admin-or-Admin/Cr8/discussions).
+
 Nothing in Cr8 comes from Docker: not the engine, not containerd or runc, and also not the command line or Compose. Your images, Dockerfiles and compose
 files work, and so do the commands you know, with a few [limits](#command-line-limits). There is no account and no paid plan, for people and companies alike.
 
