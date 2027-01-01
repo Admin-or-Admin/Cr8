@@ -1,6 +1,6 @@
 //! Our own engine, which lives in a small Linux machine because macOS has no containers of its own.
 //! Or an engine that already runs does the work, when the user chose that.
-use crate::{Config, Res, http::*, machine::{self, Machine}, platform, service::Engine, settings, volumes};
+use crate::{Config, Res, http::*, machine::{self, Machine}, platform, service::{Engine, path_parts}, settings, volumes};
 use http_body_util::{BodyExt, Limited};
 use hyper::{Method, Request, Response, StatusCode, Uri, body::Incoming, header};
 use serde_json::{Value, json};
@@ -68,8 +68,10 @@ impl Engine {
         own.machine = None;
         let m = Machine::start(&own.cfg).await?;
         let disk = Some(own.cfg.data_root.join(machine::DISK));
-        if own.cfg.made_at != disk {
-            own.cfg.made_at = disk;
+        // From the next start on, folders whose containers are gone are not shared any more.
+        let shared = m.used_folders(&machine::folders(&own.cfg)).await.map(Some).unwrap_or_else(|_| own.cfg.shared.clone());
+        if own.cfg.made_at != disk || own.cfg.shared != shared {
+            (own.cfg.made_at, own.cfg.shared) = (disk, shared);
             settings::save(&own.cfg)?;
         }
         own.machine = Some(m.clone());
@@ -161,27 +163,61 @@ impl Engine {
         .await?
     }
 
+    /// Lets the machine see what a container needs, now and when it starts the next time.
+    async fn share(&self, m: &Machine, wanted: Vec<String>) -> Res<()> {
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        m.share(&wanted).await?;
+        let mut own = self.state.own.lock().await;
+        let old = own.cfg.shared.clone().unwrap_or_default();
+        let all = machine::outermost(old.iter().cloned().chain(wanted).collect());
+        if all != old {
+            own.cfg.shared = Some(all);
+            settings::save(&own.cfg)?;
+        }
+        Ok(())
+    }
+
     /// What our own machine needs to know or do around a request. The rest passes through unchanged.
     pub async fn pass_machine(&self, m: Arc<Machine>, req: Request<Incoming>, path: &str) -> Res<Response<Body>> {
         let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && !p.starts_with("v1.")).collect();
         let method = req.method().clone();
-        let starts = method == Method::POST && matches!(parts[..], ["containers", _, "start" | "restart"] | ["_cr8", "containers", _, "edit"] | ["_cr8", "snapshots", _, _, "restore"]);
+        let starts = method == Method::POST && matches!(parts[..], ["containers", _, "start" | "restart"] | ["_cr8", "containers", _, "edit"] | ["_cr8", "snapshots", _, _, "restore"] | ["_cr8", "upgrades", ..] | ["_cr8", "networks", "move"]);
         let deletes = method == Method::DELETE || parts.last() == Some(&"prune") || path == "/_cr8/junk" && method == Method::POST;
-        if let (true, ["containers", id, _]) = (starts, &parts[..])
-            && let Err(e) = m.ports_free(id).await
-        {
-            // As when a start fails: one that was made with --rm does not stay.
-            if m.call(Method::GET, &format!("/containers/{id}/json")).await.is_ok_and(|c| c["HostConfig"]["AutoRemove"] == true && c["State"]["Status"] == "created") {
-                let _ = m.call(Method::DELETE, &format!("/containers/{id}")).await;
+        if let (true, ["containers", id, _]) = (starts, &parts[..]) {
+            let c = m.call(Method::GET, &format!("/containers/{id}/json")).await?;
+            let ready = async {
+                m.ports_free(&c).await?;
+                self.share(&m, machine::bound(&c, &machine::folders(&self.settings().await))).await
+            };
+            if let Err(e) = ready.await {
+                // As when a start fails: one that was made with --rm does not stay.
+                if c["HostConfig"]["AutoRemove"] == true && c["State"]["Status"] == "created" {
+                    let _ = m.call(Method::DELETE, &format!("/containers/{id}")).await;
+                }
+                return Err(e);
             }
-            return Err(e);
+        }
+        if starts {
+            m.room();
         }
         let (mut head, body) = req.into_parts();
-        let body = if method == Method::POST && parts == ["containers", "create"] {
+        let edits = matches!(parts[..], ["_cr8", "containers", _, "edit"]);
+        let body = if method == Method::POST && (edits || parts == ["containers", "create"]) {
             let raw = Limited::new(body, 16 << 20).collect().await?.to_bytes();
             let raw = match serde_json::from_slice::<Value>(&raw) {
                 Ok(mut v) => {
-                    machine::translate(&mut v, &machine::folders(&self.settings().await))?;
+                    let allowed = machine::folders(&self.settings().await);
+                    let needs = if edits {
+                        let mut new = json!({ "HostConfig": { "Binds": v["Binds"].take() } });
+                        let needs = machine::translate(&mut new, &allowed)?;
+                        v["Binds"] = new["HostConfig"]["Binds"].take();
+                        needs
+                    } else {
+                        machine::translate(&mut v, &allowed)?
+                    };
+                    self.share(&m, needs).await?;
                     v.to_string().into()
                 }
                 Err(_) => raw,
@@ -223,6 +259,7 @@ impl Engine {
         }
         // The service in the machine knows the rest as well, and is next to the data.
         match self.machine().await {
+            Ok(Some(m)) if path.starts_with("/_cr8/devices") => Ok(crate::serial::handle(self, m, req, &path).await.unwrap_or_else(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))),
             Ok(Some(m)) => Ok(self.pass_machine(m, req, &path).await.unwrap_or_else(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))),
             Ok(None) => Err(req.into()),
             Err(e) => Ok(fail(StatusCode::BAD_GATEWAY, e)),
@@ -239,6 +276,19 @@ impl Engine {
         let name = query(uri, "name");
         self.local_volume(&name, false).await?;
         Ok(Response::new(volumes::export_volume(self, &name).await?))
+    }
+
+    pub async fn volume_files(self: &Arc<Self>, uri: &Uri) -> Res<Value> {
+        let name = query(uri, "name");
+        self.local_volume(&name, false).await?;
+        volumes::list_files(self, &name, &path_parts(&query(uri, "path"))?).await
+    }
+
+    pub async fn volume_file(self: &Arc<Self>, uri: &Uri) -> Res<Response<Body>> {
+        let name = query(uri, "name");
+        self.local_volume(&name, false).await?;
+        let most = query(uri, "limit").parse().unwrap_or(u64::MAX);
+        Ok(Response::new(volumes::read_file(self, &name, &path_parts(&query(uri, "path"))?, most).await?))
     }
 
     pub async fn volume_import(self: &Arc<Self>, req: Request<Incoming>) -> Res<()> {

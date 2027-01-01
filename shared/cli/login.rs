@@ -1,4 +1,5 @@
-//! Signing in to registries. On a Mac passwords go to the Keychain; elsewhere to a file only this user can read.
+//! Signing in to registries. Passwords go to where the system keeps them: the Keychain on a Mac, the keyring on Linux, and on Windows
+//! a file that only this user's account can decrypt. A Linux without a keyring, as on most servers, has a file only this user can read.
 //! Logins that Docker saved in its own file still count, but no program of Docker's is asked for them.
 use super::{args, terminal::{self, Terminal}, *};
 use crate::{Res, http::*};
@@ -61,21 +62,102 @@ pub fn ask(program: &str, args: &[&str], input: &str) -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
+/// Hands a password to the system. Returns it when the system has no place for it, so that the caller has to keep it.
+pub fn keep(host: &str, user: &str, password: &str) -> Res<Option<String>> {
+    match keep_secret(host, user, password) {
+        Ok(()) => Ok(None),
+        Err(e) if cfg!(target_os = "linux") => {
+            eprintln!("{e}. It is saved in the folder {} instead, not encrypted, in a file that only you can read.", file()?.parent().unwrap().display());
+            Ok(Some(password.to_owned()))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The keyring of the desktop. The program for it comes with libsecret.
+#[cfg(target_os = "linux")]
+fn keyring(what: &str, host: &str, user: &str, input: &str) -> Option<String> {
+    let label = format!("--label=Cr8 {host}");
+    let args = [what].into_iter().chain((what == "store").then_some(label.as_str())).chain(["service", "cr8", "host", host, "user", user]);
+    ask("secret-tool", &args.collect::<Vec<_>>(), input)
+}
+
+#[cfg(target_os = "linux")]
+fn keep_secret(host: &str, user: &str, password: &str) -> Res<()> {
+    keyring("store", host, user, password);
+    if secret(host, user).as_deref() == Some(password) { Ok(()) } else { Err("there is no keyring to keep the password in (Cr8 uses secret-tool for that)".into()) }
+}
+
+#[cfg(target_os = "linux")]
+pub fn secret(host: &str, user: &str) -> Option<String> {
+    keyring("lookup", host, user, "").filter(|p| !p.is_empty())
+}
+
+#[cfg(target_os = "linux")]
+pub fn forget_secret(host: &str, user: &str) {
+    keyring("clear", host, user, "");
+}
+
+/// Encrypted by Windows with a key of this user's account.
+#[cfg(windows)]
+fn secrets() -> Res<(PathBuf, Value)> {
+    let f = file()?.with_file_name("secrets.json");
+    let v = read(&f);
+    Ok((f, if v.is_object() { v } else { json!({}) }))
+}
+
+#[cfg(windows)]
+fn keep_secret(host: &str, user: &str, password: &str) -> Res<()> {
+    let (f, mut all) = secrets()?;
+    all[format!("{host} {user}")] = json!(base64_encode(&crate::platform::encrypt(password.as_bytes())?));
+    save(&f, &all)
+}
+
+#[cfg(windows)]
+pub fn secret(host: &str, user: &str) -> Option<String> {
+    let saved = base64_decode(secrets().ok()?.1[format!("{host} {user}")].as_str()?).ok()?;
+    String::from_utf8(crate::platform::decrypt(&saved).ok()?).ok()
+}
+
+#[cfg(windows)]
+pub fn forget_secret(host: &str, user: &str) {
+    if let Ok((f, mut all)) = secrets()
+        && all.as_object_mut().is_some_and(|o| o.remove(&format!("{host} {user}")).is_some())
+    {
+        let _ = save(&f, &all);
+    }
+}
+
+#[cfg(target_os = "macos")]
 const KEYCHAIN: &str = "/usr/bin/security";
 
 /// The password is not on the command line, where every program could read it.
-pub fn keep_secret(host: &str, user: &str, password: &str) -> Res<()> {
+#[cfg(target_os = "macos")]
+fn keep_secret(host: &str, user: &str, password: &str) -> Res<()> {
     let quoted = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
     let hex: String = base64_encode(password.as_bytes()).bytes().map(|b| format!("{b:02x}")).collect();
     ask(KEYCHAIN, &["-i"], &format!("add-generic-password -U -s {} -a {} -X {hex}\n", quoted(&format!("Cr8 {host}")), quoted(user))).ok_or("the Keychain did not take the password")?;
     if secret(host, user).as_deref() == Some(password) { Ok(()) } else { Err("the Keychain did not take the password".into()) }
 }
 
+#[cfg(target_os = "macos")]
 pub fn secret(host: &str, user: &str) -> Option<String> {
     let saved = ask(KEYCHAIN, &["find-generic-password", "-s", &format!("Cr8 {host}"), "-a", user, "-w"], "")?;
     String::from_utf8(base64_decode(&saved).ok()?).ok()
 }
 
+/// Moves a password that an earlier version saved as plain text to the system, if it can keep it.
+pub fn move_secret(path: &std::path::Path, mut all: Value, place: &[&str], host: &str, user: &str) {
+    let Some((name, up)) = place.split_last() else { return };
+    let Some(entry) = up.iter().try_fold(&mut all, |v, k| v.get_mut(*k)).and_then(Value::as_object_mut) else { return };
+    let Some(password) = entry.get(*name).and_then(Value::as_str) else { return };
+    if keep_secret(host, user, password).is_ok() {
+        entry.remove(*name);
+        let _ = save(path, &all);
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub fn forget_secret(host: &str, user: &str) {
     ask(KEYCHAIN, &["delete-generic-password", "-s", &format!("Cr8 {host}"), "-a", user], "");
 }
@@ -90,7 +172,10 @@ async fn find(host: &str) -> Option<Value> {
         let own = read(&f);
         if let Some(user) = own[host]["username"].as_str() {
             let password = match own[host]["password"].as_str() {
-                Some(p) => p.to_owned(),
+                Some(p) => {
+                    move_secret(&f, own.clone(), &[host, "password"], host, user);
+                    p.to_owned()
+                }
                 None => secret(host, user)?,
             };
             return Some(login_of(host, user, &password));
@@ -172,11 +257,9 @@ pub async fn login(args: &[String]) -> Res<u8> {
     if !own.is_object() {
         own = json!({});
     }
-    own[&host] = if cfg!(target_os = "macos") {
-        keep_secret(&host, &user, &password)?;
-        json!({ "username": user })
-    } else {
-        json!({ "username": user, "password": password })
+    own[&host] = match keep(&host, &user, &password)? {
+        None => json!({ "username": user }),
+        Some(password) => json!({ "username": user, "password": password }),
     };
     save(&file()?, &own)?;
     terminal::say("Login Succeeded");
@@ -191,7 +274,7 @@ pub async fn logout(args: &[String]) -> Res<u8> {
     let Some(gone) = own.as_object_mut().and_then(|o| o.remove(&host)) else {
         return Err(format!("you are not signed in at {host} with cr8").into());
     };
-    if cfg!(target_os = "macos") {
+    if gone["password"].is_null() {
         forget_secret(&host, &text(&gone["username"]));
     }
     save(&file()?, &own)?;

@@ -104,6 +104,12 @@ pub async fn before(engine: &Arc<Engine>, req: Request<Incoming>) -> Result<Resp
     engine.before(req).await
 }
 
+/// The machine makes the connection, because its networks are not the Mac's.
+pub async fn reach(engine: &Arc<Engine>, ip: &str, port: u16) -> Res<Box<dyn crate::http::Io>> {
+    let m = engine.machine().await?.ok_or("Cr8 only reaches the published ports of another engine")?;
+    Ok(Box::new(crate::lines::reach(&m, ip, port).await?))
+}
+
 /// Containers can take a while to stop. Whoever comes now should start a new service, not wait for this one to vanish.
 pub fn closing() {
     let _ = std::fs::remove_file(sock());

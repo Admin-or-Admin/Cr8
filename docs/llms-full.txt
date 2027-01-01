@@ -1,0 +1,28 @@
+---
+layout: null
+---
+# Cr8
+
+{{ '/' | absolute_url }}
+
+Cr8 is a free, open-source container engine, command line and desktop app for Linux, Windows and macOS. The source code is available under Apache 2.0 at {{ site.repo }}.
+
+{% for item in site.nav %}
+{%- assign doc = site.pages | where: 'url', item.url | first %}
+{%- capture source %}{% include_relative {{ doc.path }} %}{% endcapture %}
+{%- assign prefix = source | strip | slice: 0, 3 %}
+{%- if prefix == '---' %}{% assign source = source | split: '---' | shift | shift | join: '---' %}{% endif %}
+{%- assign text = source | remove: '* toc' | remove: '{:toc}' | remove: '{:.button}' %}
+{%- assign anchor = item.url | absolute_url | prepend: '](' | append: '#' %}
+# {{ item.name }}
+
+Source: {{ item.url | absolute_url }}
+
+{{ doc.lead }}
+
+{% if item.name == 'FAQ' %}{{ text | replace: '<summary>', '## ' | replace: '</summary>', '
+' | replace: '</details>', '
+' | strip_html | strip }}
+{% else %}{{ text | replace: '](#', anchor | strip }}
+{% endif %}
+{% endfor %}

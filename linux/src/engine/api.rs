@@ -260,7 +260,7 @@ impl Native {
                 let mut out = vec![];
                 let images = self.images.lock().unwrap().clone();
                 for i in images {
-                    let used = self.list().iter().any(|c| c.meta.lock().unwrap().image_id == i.id);
+                    let used = self.list().iter().any(|c| c.meta.lock().unwrap().needs(&i.id));
                     if !used && (everything || i.tags.is_empty()) && created_at(&i) * 1_000_000_000 < until && f.labels(&i.config["config"]["Labels"]) {
                         out.extend(self.remove_image(&i.id, true).await.unwrap_or_default());
                     }
@@ -271,10 +271,31 @@ impl Native {
             ("GET", ["images", name @ .., "get"]) => self.save_archive(vec![name.join("/")]),
             ("POST", ["images", "load"]) => self.load(req).await,
             ("POST", ["images", name @ .., "push"]) => self.push(&name.join("/"), &q("tag"), login_in(&req)?),
+            ("GET", ["_cr8", "traffic"]) => {
+                let n = self.clone();
+                Ok(reply(&json!(blocking(move || n.traffic()).await?)))
+            }
+            ("GET", ["_cr8", "devices"]) => {
+                let n = self.clone();
+                Ok(reply(&blocking(move || Ok(n.show_devices())).await?))
+            }
+            ("POST", ["_cr8", "devices"]) => Ok(created(&self.add_device(&q("id"), &q("name"), &q("title"))?)),
+            ("DELETE", ["_cr8", "devices", name]) => self.remove_device(name).await.map(|()| reply(&json!("ok"))),
+            ("POST", ["_cr8", "devices", name, "connect"]) => self.connect_device(name, &q("container"), true).await.map(|()| reply(&json!("ok"))),
+            ("POST", ["_cr8", "devices", name, "disconnect"]) => self.connect_device(name, &q("container"), false).await.map(|()| reply(&json!("ok"))),
+            ("GET", ["_cr8", "upgrades"]) => Ok(reply(&self.upgrades())),
+            ("POST", ["_cr8", "upgrades", id]) => Ok(reply(&self.upgrade(&self.find(id)?).await?)),
+            ("POST", ["_cr8", "upgrades", id, "undo"]) => self.downgrade(&self.find(id)?, q("data") != "0").await.map(|()| reply(&json!("ok"))),
+            ("DELETE", ["_cr8", "upgrades", id]) => self.forget_before(&self.find(id)?).await.map(|()| reply(&json!("ok"))),
             ("GET", ["_cr8", "snapshots"]) => Ok(reply(&json!(self.snapshots()))),
             ("POST", ["_cr8", "snapshots"]) => Ok(created(&self.save_snapshot(&q("volume"), &q("name")).await?)),
             ("POST", ["_cr8", "snapshots", volume, "rename"]) => self.move_snapshots(volume, &q("to")).await.map(|()| reply(&json!("ok"))),
             ("POST", ["_cr8", "snapshots", volume, id, "restore"]) => Ok(reply(&self.restore_snapshot(volume, id).await?)),
+            ("GET", ["_cr8", "snapshots", volume, id, "archive"]) => Ok(streaming("application/gzip", self.pack_snapshot(volume, id)?)),
+            ("POST", ["_cr8", "snapshots", volume, "archive"]) => {
+                let name = q("name");
+                Ok(created(&self.unpack_snapshot(volume, &name, req).await?))
+            }
             ("DELETE", ["_cr8", "snapshots", volume, id]) => self.remove_snapshot(volume, id).await.map(|()| reply(&json!("ok"))),
             ("POST", ["_cr8", "build-gift"]) => {
                 let gift = serde_json::from_value(json_in(req).await?)?;
@@ -288,6 +309,11 @@ impl Native {
                 Ok(reply(&self.cache_prune(f.until()?).await?))
             }
             ("POST", ["commit"]) => Ok(created(&self.commit(req).await?)),
+            ("GET", ["distribution", name @ .., "json"]) => {
+                let (name, login) = (Ref::parse(&name.join("/"))?, login_in(&req)?);
+                let digest = blocking(move || Registry::new(&name, login).manifest(&name.tag)).await?.1;
+                Ok(reply(&json!({ "Descriptor": { "digest": digest } })))
+            }
             ("GET", ["images", name @ .., "json"]) => {
                 let i = self.image(&name.join("/"))?;
                 Ok(reply(&image_details(&i)))
@@ -405,6 +431,7 @@ impl Native {
         }
         match (req.method().as_str(), rest) {
             ("POST", ["start"]) => self.start(&c).await.and_then(|()| done()),
+            ("DELETE", ["logs"]) => blocking(move || c.log.clear()).await.map_err(Into::into).and_then(|()| done()),
             ("POST", ["stop"]) => {
                 let t = seconds(&q("t"), &c);
                 self.stop(&c, t).await.and_then(|()| done())
@@ -439,7 +466,8 @@ impl Native {
             ("POST", ["rename"]) => {
                 let (name, old) = (q("name").trim_start_matches('/').to_owned(), c.meta().name);
                 self.check_name(&name)?;
-                c.change(|m| m.name = name);
+                c.change(|m| m.name = name.clone());
+                self.rename_in_devices(&old, &name);
                 self.container_event(&c, "rename", json!({ "oldName": old }));
                 done()
             }
@@ -694,7 +722,7 @@ impl Native {
     fn image_summary(&self, i: &Image, shared: bool) -> Value {
         let others: HashSet<String> = if shared { self.images.lock().unwrap().iter().filter(|o| o.id != i.id).flat_map(|o| o.layers.clone()).collect() } else { HashSet::new() };
         let common: i64 = if shared { i.layers.iter().filter(|l| others.contains(*l)).map(|l| self.layer_size(l) as i64).sum() } else { -1 };
-        let users = if shared { self.list().iter().filter(|c| c.meta.lock().unwrap().image_id == i.id).count() as i64 } else { -1 };
+        let users = if shared { self.list().iter().filter(|c| c.meta.lock().unwrap().needs(&i.id)).count() as i64 } else { -1 };
         json!({ "Id": i.id, "ParentId": "", "RepoTags": i.tags, "RepoDigests": i.digests, "Created": created_at(i), "Size": i.size, "VirtualSize": i.size, "SharedSize": common, "Containers": users, "Labels": i.config["config"]["Labels"], "LastUsed": i.used / 1_000_000_000 })
     }
 

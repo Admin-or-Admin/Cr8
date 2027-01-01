@@ -234,6 +234,9 @@ pub async fn end(project: &str) {
 
 /// Only one program at a time may replace a project's containers, or both would try to make the same ones.
 pub async fn alone(project: &str) -> Res<File> {
+    if cfg!(test) {
+        return Err("unit tests leave the home folder alone".into());
+    }
     let f = File::options().create(true).truncate(false).write(true).open(folder()?.join(format!("{project}.busy")))?;
     loop {
         match f.try_lock() {

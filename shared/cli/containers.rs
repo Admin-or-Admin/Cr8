@@ -1,6 +1,6 @@
 //! Commands about containers.
 use super::{args::{self, Args, Spec}, build, format, images, terminal::{self, say, show}, *};
-use crate::{Res, http::*, platform};
+use crate::{Res, http::*};
 use hyper::{Method, header};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
@@ -58,7 +58,7 @@ fn address(ip: &str) -> String {
 
 // ---- what `run` and `create` take ----
 
-const RUN: Spec = &[
+pub const RUN: Spec = &[
     "d,detach", "i,interactive", "t,tty", ",rm", ",init", ",privileged", ",read-only", "P,publish-all", "q,quiet", ",no-healthcheck", ",oom-kill-disable", ",sig-proxy",
     "a,attach=", "e,env=", ",env-file=", "p,publish=", ",expose=", "v,volume=", ",mount=", ",volumes-from=", "w,workdir=", "u,user=", "l,label=", ",label-file=", "h,hostname=", ",domainname=", ",name=",
     ",network=", ",net=network", ",network-alias=", ",net-alias=network-alias", ",ip=", ",ip6=", ",mac-address=", ",link=", ",dns=", ",dns-option=", ",dns-search=", ",add-host=", ",entrypoint=", ",restart=", ",platform=", ",pull=",
@@ -68,11 +68,11 @@ const RUN: Spec = &[
 ];
 
 #[derive(Debug)]
-struct Run {
-    body: Value,
-    name: String,
-    platform: String,
-    pull: String,
+pub struct Run {
+    pub body: Value,
+    pub name: String,
+    pub platform: String,
+    pub pull: String,
     detach: bool,
     quiet: bool,
     file: Option<String>,
@@ -235,7 +235,7 @@ pub fn push(list: &mut Value, v: Value) {
 }
 
 impl Run {
-    fn read(command: &str, args: &[String]) -> Res<Run> {
+    pub fn read(command: &str, args: &[String]) -> Res<Run> {
         let a = args::read(command, args, RUN, false)?;
         let (image, rest) = a.rest.split_first().ok_or_else(|| format!("which image? For example: cr8 {command} nginx"))?;
         let (detach, stdin, tty) = (a.on("detach") || command == "create", a.on("interactive"), a.on("tty"));
@@ -330,8 +330,10 @@ impl Run {
             push(&mut h["SecurityOpt"], json!(security(&s)?));
         }
         if let Some(g) = a.get("gpus") {
-            let count = if g == "all" { json!(-1) } else { json!(g.trim_start_matches("count=").parse::<i64>().map_err(|_| format!("--gpus is all or a number, not {g:?}"))?) };
-            h["DeviceRequests"] = json!([{ "Driver": "", "Count": count, "Capabilities": [["gpu"]] }]);
+            // As Docker has it: all, a number, or "device=0,1" for certain ones.
+            let ids: Vec<&str> = g.trim_matches('"').strip_prefix("device=").map(|d| d.split(',').collect()).unwrap_or_default();
+            let count = if !ids.is_empty() { json!(0) } else if g == "all" { json!(-1) } else { json!(g.trim_start_matches("count=").parse::<i64>().map_err(|_| format!("--gpus is all or a number, not {g:?}"))?) };
+            h["DeviceRequests"] = json!([{ "Driver": "", "Count": count, "DeviceIDs": ids, "Capabilities": [["gpu"]] }]);
         }
         if !a.all("sysctl").is_empty() {
             h["Sysctls"] = pairs(&a.all("sysctl"));
@@ -460,6 +462,17 @@ fn complain(e: &crate::Error) -> u8 {
 }
 
 pub async fn create(args: &[String]) -> Res<u8> {
+    // For the window: every option with what it does, and one request made from its fields, which come as JSON.
+    // They come through standard input, because every program can see what is on a command line.
+    let answer = match args {
+        [a] if a == "--options" => Some(options::list()),
+        [a] if a == "--print" => Some(options::combine(&serde_json::from_reader(std::io::stdin())?)?),
+        _ => None,
+    };
+    if let Some(v) = answer {
+        say(&v.to_string());
+        return Ok(0);
+    }
     let r = Run::read("create", args)?;
     let id = make(&r.body, &r.name, &r.platform, &r.pull, r.quiet).await?;
     write_id(&r, &id)?;
@@ -620,7 +633,7 @@ pub type Raw = TokioIo<hyper::upgrade::Upgraded>;
 
 /// A request whose connection then carries input and output.
 pub async fn raw(path: &str, body: Value) -> Res<Raw> {
-    let io = platform::dial(&crate::sock()).await.map_err(|e| format!("Cr8 is not running. Run: cr8 doctor ({e})"))?;
+    let io = connect().await.map_err(|e| format!("Cr8 is not running. Run: cr8 doctor ({e})"))?;
     let mut req = request(Method::POST, path, if body.is_null() { empty() } else { full(body.to_string()) })?;
     req.headers_mut().insert(header::CONNECTION, "Upgrade".parse()?);
     req.headers_mut().insert(header::UPGRADE, "tcp".parse()?);
@@ -844,10 +857,24 @@ pub fn moment(s: &str) -> Res<String> {
 }
 
 pub async fn logs(args: &[String]) -> Res<u8> {
-    let a = args::read("logs", args, &["f,follow", "t,timestamps", "n,tail=", ",since=", ",until=", ",details"], true)?;
+    let a = args::read("logs", args, &["f,follow", "t,timestamps", "n,tail=", ",since=", ",until=", ",details", ",clear"], true)?;
     let [id] = &a.rest[..] else { return Err("which container?".into()) };
+    if a.on("clear") {
+        return clear_logs(id).await.map(|()| 0);
+    }
     let query = format!("follow={}&timestamps={}&tail={}&since={}&until={}", a.on("follow") as u8, a.on("timestamps") as u8, enc(a.get("tail").unwrap_or("all")), moment(&a.text("since"))?, moment(&a.text("until"))?);
     read_logs(id, &query, show).await.map(|()| 0)
+}
+
+/// The end of what a container wrote, to show with a problem.
+pub async fn last_lines(id: &str, lines: usize) -> String {
+    let mut all = vec![];
+    let _ = read_logs(id, &format!("tail={lines}"), |_, data| all.extend_from_slice(data)).await;
+    String::from_utf8_lossy(&all).into_owned()
+}
+
+pub async fn clear_logs(id: &str) -> Res<()> {
+    call(Method::DELETE, &format!("/containers/{}/logs", enc(id)), empty()).await.map(drop)
 }
 
 /// Passes a container's output on, piece by piece.
@@ -951,7 +978,7 @@ pub async fn cp(args: &[String]) -> Res<u8> {
 
 /// What is at a path in a container. None: nothing.
 async fn look(c: &str, path: &str) -> Res<Option<Value>> {
-    let io = platform::dial(&crate::sock()).await?;
+    let io = connect().await?;
     let res = send(io, request(Method::HEAD, &format!("/containers/{}/archive?path={}", enc(c), enc(path)), empty())?).await?;
     if res.status() == hyper::StatusCode::NOT_FOUND {
         // The container itself may be what is missing.

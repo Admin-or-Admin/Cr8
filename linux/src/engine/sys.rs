@@ -121,11 +121,39 @@ fn owner_map(a: u32, b: u32, known: &[(u64, u64)]) -> String {
     out
 }
 
+/// Shows a folder that the Mac just shared at the same place as on the Mac, on top of what was there before.
+pub fn place_share(tag: &str, path: &str) -> Res<()> {
+    let to = Path::new(path);
+    at(std::fs::create_dir_all(to), path)?;
+    mount(tag, to, "virtiofs", 0, "")
+}
+
+/// Takes it away again, unless something still uses it.
+pub fn remove_share(tag: &str) -> Res<()> {
+    let places = || -> Res<Vec<String>> {
+        let all = std::fs::read_to_string("/proc/self/mounts")?;
+        Ok(all.lines().filter_map(|l| l.strip_prefix(tag)?.strip_prefix(' ')?.split(' ').next()).map(|p| p.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")).collect())
+    };
+    for p in places()? {
+        let name = text(&p)?;
+        // SAFETY: the path is NUL-terminated and outlives the call.
+        at(ok(unsafe { libc::umount2(name.as_ptr(), libc::UMOUNT_NOFOLLOW) }), &p)?;
+    }
+    if places()?.is_empty() { Ok(()) } else { Err(format!("{tag} is still in use").into()) }
+}
+
 /// Puts a mount from `tree` at a path.
 pub fn place(tree: &OwnedFd, target: &Path) -> Res<()> {
     let (empty, t) = (c"", text(target)?);
     // SAFETY: both strings are NUL-terminated; 4 = MOVE_MOUNT_F_EMPTY_PATH, 0x10 = MOVE_MOUNT_T_SYMLINKS.
     at(ok(unsafe { libc::syscall(libc::SYS_move_mount, tree.as_raw_fd(), empty.as_ptr(), libc::AT_FDCWD, t.as_ptr(), 0x14) }), format_args!("mounting {}", target.display())).map(drop)
+}
+
+/// The same for a place that is open already.
+pub fn place_on(tree: &OwnedFd, spot: &OwnedFd, name: &Path) -> Res<()> {
+    let empty = c"";
+    // SAFETY: both strings are NUL-terminated; 4 = MOVE_MOUNT_F_EMPTY_PATH, 0x40 = MOVE_MOUNT_T_EMPTY_PATH.
+    at(ok(unsafe { libc::syscall(libc::SYS_move_mount, tree.as_raw_fd(), empty.as_ptr(), spot.as_raw_fd(), empty.as_ptr(), 0x44) }), format_args!("mounting {}", name.display())).map(drop)
 }
 
 /// A file that only exists in memory and that nobody can change any more.
@@ -218,8 +246,20 @@ pub fn send(to: RawFd, data: &[u8], file: Option<RawFd>) -> io::Result<()> {
     }
 }
 
-/// The next message, or an empty one when the other side is gone.
-pub fn receive(from: &OwnedFd) -> io::Result<(Vec<u8>, Option<OwnedFd>)> {
+/// The next message, or an empty one when the other side is gone. Waits only this long for it.
+pub fn receive(from: &OwnedFd, patience: std::time::Duration) -> io::Result<(Vec<u8>, Option<OwnedFd>)> {
+    let end = std::time::Instant::now() + patience;
+    loop {
+        let mut p = libc::pollfd { fd: from.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        // SAFETY: one live struct, as the number says.
+        match ok(unsafe { libc::poll(&mut p, 1, left.as_millis() as i32) }) {
+            Ok(0) => return Err(io::ErrorKind::TimedOut.into()),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+            Ok(_) => break,
+        }
+    }
     let (mut buf, mut extra) = (vec![0u8; 8192], [0u64; 4] as Extra);
     let mut io = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
     // SAFETY: as in send; a received descriptor is ours alone.

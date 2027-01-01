@@ -31,6 +31,9 @@ fn guid(id: &str) -> GUID {
 }
 
 fn network() -> Res<*mut c_void> {
+    // The first containers may start at the same time: only one of them creates it.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let mut net = null_mut();
     // SAFETY: the id is a constant and the out pointers are live locals, here and below.
     if call("", |e| unsafe { HcnOpenNetwork(&NETWORK, &mut net, e) }).is_ok() {
@@ -59,6 +62,33 @@ pub struct Address {
     pub prefix: u64,
 }
 
+/// A network card with an address.
+fn endpoint(net: *mut c_void, id: &GUID, policies: Vec<Value>) -> Res<Address> {
+    let mut end = null_mut();
+    let dns: Vec<String> = dns_servers();
+    let settings = wide(&json!({ "SchemaVersion": { "Major": 2, "Minor": 0 }, "HostComputeNetwork": super::layer::guid_text(&NETWORK), "Policies": policies, "Dns": { "ServerList": dns } }));
+    call("connecting the container to the network failed", |e| unsafe { HcnCreateEndpoint(net, id, settings.as_ptr(), &mut end, e) })?;
+    let (mut props, query) = (null_mut(), wide(&json!({ "SchemaVersion": { "Major": 2, "Minor": 0 } })));
+    let read = call("reading the container's address failed", |e| unsafe { HcnQueryEndpointProperties(end, query.as_ptr(), &mut props, e) });
+    // SAFETY: closed once.
+    unsafe { HcnCloseEndpoint(end) };
+    read?;
+    let v: Value = serde_json::from_str(&take_text(props))?;
+    let text = |v: &Value| v.as_str().unwrap_or("").to_owned();
+    Ok(Address { ip: text(&v["IpConfigurations"][0]["IpAddress"]), prefix: v["IpConfigurations"][0]["PrefixLength"].as_u64().unwrap_or(0), gateway: text(&v["Routes"][0]["NextHop"]), mac: text(&v["MacAddress"]).to_lowercase().replace('-', ":") })
+}
+
+/// The network card of the Linux machine: its id and address.
+pub fn machine_address() -> Res<(String, Address)> {
+    const CARD: GUID = GUID::from_u128(0xc8c8c8c8_3a51_4b8e_9d0c_6b1f0e7a4d22);
+    disconnect_guid(&CARD);
+    let net = network()?;
+    let address = endpoint(net, &CARD, vec![]);
+    // SAFETY: closed once.
+    unsafe { HcnCloseNetwork(net) };
+    Ok((super::layer::guid_text(&CARD), address?))
+}
+
 /// Connects a container. `ports` are (protocol, host address, host port, container port); host port 0 is not allowed here.
 /// Returns its address; the namespace id is the first 32 digits of the container id.
 pub fn connect(id: &str, ports: &[(String, String, u16, u16)]) -> Res<Address> {
@@ -76,16 +106,7 @@ pub fn connect(id: &str, ports: &[(String, String, u16, u16)]) -> Res<Address> {
         .collect();
     let id = guid(id);
     let result = (|| {
-        let mut end = null_mut();
-        let dns: Vec<String> = dns_servers();
-        let settings = wide(&json!({ "SchemaVersion": { "Major": 2, "Minor": 0 }, "HostComputeNetwork": super::layer::guid_text(&NETWORK), "Policies": policies, "Dns": { "ServerList": dns } }));
-        call("connecting the container to the network failed", |e| unsafe { HcnCreateEndpoint(net, &id, settings.as_ptr(), &mut end, e) })?;
-        let (mut props, query) = (null_mut(), wide(&json!({ "SchemaVersion": { "Major": 2, "Minor": 0 } })));
-        let read = call("reading the container's address failed", |e| unsafe { HcnQueryEndpointProperties(end, query.as_ptr(), &mut props, e) });
-        // SAFETY: closed once.
-        unsafe { HcnCloseEndpoint(end) };
-        read?;
-        let v: Value = serde_json::from_str(&take_text(props))?;
+        let address = endpoint(net, &id, policies)?;
         let mut space = null_mut();
         let settings = wide(&json!({ "SchemaVersion": { "Major": 2, "Minor": 0 } }));
         call("creating the container's network space failed", |e| unsafe { HcnCreateNamespace(&id, settings.as_ptr(), &mut space, e) })?;
@@ -94,8 +115,7 @@ pub fn connect(id: &str, ports: &[(String, String, u16, u16)]) -> Res<Address> {
         // SAFETY: closed once.
         unsafe { HcnCloseNamespace(space) };
         added?;
-        let text = |v: &Value| v.as_str().unwrap_or("").to_owned();
-        Ok(Address { ip: text(&v["IpConfigurations"][0]["IpAddress"]), prefix: v["IpConfigurations"][0]["PrefixLength"].as_u64().unwrap_or(0), gateway: text(&v["Routes"][0]["NextHop"]), mac: text(&v["MacAddress"]).to_lowercase().replace('-', ":") })
+        Ok(address)
     })();
     // SAFETY: closed once.
     unsafe { HcnCloseNetwork(net) };
@@ -126,7 +146,7 @@ pub fn remove_network() {
 }
 
 /// The DNS servers this computer uses, so containers follow the same rules, like a company's own names.
-fn dns_servers() -> Vec<String> {
+pub fn dns_servers() -> Vec<String> {
     let mut found = Vec::new();
     let interfaces = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE).open_subkey(r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces");
     if let Ok(all) = interfaces {

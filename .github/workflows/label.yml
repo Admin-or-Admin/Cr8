@@ -1,0 +1,27 @@
+# Labels a new issue by the template it follows. GitHub does that for its own form, but the Community page of Cr8 sends
+# issues in people's own name, and labels from someone who may not change this repository are left out.
+name: label
+on:
+  issues:
+    types: [opened]
+permissions:
+  issues: write
+jobs:
+  label:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      NUMBER: ${{ github.event.issue.number }}
+      BODY: ${{ github.event.issue.body }} # never put into the script itself: anyone can write it
+    steps:
+      - run: |
+          case "$BODY" in
+            *"### What happened, and what did you expect?"*) label=bug color=d73a4a about="Something isn't working" ;;
+            *"### What do you want to do, and what is in the way?"*) label=enhancement color=a2eeef about="New feature or request" ;;
+            *"### What do you want to tell us?"*) label=feedback color=f9a8d4 about="What someone thinks of Cr8" ;;
+            *"### What bothers you?"*) label=complaint color=fbca04 about="Something that bothers someone" ;;
+            *) exit 0 ;;
+          esac
+          gh label create "$label" --color "$color" --description "$about" 2>/dev/null || true
+          gh issue edit "$NUMBER" --add-label "$label"

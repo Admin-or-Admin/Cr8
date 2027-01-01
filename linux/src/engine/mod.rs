@@ -1,6 +1,7 @@
 //! Cr8's own Linux engine. No virtual machine and no Docker code: images come straight from the registry,
 //! and the Linux kernel itself isolates the processes.
 //! `api.rs` answers in the Docker Engine format, so docker, compose and the window all work with it.
+#![cfg_attr(test, allow(dead_code))] // unit tests do not use the real containers
 mod api;
 mod layer;
 #[path = "../../../shared/log.rs"]
@@ -11,23 +12,37 @@ mod registry;
 mod run;
 mod web;
 
+mod allow;
 mod build;
 mod child;
+pub mod devices;
 mod images;
 mod netlink;
 mod push;
 mod setup;
 mod snapshots;
 mod sys;
+mod upgrade;
+
+/// What only the system can do. Unit tests have a stand-in for it.
+#[cfg(not(test))]
+mod os {
+    pub use super::{layer::{create_writable, mount, remove_tree, unmount}, run::{Process, System}};
+}
+#[cfg(test)]
+#[path = "../../../shared/fake.rs"]
+mod os;
 
 pub use run::container_main;
+pub use sys::{place_share, remove_share};
 pub use web::fetch_main;
 
 use crate::{Res, platform};
 use hyper::{StatusCode, body::Bytes};
 use log::Log;
 use registry::{Ref, Registry, hex};
-use run::{Process, Spec, System};
+use os::{Process, System};
+use run::Spec;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -153,6 +168,8 @@ struct Meta {
     pid: u32,
     /// Its folders were changed, so new volumes get the image's files at the next start.
     fill: bool,
+    /// What it was before its image was updated.
+    before: Option<Box<upgrade::Before>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -249,6 +266,7 @@ pub struct Native {
     /// Set while the engine shuts down, so nothing is restarted.
     closing: AtomicBool,
     nets: net::Nets,
+    devices: devices::Devices,
     cache: build::Cache,
     /// One snapshot at a time.
     snapping: tokio::sync::Mutex<()>,
@@ -260,9 +278,12 @@ fn new_id() -> Res<String> {
 
 impl Native {
     pub fn open(root: PathBuf, temp: Option<PathBuf>) -> Res<Arc<Self>> {
+        if crate::guest::is_leaving() {
+            return Err("the engine is stopping".into());
+        }
         setup::prepare(&root)?;
         // Loading these first gives a readable error instead of a crash on the first call.
-        for d in ["layers", "containers", "volumes", "downloads", "snapshots"] {
+        for d in ["layers", "containers", "volumes", "downloads", "snapshots", "devices"] {
             std::fs::create_dir_all(root.join(d))?;
         }
         snapshots::tidy(&root);
@@ -299,7 +320,12 @@ impl Native {
             // Whatever a crash left behind is released before anything starts.
             layer::unmount(&dir.join("disk"));
             match read(dir.join("container.json")).and_then(|b| serde_json::from_slice::<Meta>(&b).ok()) {
-                Some(meta) => containers.push(Container::new(id, dir, meta)),
+                Some(mut meta) => {
+                    if let Err(e) = upgrade::mend(&dir, &mut meta) {
+                        eprintln!("an update of {} that was cut off: {e}", meta.name);
+                    }
+                    containers.push(Container::new(id, dir, meta));
+                }
                 None => {
                     let _ = layer::remove_tree(&dir.join("disk"));
                     let _ = std::fs::remove_dir_all(&dir);
@@ -308,10 +334,11 @@ impl Native {
         }
         containers.sort_by_key(|c| c.meta.lock().unwrap().created);
         let nets = net::Nets::open(&root)?;
-        let n = Arc::new(Native { nets, cache: build::Cache::open(&root), root, temp, containers: Mutex::new(containers), images: Mutex::new(images), execs: Default::default(), past: Default::default(), events: broadcast::channel(256).0, pulling: Default::default(), arriving: Default::default(), arrived: Default::default(), closing: AtomicBool::new(false), snapping: Default::default() });
+        let n = Arc::new(Native { nets, devices: devices::Devices::open(&root), cache: build::Cache::open(&root), root, temp, containers: Mutex::new(containers), images: Mutex::new(images), execs: Default::default(), past: Default::default(), events: broadcast::channel(256).0, pulling: Default::default(), arriving: Default::default(), arrived: Default::default(), closing: AtomicBool::new(false), snapping: Default::default() });
         if n.root.join("images.json").exists() {
             n.forget_strays();
         }
+        n.watch_devices();
         for c in n.list() {
             let was_running = c.running();
             if was_running {
@@ -347,6 +374,7 @@ impl Native {
             all.spawn(async move { n.halt(&c, 10).await });
         }
         while all.join_next().await.is_some() {}
+        self.close_devices();
         self.nets.clear();
     }
 
@@ -624,7 +652,7 @@ impl Native {
     /// Deletes layers that belong to nothing: from a download that was cut off, or a deletion that was.
     fn forget_strays(&self) {
         let mut used = self.layers_in_use();
-        used.extend(self.list().iter().flat_map(|c| c.meta().layers));
+        used.extend(self.list().iter().map(|c| c.meta()).flat_map(|m| m.before.map_or(vec![], |b| b.layers).into_iter().chain(m.layers)));
         for f in std::fs::read_dir(self.root.join("layers")).into_iter().flatten().flatten() {
             let (path, name) = (f.path(), f.file_name().to_string_lossy().into_owned());
             let chain = name.strip_suffix(".json").unwrap_or(&name);
@@ -648,7 +676,10 @@ impl Native {
             return Ok(vec![json!({ "Untagged": n })]);
         }
         let short = &image.id["sha256:".len()..][..12];
-        if let Some(c) = self.list().iter().find(|c| c.meta.lock().unwrap().image_id == image.id) {
+        if let Some(c) = self.list().iter().find(|c| c.meta.lock().unwrap().needs(&image.id)) {
+            if c.meta.lock().unwrap().image_id != image.id {
+                return Err(conflict(format!("{} was updated and can go back to this image. When the update is good: cr8 upgrade --done {0}", c.meta().name)));
+            }
             return Err(conflict(format!("conflict: unable to delete {key} (must be forced) - container {} is using its image {short}", &c.id[..12])));
         }
         if image.tags.len() > 1 && !force {
@@ -750,7 +781,7 @@ impl Native {
         let dir = self.root.join("containers").join(&id);
         std::fs::create_dir(&dir)?;
         let (disk, parents) = (dir.join("disk"), self.layer_dirs(&image.layers));
-        if let Err(e) = blocking(move || layer::create_writable(&disk, &parents)).await {
+        if let Err(e) = blocking(move || os::create_writable(&disk, &parents)).await {
             let _ = std::fs::remove_dir_all(&dir);
             return Err(e.into());
         }
@@ -763,7 +794,7 @@ impl Native {
             }
         }
         if !self.list().iter().any(|o| o.id == c.id) {
-            let _ = layer::remove_tree(&c.disk());
+            let _ = os::remove_tree(&c.disk());
             let _ = std::fs::remove_dir_all(&c.dir);
             self.check_name(&name)?;
         }
@@ -912,7 +943,7 @@ impl Native {
                 let l = match both {
                     Some(l) => l,
                     None => tokio::net::TcpListener::bind((crate::first(ip, "0.0.0.0"), *host)).await.map_err(|e| {
-                        let who = platform::port_blocked(*host).unwrap_or_else(|| e.to_string());
+                        let who = crate::names::blocked(*host).or_else(|| platform::port_blocked(*host)).unwrap_or_else(|| e.to_string());
                         format!("Bind for {}:{host} failed: port is already allocated. {who}", crate::first(ip, "0.0.0.0"))
                     })?,
                 };
@@ -930,7 +961,7 @@ impl Native {
         let (volume, address) = tokio::join!(
             blocking({
                 let disk = disk.clone();
-                move || layer::mount(&disk, &parents, brief)
+                move || os::mount(&disk, &parents, brief)
             }),
             blocking({
                 {
@@ -942,7 +973,7 @@ impl Native {
         let undo = {
             let (n, disk, id) = (self.clone(), disk.clone(), id.clone());
             move || {
-                layer::unmount(&disk);
+                os::unmount(&disk);
                 n.leave_networks(&id);
             }
         };
@@ -959,9 +990,12 @@ impl Native {
         let spec = main_process(&m.config, &m.host);
         let doc = self.system_config(c, &m, &volume, address.as_ref());
         let volumes = if m.started == 0 || m.fill { m.mounts.clone() } else { vec![] };
+        let (n, c2, name) = (self.clone(), c.clone(), m.name.clone());
         let started = blocking(move || {
             setup::fill_volumes(&volumes, Path::new(&volume))?;
-            let system = System::start(&id, doc?)?;
+            let mut doc = doc?;
+            doc.setup.gifts = n.first_gifts(&c2, &name);
+            let system = System::start(&id, doc)?;
             let up = t0.elapsed();
             match system.run(&spec) {
                 Ok((process, pipes)) => Ok((system, process, pipes, up)),
@@ -1041,6 +1075,7 @@ impl Native {
             n.health = Value::Null;
         });
         *c.run.lock().unwrap() = Some(Run { system: system.clone(), process: process.clone(), helpers });
+        self.catch_up(c);
         self.touch_image(&m.image_id);
         self.container_event(c, "start", Value::Null);
         if has_health(&m.config) {
@@ -1199,7 +1234,7 @@ impl Native {
         // Deleted first on disk, so a crash halfway cannot bring back half a container.
         let result = blocking(move || {
             std::fs::remove_file(dir.join("container.json"))?;
-            layer::remove_tree(&disk)?;
+            os::remove_tree(&disk)?;
             std::fs::remove_dir_all(dir).map_err(Into::into)
         })
         .await;
@@ -1217,18 +1252,22 @@ impl Native {
         let (grace, first) = (nanos("StartPeriod", 0), nanos("StartInterval", 5 * SECOND));
         let retries = h["Retries"].as_u64().filter(|n| *n > 0).unwrap_or(3);
         let command = health_command(&h, &c.meta().config);
-        let begin = Instant::now();
+        // Until it is healthy for the first time, others may wait for it. So it is asked often, however long it takes, but
+        // that does not make it unhealthy any earlier: then a failure only counts once per interval.
+        let (mut pause, mut counted) = (Duration::from_millis(100), Instant::now() + grace);
         let (mut failures, mut healthy, mut history) = (0u64, false, VecDeque::new());
         c.change(|m| m.health = json!({ "Status": "starting", "FailingStreak": 0, "Log": [] }));
         loop {
-            let starting = !healthy && begin.elapsed() < grace;
-            tokio::time::sleep(if starting { first.min(interval) } else { interval }).await;
+            let starting = !healthy && failures < retries;
+            tokio::time::sleep(if starting { pause.min(interval) } else { interval }).await;
             let meta = c.meta();
             if meta.paused {
                 continue;
             }
             let start = now();
+            let asked = Instant::now();
             let (code, text) = self.probe(&system, &meta.config, &command, timeout).await;
+            pause = (asked.elapsed() * 4).max(Duration::from_millis(100)).min(first); // a check that is much work gets more rest
             history.push_back(json!({ "Start": stamp(start), "End": stamp(now()), "ExitCode": code, "Output": text }));
             if history.len() > 5 {
                 history.pop_front();
@@ -1236,8 +1275,9 @@ impl Native {
             let old = meta.health["Status"].as_str().unwrap_or("").to_owned();
             if code == 0 {
                 (failures, healthy) = (0, true);
-            } else if healthy || begin.elapsed() >= grace {
+            } else if !starting || counted.elapsed() >= interval {
                 failures += 1;
+                counted = Instant::now();
             }
             let status = if code == 0 { "healthy" } else if failures >= retries { "unhealthy" } else { old.as_str() };
             c.change(|m| m.health = json!({ "Status": status, "FailingStreak": failures, "Log": history }));
@@ -1435,7 +1475,9 @@ fn strings(v: &Value) -> Vec<String> {
 }
 
 fn arguments(config: &Value) -> Vec<String> {
-    [strings(&config["Entrypoint"]), strings(&config["Cmd"])].concat()
+    // --entrypoint "" arrives as one empty word, and means: none, not even the image's.
+    let first = strings(&config["Entrypoint"]);
+    [if first == [""] { vec![] } else { first }, strings(&config["Cmd"])].concat()
 }
 
 /// Quotes one argument so that Windows programs read it back unchanged.
@@ -1591,6 +1633,10 @@ fn wanted_mounts(config: &Value, host: &Value) -> Api<Vec<Mount>> {
     }
     Ok(out)
 }
+
+#[cfg(test)]
+#[path = "../../../shared/engine_tests.rs"]
+mod engine_tests;
 
 #[cfg(test)]
 mod tests {

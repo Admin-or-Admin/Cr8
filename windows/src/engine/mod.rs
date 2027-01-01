@@ -1,8 +1,9 @@
 //! Cr8's own Windows engine. No virtual machine and no Docker code: images come straight from the registry,
 //! and Windows itself isolates the processes.
 //! `api.rs` answers in the Docker Engine format, so docker, compose and the window all work with it.
+#![cfg_attr(test, allow(dead_code))] // unit tests do not use the real containers
 mod api;
-mod layer;
+pub mod layer;
 #[path = "../../../shared/log.rs"]
 mod log;
 mod net;
@@ -11,13 +12,25 @@ mod registry;
 mod run;
 mod web;
 
-pub use net::remove_network;
+/// What only the system can do. Unit tests have a stand-in for it.
+#[cfg(not(test))]
+mod os {
+    pub use super::{layer::{create_writable, mount, remove_tree, unmount, write_names}, net::{connect, disconnect}, run::{Process, System}};
+}
+#[cfg(test)]
+#[path = "../../../shared/fake.rs"]
+mod os;
+
+pub use net::{Address, dns_servers, machine_address, remove_network};
+pub use api::folder_size;
+pub use run::System as Vm;
 
 use crate::{Res, platform};
 use hyper::{StatusCode, body::Bytes};
 use log::Log;
 use registry::{Ref, Registry, hex};
-use run::{Process, Spec, System};
+use os::{Process, System};
+use run::Spec;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -233,6 +246,25 @@ fn new_id() -> Res<String> {
     Ok(format!("{}{}", platform::random_token()?, platform::random_token()?)[..64].to_owned())
 }
 
+/// Refuses protections and limits that Windows containers do not have. Whoever asks for one must not believe it is there.
+fn unsupported(host: &Value) -> Api<()> {
+    for (key, option) in [("CapAdd", "--cap-add"), ("CapDrop", "--cap-drop"), ("SecurityOpt", "--security-opt"), ("Ulimits", "--ulimit"), ("Devices", "--device"), ("DeviceCgroupRules", "--device-cgroup-rule"), ("DeviceRequests", "--gpus"), ("Tmpfs", "--tmpfs"),
+        ("Sysctls", "--sysctl"), ("GroupAdd", "--group-add"), ("Privileged", "--privileged"), ("ReadonlyRootfs", "--read-only"), ("PidsLimit", "--pids-limit"), ("MemorySwap", "--memory-swap"), ("CpuQuota", "--cpu-quota"), ("CpusetCpus", "--cpuset-cpus"), ("CpusetMems", "--cpuset-mems"), ("BlkioWeight", "--blkio-weight")] {
+        let asked = match &host[key] {
+            Value::Bool(b) => *b,
+            Value::Number(n) => n.as_i64().is_none_or(|n| n > 0), // -1 is "no limit", which is what they have
+            Value::String(s) => !s.is_empty(),
+            Value::Array(a) => !a.is_empty(),
+            Value::Object(o) => !o.is_empty(),
+            Value::Null => false,
+        };
+        if asked {
+            return Err(bad(format!("Windows containers do not support {option}. Leave it out, and do not rely on it")));
+        }
+    }
+    Ok(())
+}
+
 impl Native {
     pub fn open(root: PathBuf, temp: Option<PathBuf>) -> Res<Arc<Self>> {
         // Loading these first gives a readable error instead of a crash on the first call.
@@ -242,14 +274,12 @@ impl Native {
             }
         }
         layer::enable_privileges()?;
-        for d in ["layers", "containers", "volumes", "downloads"] {
-            std::fs::create_dir_all(root.join(d))?;
-        }
+        platform::protect_data(&root)?;
         // A folder of our own in there, because what is left in it gets deleted.
         let temp = match temp {
             Some(t) => {
                 let t = t.join("cr8-temp");
-                std::fs::create_dir_all(&t).map_err(|e| format!("the folder for temporary files, {}: {e}", t.display()))?;
+                platform::protect_temp(&t).map_err(|e| format!("the folder for temporary files: {e}"))?;
                 t
             }
             None => root.join("downloads"),
@@ -269,7 +299,15 @@ impl Native {
             layer::unmount(&dir.join("disk"));
             net::disconnect(&id);
             match read(dir.join("container.json")).and_then(|b| serde_json::from_slice::<Meta>(&b).ok()) {
-                Some(meta) => containers.push(Container::new(id, dir, meta)),
+                Some(mut meta) => {
+                    // The storage may have moved since this was written.
+                    for v in meta.mounts.iter_mut().filter(|v| v["Type"] == "volume") {
+                        if let Some(name) = v["Name"].as_str() {
+                            v["Source"] = json!(root.join("volumes").join(name).join("_data"));
+                        }
+                    }
+                    containers.push(Container::new(id, dir, meta));
+                }
                 None => {
                     let _ = layer::remove_tree(&dir.join("disk"));
                     let _ = std::fs::remove_dir_all(&dir);
@@ -313,10 +351,13 @@ impl Native {
             all.spawn(async move { n.halt(&c, 10).await });
         }
         while all.join_next().await.is_some() {}
+        for c in self.list() {
+            c.log.close();
+        }
     }
 
     fn leave_networks(&self, id: &str) {
-        net::disconnect(id);
+        os::disconnect(id);
     }
 
     /// The hosts lines for a container: itself and all that run, those of its own compose project first.
@@ -347,7 +388,7 @@ impl Native {
             let run = c.run.lock().unwrap();
             if let Some(r) = run.as_ref()
                 && c.meta().host["NetworkMode"] != "none"
-                && let Err(e) = layer::write_names(&r.volume, &names)
+                && let Err(e) = os::write_names(&r.volume, &names)
             {
                 eprintln!("names for {}: {e}", c.meta().name);
             }
@@ -685,8 +726,9 @@ impl Native {
         // One network, so the other names it was given are all there is to remember.
         let nets: Map<String, Value> = body["NetworkingConfig"]["EndpointsConfig"].as_object().into_iter().flatten().take(1).map(|(_, end)| ("nat".into(), json!({ "Aliases": end["Aliases"] }))).collect();
         if body["HostConfig"]["Isolation"] == "hyperv" {
-            return Err(bad("Cr8 does not use virtual machines, so --isolation=hyperv is not available"));
+            return Err(bad(format!("--isolation=hyperv is not available: Cr8 does not run Windows containers in virtual machines. {}", platform::SHARED_KERNEL)));
         }
+        unsupported(&host)?;
         match host["NetworkMode"].as_str().unwrap_or("") {
             "" | "default" | "nat" | "bridge" | "none" => {}
             other => return Err(missing(format!("network {other} not found. Cr8's Windows engine has one network, nat"))),
@@ -710,7 +752,7 @@ impl Native {
         let dir = self.root.join("containers").join(&id);
         std::fs::create_dir(&dir)?;
         let (disk, parents) = (dir.join("disk"), self.layer_dirs(&image.layers));
-        if let Err(e) = blocking(move || layer::create_writable(&disk, &parents)).await {
+        if let Err(e) = blocking(move || os::create_writable(&disk, &parents)).await {
             let _ = std::fs::remove_dir_all(&dir);
             return Err(e.into());
         }
@@ -723,7 +765,7 @@ impl Native {
             }
         }
         if !self.list().iter().any(|o| o.id == c.id) {
-            let _ = layer::remove_tree(&c.disk());
+            let _ = os::remove_tree(&c.disk());
             let _ = std::fs::remove_dir_all(&c.dir);
             self.check_name(&name)?;
         }
@@ -868,7 +910,7 @@ impl Native {
         for (proto, ip, host, _) in &mut m.ports {
             if proto == "tcp" {
                 let l = tokio::net::TcpListener::bind((crate::first(ip, "0.0.0.0"), *host)).await.map_err(|e| {
-                    let who = platform::port_blocked(*host).unwrap_or_else(|| e.to_string());
+                    let who = crate::names::blocked(*host).or_else(|| platform::port_blocked(*host)).unwrap_or_else(|| e.to_string());
                     format!("Bind for {}:{host} failed: port is already allocated. {who}", crate::first(ip, "0.0.0.0"))
                 })?;
                 *host = l.local_addr()?.port();
@@ -882,19 +924,19 @@ impl Native {
         let (volume, address) = tokio::join!(
             blocking({
                 let disk = disk.clone();
-                move || layer::mount(&disk, &parents)
+                move || os::mount(&disk, &parents)
             }),
             blocking({
                 {
                     let id = id.clone();
-                    move || if network { net::connect(&id, &udp).map(Some) } else { Ok(None) }
+                    move || if network { os::connect(&id, &udp).map(Some) } else { Ok(None) }
                 }
             })
         );
         let undo = {
             let (n, disk, id) = (self.clone(), disk.clone(), id.clone());
             move || {
-                layer::unmount(&disk);
+                os::unmount(&disk);
                 n.leave_networks(&id);
             }
         };
@@ -916,7 +958,7 @@ impl Native {
         };
         let started = blocking(move || {
             if let Some(names) = names
-                && let Err(e) = layer::write_names(&place, &names)
+                && let Err(e) = os::write_names(&place, &names)
             {
                 eprintln!("names for {place}: {e}"); // it runs without them
             }
@@ -1095,6 +1137,11 @@ impl Native {
             doc["Processor"] = json!({ "Maximum": ((n / 1e9 / cores * 10_000.0) as u64).clamp(1, 10_000) });
         } else if let Some(n) = m.host["CpuCount"].as_u64().filter(|n| *n > 0) {
             doc["Processor"] = json!({ "Count": n });
+        } else if let Some(n) = m.host["CpuPercent"].as_u64().filter(|n| *n > 0) {
+            doc["Processor"] = json!({ "Maximum": (n * 100).min(10_000) });
+        }
+        if let Some(n) = m.host["CpuShares"].as_u64().filter(|n| *n > 0) {
+            doc["Processor"]["Weight"] = json!(n.min(10_000));
         }
         Ok(json!({ "Owner": "Cr8", "SchemaVersion": { "Major": 2, "Minor": 1 }, "ShouldTerminateOnLastHandleClosed": true, "Container": doc }))
     }
@@ -1176,7 +1223,7 @@ impl Native {
         // Deleted first on disk, so a crash halfway cannot bring back half a container.
         let result = blocking(move || {
             std::fs::remove_file(dir.join("container.json"))?;
-            layer::remove_tree(&disk)?;
+            os::remove_tree(&disk)?;
             std::fs::remove_dir_all(dir).map_err(Into::into)
         })
         .await;
@@ -1398,7 +1445,9 @@ fn strings(v: &Value) -> Vec<String> {
 }
 
 fn arguments(config: &Value) -> Vec<String> {
-    [strings(&config["Entrypoint"]), strings(&config["Cmd"])].concat()
+    // --entrypoint "" arrives as one empty word, and means: none, not even the image's.
+    let first = strings(&config["Entrypoint"]);
+    [if first == [""] { vec![] } else { first }, strings(&config["Cmd"])].concat()
 }
 
 /// Quotes one argument so that Windows programs read it back unchanged.
@@ -1565,8 +1614,22 @@ fn wanted_mounts(config: &Value, host: &Value) -> Api<Vec<Mount>> {
 }
 
 #[cfg(test)]
+#[path = "../../../shared/engine_tests.rs"]
+mod engine_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_protections_are_refused() {
+        let ok = |v: Value| unsupported(&v).is_ok();
+        assert!(ok(json!({})) && ok(json!({ "Privileged": false, "ReadonlyRootfs": false, "PidsLimit": 0, "CapDrop": [], "SecurityOpt": null, "Tmpfs": {}, "CpusetCpus": "", "Memory": 5 })));
+        assert!(ok(json!({ "PidsLimit": -1, "MemorySwap": -1 })));
+        for v in [json!({ "ReadonlyRootfs": true }), json!({ "PidsLimit": 100 }), json!({ "CapDrop": ["ALL"] }), json!({ "SecurityOpt": ["no-new-privileges"] }), json!({ "Tmpfs": { "/x": "" } }), json!({ "CpusetCpus": "0" })] {
+            assert!(!ok(v.clone()), "{v}");
+        }
+    }
 
     #[test]
     fn docker_rules_for_defaults() {

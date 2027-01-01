@@ -1,0 +1,68 @@
+---
+title: Cr8
+search_title: Open-source container engine for Linux, Windows and macOS
+description: Run Compose projects with Cr8, a free container engine, command line and desktop app. Explore platform support, benchmarks and installation instructions.
+---
+<div class="express">
+  <div class="wrap launch">
+    <h1>Containers at <br>full speed.</h1>
+    <div>
+      <p>Run your Compose projects with Cr8, a free, open-source container engine and desktop app for Linux, macOS and Windows. No account required.</p>
+      <a class="button" href="install.html">Install Cr8 ↗</a>
+      <a class="button" href="guide.html">Quickstart →</a>
+    </div>
+  </div>
+  {% include train.html %}
+</div>
+
+<section class="timing"><div class="wrap two">
+  <div>
+    <h2>38 ms to start.</h2>
+    <p>On our Linux laptop, the median time to run hello-world was 38 ms for Cr8 and 333 ms for Docker. At idle, the engines used 3 MB and 57 MB respectively.</p>
+    <p><a href="benchmarks.html">All benchmarks, and how we measured</a></p>
+  </div>
+  <div>
+    <div class="race">Cr8 <span class="cr8"></span> <b>38 ms</b> Docker <span></span> <b>333 ms</b></div>
+    <button id="again">↻ Replay at 1/10 speed</button>
+
+  </div>
+</div></section>
+
+<section><div class="wrap">
+  <h2>Working with containers in Cr8</h2>
+  <picture><source srcset="shots/dark.png" media="(prefers-color-scheme: dark)"><img src="shots/containers.png" loading="lazy" width="1600" height="1031" alt="Cr8 desktop app showing container status, ports, CPU and memory usage, and logs for the selected container"></picture>
+  <div class="three">
+    <div><h3>Save a file, see the change</h3><p>Hot reload builds and swaps in the new version in the background. If the build fails, the old one keeps running. <a href="guide.html#hot-reload">Hot reload</a></p></div>
+    <div><h3>Your disk stays yours</h3><p>See what takes space and when it was last used. Cr8 asks before it deletes, and never picks volumes by itself. <a href="guide.html#free-up-space">Free up space</a></p></div>
+    <div><h3>Updates you can take back</h3><p>Change a container over to a newer image. If it does not run well, the old one comes back, with its data. <a href="guide.html#updates">Updates</a></p></div>
+    <div><h3>Try things on your database</h3><p>Take a snapshot before the migration, and go back in seconds when it goes wrong. <a href="guide.html#snapshots">Snapshots</a></p></div>
+    <div><h3>Names, not port numbers</h3><p>Open <code>http://web.shop.localhost</code> without publishing a port, so projects never want the same one. <a href="guide.html#names-in-the-browser">Names</a></p></div>
+    <div><h3>The commands you know</h3><p><code>cr8 run</code>, <code>cr8 ps</code> and <code>cr8 compose up</code> take the same options as with Docker, and your compose files work as they are.</p></div>
+  </div>
+</div></section>
+
+<section><div class="wrap two">
+  <div>
+    <h2>From a GitHub repository to a running program</h2>
+    <p>Connect your account and press "Build and run". Cr8 clones the repository, builds it and starts it. When it has no Dockerfile, Cr8 looks at the code and writes one.</p>
+    <p><a href="guide.html#github-repositories">How that works</a></p>
+  </div>
+  <img src="shots/github.png" width="1600" height="1031" loading="lazy" alt="GitHub repositories in Cr8 with Build and run controls">
+</div></section>
+
+<section><div class="wrap">
+  <h2>What runs where</h2>
+  <div class="three">
+    <div><h3>Linux</h3><p>Linux images, directly on your kernel.</p></div>
+    <div><h3>macOS</h3><p>Linux images, in a Linux machine that is part of Cr8. It needs an Apple processor.</p></div>
+    <div><h3>Windows</h3><p>Pro and Server run Windows images, directly on the Windows kernel. Home runs Linux images, without WSL.</p></div>
+  </div>
+</div></section>
+
+<section><div class="wrap two">
+  <div>
+    <h2>Built in the open, with you</h2>
+    <p>Tell us what is broken or missing, or send a change. The Community page in the Cr8 window does it too, without looking for the right form.</p>
+  </div>
+  <div><a class="button" href="community.html">Join the community</a></div>
+</div></section>

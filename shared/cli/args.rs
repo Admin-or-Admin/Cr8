@@ -31,14 +31,14 @@ impl Args {
 /// "net=network" is another name for one.
 pub type Spec = &'static [&'static str];
 
-struct Known {
-    short: &'static str,
-    long: &'static str,
-    value: bool,
-    name: &'static str,
+pub struct Known {
+    pub short: &'static str,
+    pub long: &'static str,
+    pub value: bool,
+    pub name: &'static str,
 }
 
-fn known(spec: Spec) -> impl Iterator<Item = Known> {
+pub fn known(spec: Spec) -> impl Iterator<Item = Known> {
     spec.iter().map(|s| {
         let (short, long) = s.split_once(',').unwrap_or(("", s));
         match long.split_once('=') {

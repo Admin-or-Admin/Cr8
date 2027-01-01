@@ -42,7 +42,9 @@ On a Mac there is also the Linux machine. Cr8 builds it itself, with a version t
 
     CR8=cr8 macos/vm/build.sh     # into macos/target/release/vm
 
-Without one, take the `machine` file from a run of the checks on GitHub, and put `kernel`, `initrd` and `root` into that folder.
+The one for Windows Home is made on Linux with an Intel or AMD processor: `SYSTEM=windows macos/vm/build.sh`, into `windows/target/release/vm`.
+
+Without one, take the `machine` file (`machine-windows` of a release for Windows) from a run of the checks on GitHub, and put `kernel`, `initrd` and `root` into that folder.
 Do the same after a change to the Linux engine that you want to try on a Mac.
 
 On Linux and Windows, `cr8 install` sets up the background service, with the version you just built. Run it again after a change.
@@ -57,7 +59,8 @@ On Linux and Windows, `cr8 install` sets up the background service, with the ver
 | The Windows engine for real | `windows/tests/e2e.sh NEW_FOLDER` in Git Bash, as admin (installs this version, and removes Cr8 afterwards) |
 | The engine on a Mac for real | `macos/tests/e2e.sh NEW_FOLDER` (does not touch your containers) |
 
-Please add a test when you change how something behaves. The code uses long lines and is not formatted with `rustfmt`:
+Please add a test when you change how something behaves: a unit test next to the code, with fakes in place of the system (`shared/fake.rs`).
+Only what needs real containers belongs in `shared/tests/scenarios.sh`, which all three engine tests run. The code uses long lines and is not formatted with `rustfmt`:
 keep the style of the code around your change, so that the diff shows only what you changed.
 
 ## Pull requests
@@ -65,7 +68,7 @@ keep the style of the code around your change, so that the diff shows only what 
 1. Fork the repository and make a branch from `dev`.
 2. Open the pull request to `dev`, which GitHub suggests by itself. One to `main` does not pass the checks. Keep to one topic.
 3. The checks run on their own, only for the systems you changed. On your first pull request a maintainer has to start them.
-4. A maintainer reviews it and merges it into `dev`. Only the maintainers, @creatorkostas and @JimNikou, can merge.
+4. A maintainer reviews it and merges it into `dev`. Only the maintainers, @creatorkostas, @JimNikou and @BillisC, can merge.
 5. When everything in `dev` works together, a maintainer opens a pull request from `dev` to `main` and merges it with a merge commit.
    Then a new version is built for all systems and published as one release.
 

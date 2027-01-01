@@ -122,6 +122,62 @@ impl Netlink {
     }
 }
 
+/// One end of a TCP connection. Without `bytes` (sent and received), it has just ended.
+pub struct Tcp {
+    pub listens: bool,
+    pub here: (Ipv4Addr, u16),
+    pub there: (Ipv4Addr, u16),
+    pub bytes: Option<(u64, u64)>,
+}
+
+/// All of them in this thread's network.
+pub fn tcp() -> io::Result<Vec<Tcp>> {
+    let (link, mut out, mut buf) = (Netlink::to(libc::NETLINK_SOCK_DIAG)?, vec![], vec![0u8; 65536]);
+    for family in [libc::AF_INET as u8, libc::AF_INET6 as u8] {
+        // Open, just ended and listening ones, with their counters.
+        let mut wish = vec![family, libc::IPPROTO_TCP as u8, 2, 0];
+        wish.extend((1u32 << 1 | 1 << 6 | 1 << 10).to_ne_bytes());
+        wish.resize(56, 0);
+        let wish = message(20, 0x300, &wish);
+        // SAFETY: pointer and length belong to the same buffer, here and below.
+        ok(unsafe { libc::send(link.0.as_raw_fd(), wish.as_ptr().cast(), wish.len(), 0) } as libc::c_long)?;
+        'answer: loop {
+            let n = ok(unsafe { libc::recv(link.0.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) } as libc::c_long)? as usize;
+            let mut rest = &buf[..n];
+            while rest.len() >= 16 {
+                let len = (u32::from_ne_bytes(rest[..4].try_into().unwrap()) as usize).clamp(16, rest.len());
+                let m = &rest[..len];
+                match u16::from_ne_bytes([m[4], m[5]]) {
+                    2 if len >= 20 => return Err(io::Error::from_raw_os_error(-i32::from_ne_bytes(m[16..20].try_into().unwrap()))),
+                    2 | 3 => break 'answer,
+                    20 if len >= 88 => out.push(socket(m)),
+                    _ => {}
+                }
+                rest = rest.get(len.next_multiple_of(4)..).unwrap_or(&[]);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn socket(m: &[u8]) -> Tcp {
+    // Programs that listen for both kinds of address have IPv4 ones at the end of an IPv6 one.
+    let end = |port: usize, at: usize| {
+        let at = if m[16] == libc::AF_INET6 as u8 { at + 12 } else { at };
+        (Ipv4Addr::new(m[at], m[at + 1], m[at + 2], m[at + 3]), u16::from_be_bytes([m[port], m[port + 1]]))
+    };
+    let (mut rest, mut bytes) = (&m[88..], None);
+    while rest.len() >= 4 {
+        let len = (u16::from_ne_bytes([rest[0], rest[1]]) as usize).clamp(4, rest.len());
+        if u16::from_ne_bytes([rest[2], rest[3]]) == 2 && len >= 140 {
+            let number = |at: usize| u64::from_ne_bytes(rest[at..at + 8].try_into().unwrap());
+            bytes = Some((number(124), number(132)));
+        }
+        rest = rest.get(len.next_multiple_of(4)..).unwrap_or(&[]);
+    }
+    Tcp { listens: m[17] == 10, here: end(20, 24), there: end(22, 40), bytes }
+}
+
 /// The number of a device in this thread's network.
 pub fn index(device: &str) -> io::Result<u32> {
     let n = text(device)?;

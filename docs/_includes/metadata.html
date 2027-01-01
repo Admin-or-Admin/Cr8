@@ -1,0 +1,43 @@
+{% assign title = page.search_title | default: page.title %}
+{% assign canonical = page.url | replace: '/index.html', '/' | absolute_url %}
+{% assign preview = '/shots/containers.png' | absolute_url %}
+<title>{{ title | escape }} · Cr8</title>
+<meta name="description" content="{{ page.description | escape }}">
+{% if page.url == '/404.html' %}
+<meta name="robots" content="noindex">
+{% else %}
+<link rel="canonical" href="{{ canonical }}">
+<link rel="sitemap" type="application/xml" href="{{ '/sitemap.xml' | relative_url }}">
+<link rel="alternate" type="text/plain" title="Cr8 documentation index" href="{{ '/llms.txt' | relative_url }}">
+<meta name="robots" content="max-image-preview:large">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Cr8">
+<meta property="og:url" content="{{ canonical }}">
+<meta property="og:title" content="{{ title | escape }} · Cr8">
+<meta property="og:description" content="{{ page.description | escape }}">
+<meta property="og:image" content="{{ preview }}">
+<meta property="og:image:alt" content="Cr8 desktop app showing container status, ports, resource use and logs">
+<meta name="twitter:card" content="summary_large_image">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": {% if page.url == '/' or page.url == '/index.html' %}"SoftwareApplication"{% else %}"WebPage"{% endif %},
+  "url": {{ canonical | jsonify }},
+  "description": {{ page.description | jsonify }},
+  "inLanguage": "en",
+  {% if page.url == '/' or page.url == '/index.html' %}
+  "name": "Cr8",
+  "applicationCategory": "DeveloperApplication",
+  "operatingSystem": ["Linux", "Windows", "macOS"],
+  "screenshot": {{ preview | jsonify }},
+  "license": "{{ site.repo }}/blob/dev/LICENSE",
+  "sameAs": {{ site.repo | jsonify }},
+  "installUrl": "{{ '/install.html' | absolute_url }}",
+  "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}
+  {% else %}
+  "name": {{ title | jsonify }},
+  "isPartOf": {"@type": "WebSite", "name": "Cr8", "url": "{{ '/' | absolute_url }}"}
+  {% endif %}
+}
+</script>
+{% endif %}

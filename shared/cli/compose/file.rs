@@ -263,19 +263,24 @@ pub fn path(p: &str, dir: &Path) -> Res<String> {
 
 /// Takes a command line apart as a shell would.
 pub fn split(s: &str) -> Res<Vec<String>> {
+    split_as(s, true)
+}
+
+/// `escapes`: whether \ protects the next character, or is one like any other, as in Windows paths.
+pub fn split_as(s: &str, escapes: bool) -> Res<Vec<String>> {
     let (mut out, mut word, mut open, mut quote) = (vec![], String::new(), false, None);
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
         match (quote, c) {
             (Some(q), c) if c == q => quote = None,
-            (Some('"'), '\\') => match chars.next() {
+            (Some('"'), '\\') if escapes => match chars.next() {
                 Some(c @ ('"' | '\\' | '$' | '`')) => word.push(c),
                 Some(c) => word.extend(['\\', c]),
                 None => {}
             },
             (Some(_), c) => word.push(c),
             (None, '"' | '\'') => (quote, open) = (Some(c), true),
-            (None, '\\') => {
+            (None, '\\') if escapes => {
                 word.extend(chars.next().filter(|c| *c != '\n'));
                 open = true;
             }

@@ -3,7 +3,7 @@
 //! so while someone works on it. page.rs reloads the browser.
 mod body;
 mod env;
-mod file;
+pub mod file;
 mod page;
 mod up;
 mod watch;
@@ -26,7 +26,7 @@ const USAGE: &str = "Usage: cr8 compose [-f FILE] [-p NAME] [--profile NAME] [--
 
   up [-d] [--build]       make and start everything the file describes
   down [-v]               stop and delete it again; -v also deletes its volumes
-  ps, logs [-f], top, stats, port, images, volumes, config, ls, version
+  ps, logs [-f] [--clear], top, stats, port, images, volumes, config, ls, version
   watch [-d] [--every 2s] hot reload: when a file changes, build and swap in the background
   build, pull, push       images only
   create, start, stop, restart, kill, pause, unpause, rm, scale, wait
@@ -424,28 +424,36 @@ async fn start(wish: &Wish, args: &[String]) -> Res<u8> {
         return Err("there are no containers yet. Make them with: cr8 compose up -d".into());
     }
     let screen = Shown::new();
-    for level in levels(all) {
-        for c in &level {
-            // Only what is part of this start has to be waited for.
+    // Each as soon as what it needs is ready. In a circle, nobody waits for those that come with or after them.
+    let all: Vec<(usize, Value, tokio::sync::watch::Sender<bool>)> = levels(all).into_iter().enumerate().flat_map(|(n, l)| l.into_iter().map(move |c| (n, c, tokio::sync::watch::channel(false).0))).collect();
+    let (p, screen, everyone) = (&p, &screen, &all);
+    for r in together(everyone.iter().map(|(level, c, done)| async move {
+        let work = async {
             for need in label(c, NEEDS).split(',') {
                 let mut parts = need.split(':');
                 if let (Some(n), Some(condition)) = (parts.next().filter(|n| !n.is_empty()), parts.next()) {
-                    wait_for(&p.name, n, condition, Some(&screen)).await?;
+                    for (_, _, other) in everyone.iter().filter(|o| o.0 < *level && label(&o.1, SERVICE) == n) {
+                        let _ = other.subscribe().wait_for(|d| *d).await;
+                    }
+                    wait_for(&p.name, n, condition, Some(screen)).await?;
                 }
             }
-        }
-        for r in together(level.iter().filter(|c| c["State"] != "running").map(|c| async {
-            post(&format!("/containers/{}/start", text(&c["Id"])), Value::Null).await?;
-            screen.set(&format!("Container {}", name_of(c)), "Started");
+            if c["State"] != "running" {
+                post(&format!("/containers/{}/start", text(&c["Id"])), Value::Null).await?;
+                screen.set(&format!("Container {}", name_of(c)), "Started");
+            }
             Res::Ok(())
-        })).await {
-            r?;
-        }
+        };
+        let result = work.await;
+        done.send_replace(true);
+        result
+    })).await {
+        r?;
     }
     if a.on("wait") {
-        let names: Vec<String> = some(&p, &a.rest, false).await?.iter().map(|c| label(c, SERVICE)).collect();
+        let names: Vec<String> = some(p, &a.rest, false).await?.iter().map(|c| label(c, SERVICE)).collect();
         let limit = Duration::from_secs(a.number("wait-timeout")?.unwrap_or(u32::MAX as u64));
-        for r in tokio::time::timeout(limit, together(names.iter().map(|n| wait_for(&p.name, n, "ready", Some(&screen))))).await.map_err(|_| "not everything was ready in time")? {
+        for r in tokio::time::timeout(limit, together(names.iter().map(|n| wait_for(&p.name, n, "ready", Some(screen))))).await.map_err(|_| "not everything was ready in time")? {
             r?;
         }
     }
@@ -558,9 +566,15 @@ async fn ps(wish: &Wish, args: &[String]) -> Res<u8> {
 }
 
 async fn logs(wish: &Wish, args: &[String]) -> Res<u8> {
-    let a = args::read("compose logs", args, &["f,follow", "n,tail=", "t,timestamps", ",since=", ",until=", ",no-color", ",no-log-prefix", ",index="], true)?;
+    let a = args::read("compose logs", args, &["f,follow", "n,tail=", "t,timestamps", ",since=", ",until=", ",no-color", ",no-log-prefix", ",index=", ",clear"], true)?;
     let p = load(wish, false)?;
     let list: Vec<Value> = some(&p, &a.rest, false).await?.into_iter().filter(|c| a.get("index").is_none_or(|i| label(c, NUMBER) == i)).collect();
+    if a.on("clear") {
+        for c in &list {
+            containers::clear_logs(&text(&c["Id"])).await?;
+        }
+        return Ok(0);
+    }
     let names: Vec<String> = list.iter().map(|c| short_name(&p.name, &name_of(c))).collect();
     let look = Look { color: !a.on("no-color") && std::io::stdout().is_terminal(), prefix: !a.on("no-log-prefix"), wide: names.iter().map(String::len).max().unwrap_or(0) };
     let query = format!("follow={}&timestamps={}&tail={}&since={}&until={}", a.on("follow") as u8, a.on("timestamps") as u8, enc(a.get("tail").unwrap_or("all")), containers::moment(&a.text("since"))?, containers::moment(&a.text("until"))?);

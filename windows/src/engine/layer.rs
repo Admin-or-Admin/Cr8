@@ -543,6 +543,16 @@ pub fn write_names(volume: &str, names: &str) -> Res<()> {
     Ok(())
 }
 
+/// A folder in a volume, and the path to list it by. Containers could have put links there, and none is followed.
+pub fn folder_inside(dir: &Path, parts: &[String]) -> Res<(File, PathBuf)> {
+    let f = Root::open(dir)?.file(&parts.join("\\"), FILE_LIST_DIRECTORY, FILE_OPEN, FILE_DIRECTORY_FILE).map_err(|e| format!("{}: {e}", parts.join("/")))?;
+    Ok((f, parts.iter().fold(dir.to_owned(), |p, name| p.join(name))))
+}
+
+pub fn file_inside(dir: &Path, parts: &[String]) -> Res<File> {
+    Ok(Root::open(dir)?.file(&parts.join("\\"), FILE_GENERIC_READ, FILE_OPEN, FILE_NON_DIRECTORY_FILE).map_err(|e| format!("{}: {e}", parts.join("/")))?)
+}
+
 pub fn disk_size(dir: &Path) -> u64 {
     std::fs::metadata(dir.join("sandbox.vhdx")).map_or(0, |m| m.len())
 }

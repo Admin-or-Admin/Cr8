@@ -70,8 +70,13 @@ inline int motion(int ms) { return QApplication::style()->styleHint(QStyle::SH_W
 inline void drawIcon(QPainter *p, const QString &name, const QRectF &box, const QColor &color) {
     static const QHash<QString, QString> shapes{
         {"container", "M12 3L20 7.5L20 16.5L12 21L4 16.5L4 7.5ZM4 7.5L12 12L20 7.5M12 12L12 21"},
+        {"heart", "M12 20C7 16 3.5 13 3.5 9C3.5 6.2 5.6 4.5 7.8 4.5C9.6 4.5 11.1 5.5 12 7C12.9 5.5 14.4 4.5 16.2 4.5C18.4 4.5 20.5 6.2 20.5 9C20.5 13 17 16 12 20Z"},
+        {"map", "M3.5 6.5L9 4L15 6.5L20.5 4L20.5 17.5L15 20L9 17.5L3.5 20ZM9 4L9 17.5M15 6.5L15 20"},
         {"image", "M12 4L21 9L12 14L3 9ZM3 14L12 19L21 14"},
         {"volume", "E12 6 7.5 3M4.5 6L4.5 18M19.5 6L19.5 18A12 18 7.5 3 180 180A12 12 7.5 3 180 180"},
+        {"network", "E12 5.5 2.7 2.7E5.5 18.5 2.7 2.7E18.5 18.5 2.7 2.7M12 8.2L12 12M5.5 15.8L5.5 12L18.5 12L18.5 15.8"},
+        {"device", "M12 21L12 5M9.5 7.5L12 3.5L14.5 7.5M12 17L6.5 14L6.5 10.5M12 14.5L17.5 11.5L17.5 8.5FE12 20.5 1.8 1.8E6.5 9.3 1.4 1.4M16 5.7L19 5.7L19 8.5L16 8.5Z"},
+        {"lock", "M5.5 11L18.5 11L18.5 20L5.5 20ZM8.5 11L8.5 8A12 8 3.5 3.5 180 -180L15.5 11"},
         {"clean", "M10 5L12 11L18 13L12 15L10 21L8 15L2 13L8 11ZM19 3L19 8M16.5 5.5L21.5 5.5"},
         {"bolt", "M13 3.5L6 13.5L11.5 13.5L10.5 20.5L18 10L12.5 10Z"},
         {"play", "FM8 5L19 12L8 19Z"},
@@ -93,6 +98,7 @@ inline void drawIcon(QPainter *p, const QString &name, const QRectF &box, const 
         {"folder", "M3.5 6L10 6L12 8.5L20.5 8.5L20.5 18.5L3.5 18.5Z"},
         {"copy", "M9 9L19 9L19 20L9 20ZM6 15L5 15L5 4L15 4L15 6"},
         {"settings", "M4 7L20 7M4 17L20 17E9 7 2.5 2.5E15 17 2.5 2.5"},
+        {"help", "E12 12 8.5 8.5M9.5 10C9.5 6.7 14.5 6.7 14.5 10C14.5 12 12 11.8 12 13.8M12 16.6L12 16.8"},
         {"check", "M6 12.5L10.5 17L18 8"},
         {"github", "SM12 1.5C17.8 1.5 22.5 6.2 22.5 12C22.5 16.51 19.62 20.52 15.35 21.96C14.82 22.07 14.62 21.74 14.62 21.46C14.62 21.11 14.64 19.98 14.64 18.58C14.64 17.59 14.31 16.96 13.93 16.63C16.27 16.37 18.72 15.48 18.72 11.45C18.72 10.29 18.31 9.36 17.64 8.63C17.75 8.36 18.12 7.29 17.54 5.84C17.54 5.84 16.66 5.56 14.65 6.92C13.81 6.68 12.92 6.57 12.03 6.57C11.13 6.57 10.24 6.68 9.4 6.92C7.39 5.57 6.51 5.84 6.51 5.84C5.94 7.29 6.3 8.36 6.41 8.63C5.74 9.36 5.33 10.31 5.33 11.45C5.33 15.46 7.77 16.37 10.11 16.63C9.81 16.9 9.53 17.35 9.44 18.04C8.84 18.31 7.33 18.76 6.38 17.17C6.19 16.86 5.59 16.08 4.77 16.09C3.89 16.11 4.41 16.59 4.78 16.79C5.23 17.04 5.74 17.97 5.86 18.27C6.07 18.86 6.75 19.99 9.39 19.51C9.39 20.39 9.4 21.21 9.4 21.46C9.4 21.74 9.2 22.05 8.68 21.96C4.39 20.53 1.5 16.52 1.5 12C1.5 6.2 6.2 1.5 12 1.5Z"}, // GitHub's own mark
         {"warning", "M12 4L21 20L3 20ZM12 10L12 14.5M12 17L12 17.2"},
@@ -769,22 +775,54 @@ public:
         l->addSpacing(8);
         if (b) l->addWidget(b, 0, Qt::AlignHCenter);
         l->addStretch(4);
+        round.setStartValue(0.0);
+        round.setEndValue(1.0);
+        round.setDuration(1400);
+        round.setLoopCount(-1);
+        connect(&round, &QVariantAnimation::valueChanged, this, [this] { update(box().adjusted(-4, -4, 4, 4).toAlignedRect()); });
     }
 
+    // Something is on its way: a line runs around the icon until it is there. It only costs something while it can be seen.
+    void wait(bool on) {
+        waiting = on;
+        if (on && isVisible()) round.start();
+        else round.stop();
+        update();
+    }
+    bool moves() const { return round.state() == QAbstractAnimation::Running; }
+
 protected:
+    void showEvent(QShowEvent *) override {
+        if (waiting) round.start();
+    }
+    void hideEvent(QHideEvent *) override { round.stop(); }
+
     void paintEvent(QPaintEvent *) override {
         const auto c = Colors::now();
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
-        const QRectF box(width() / 2.0 - 34, title->y() - 88, 68, 68);
+        const QRectF box = this->box();
         p.setPen(Qt::NoPen);
         p.setBrush(faint(c.link, 0.12));
         p.drawRoundedRect(box, 18, 18);
         drawIcon(&p, glyph, box.adjusted(17, 17, -17, -17), c.link);
+        if (!waiting) return;
+        QPainterPath edge;
+        edge.addRoundedRect(box, 18, 18);
+        QPen line(c.link, 2.5, Qt::SolidLine, Qt::RoundCap);
+        const double all = edge.length() / line.widthF(); // dashes are counted in widths of the line
+        line.setDashPattern({all * 0.28, all * 0.72});
+        line.setDashOffset(-all * round.currentValue().toDouble());
+        p.setBrush(Qt::NoBrush);
+        p.strokePath(edge, line);
     }
 
 private:
+    QRectF box() const { return {width() / 2.0 - 34, title->y() - 88.0, 68, 68}; }
+
     QString glyph;
+    bool waiting = false;
+    QVariantAnimation round;
 };
 
 // One bar made of coloured shares, with what they mean below it.
@@ -864,14 +902,16 @@ public:
         wanted = text;
         rehighlight();
     }
+    int names = 0; // how much of every line is the container's name, which has a colour of its own
 
 protected:
     void highlightBlock(const QString &line) override {
         static const QRegularExpression time(R"(^\[?\d{4}[-/]\d\d[-/]\d\d[T ]\d\d:\d\d:\d\d\S*)"), bad(R"(\b(error|fatal|panic|exception|critical|emerg)\b)", QRegularExpression::CaseInsensitiveOption), warn(R"(\b(warn|warning)\b)", QRegularExpression::CaseInsensitiveOption);
         const auto c = Colors::now();
-        if (line.contains(bad)) setFormat(0, line.size(), c.red);
-        else if (line.contains(warn)) setFormat(0, line.size(), c.amber);
-        setFormat(0, time.match(line).capturedLength(), c.dim);
+        const QString said = line.mid(names);
+        if (said.contains(bad)) setFormat(names, said.size(), c.red);
+        else if (said.contains(warn)) setFormat(names, said.size(), c.amber);
+        setFormat(names, time.match(said).capturedLength(), c.dim);
         if (wanted.isEmpty()) return;
         QTextCharFormat mark;
         mark.setBackground(QColor(0xffd75e));
@@ -911,6 +951,7 @@ protected:
 // Rows of two fields that belong together, such as a port here and a port in the container.
 class Pairs : public QWidget {
 public:
+    std::function<void()> changed; // what is in the rows
     Pairs(const QString &left, const QString &right, const QString &add, bool folders = false) : left(left), right(right), folders(folders) {
         auto *l = new QVBoxLayout(this);
         l->setContentsMargins(0, 0, 0, 0);
@@ -941,9 +982,16 @@ public:
         l->addWidget(label("→", 1, QFont::Normal, true));
         l->addWidget(to, 1);
         auto *drop = new Button(Button::Ghost, "close", {}, "Remove");
-        connect(drop, &QPushButton::clicked, row, &QObject::deleteLater);
+        connect(drop, &QPushButton::clicked, row, [=, this] {
+            rows->removeWidget(row);
+            row->hide();
+            row->deleteLater();
+            if (changed) changed();
+        });
         l->addWidget(drop);
         rows->addWidget(row);
+        for (auto *f : {from, to}) connect(f, &QLineEdit::textChanged, this, [this] { if (changed) changed(); });
+        if (changed) changed();
         return from;
     }
     // Rows where at least one side is filled in.

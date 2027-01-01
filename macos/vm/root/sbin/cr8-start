@@ -1,10 +1,10 @@
 #!/bin/sh
-# Prepares the machine. The Mac sees this output in machine.log.
+# Prepares the machine. The Mac or Windows sees this output in machine.log.
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 mount -t devtmpfs dev /dev
 mount -t proc proc /proc
 mount -t sysfs sys /sys
-exec >/dev/hvc0 2>&1
+exec >/dev/console 2>&1
 mkdir -p /dev/pts /dev/shm /dev/mqueue
 mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /dev/pts
 mount -t tmpfs -o mode=1777 shm /dev/shm
@@ -15,7 +15,21 @@ mount -t cgroup2 cgroup2 /sys/fs/cgroup
 mount --make-rshared /
 # What does not depend on each other happens side by side: the network, the disks and the firewall.
 modules() { modprobe -a "$@" || echo "cr8: some kernel modules are missing"; }
+# What Windows says about the network and its folders. A Mac says nothing here.
+arg() { sed -n "s/.*\bcr8\.$1=\([^ ]*\).*/\1/p" /proc/cmdline; }
+net=$(arg net)
 network() {
+  if [ -n "$net" ]; then
+    ip link set lo up
+    ip link set eth0 up
+    ip addr add "${net%,*}" dev eth0
+    ip route add default via "${net#*,}"
+    echo "options timeout:1 attempts:5" > /etc/resolv.conf
+    for d in $(arg dns | tr , ' '); do echo "nameserver $d" >> /etc/resolv.conf; done
+    echo "${net#*,}" > /run/mac-address
+    touch /run/network
+    return
+  fi
   modules virtio_net af_packet
   # macOS offers IPv6 on this line, but connections over it open and then hang now and then. Containers have IPv4 only anyway.
   sysctl -qw net.ipv6.conf.eth0.disable_ipv6=1
@@ -24,15 +38,19 @@ network() {
   udhcpc -i eth0 -q -n -t 20 -T 1 -s /sbin/cr8-address || echo "cr8: no network"
   touch /run/network # the engine waits for this before the first thing that needs it
 }
-modules virtio_pci
+[ -n "$net" ] || modules virtio_pci
 network &
 modules $(grep -E '^(nf|nft|xt|br)_|^(bridge|veth|tun)$' /etc/modules-at-start) & firewall=$!
 modules $(grep -vE '^(nf|nft|xt|br)_|^(bridge|veth|tun)$' /etc/modules-at-start)
 hostname cr8
+# Containers with a network of their own get no line to the Mac or to Windows. Older kernels do not have this, and there the filter
+# for system calls does it alone.
+[ ! -e /proc/sys/net/vsock/child_ns_mode ] || echo local > /proc/sys/net/vsock/child_ns_mode
 sysctl -qw fs.inotify.max_user_watches=1048576 fs.inotify.max_user_instances=8192 vm.max_map_count=1048576 net.ipv4.ip_unprivileged_port_start=0 vm.overcommit_memory=1
 
 # Disks are told apart by the name the Mac gives them, never by their order.
-disk() { for d in /sys/block/vd*; do [ "$(cat $d/serial 2>/dev/null)" = "$1" ] && echo /dev/${d##*/} && return; done; }
+# Windows has no names, but always the same places.
+disk() { [ -n "$net" ] && { [ "$1" = data ] && for d in /sys/block/sd*; do case $(readlink $d/device) in *:0:0:1) echo /dev/${d##*/};; esac; done; return; }; for d in /sys/block/vd*; do [ "$(cat $d/serial 2>/dev/null)" = "$1" ] && echo /dev/${d##*/} && return; done; }
 data=$(disk data)
 [ -n "$data" ] || { echo "cr8: FAILED the disk is missing"; exit 1; }
 # Only a disk that was never written to gets a new file system. Anything else is left alone, also when it is damaged.
@@ -61,17 +79,26 @@ fi
 temp=$(disk temp)
 [ -n "$temp" ] && mkfs.ext4 -q -F -m 0 -O ^has_journal "$temp" && mount -o noatime "$temp" /temp
 
-# The Mac's folders, at the same place as on the Mac.
-if mount -t virtiofs mac /mac 2>/dev/null; then
+# The folders of Windows that containers use. C:\Users is /mnt/c/Users. More can come later, see guest.rs.
+if [ -n "$(arg shares)" ]; then
+  mkdir -p /run/shares && cr8 __share "$(arg shares)" /run/shares || echo "cr8: the folders of Windows cannot be used"
+  while read -r name to; do mkdir -p "$to" && cr8 __share "$name" "$to" || echo "cr8: $to cannot be used"; done < /run/shares/list
+  umount /run/shares
+fi
+# The Mac's folders, at the same place as on the Mac. More can come later, see guest.rs.
+if [ -z "$net" ] && mount -t virtiofs mac /mac 2>/dev/null; then
   for d in /mac/*; do
     to=$(echo "${d#/mac/}" | sed 's/%2F/\//g; s/%25/%/g')
     mkdir -p "$to" && mount --bind "$d" "$to"
   done
 fi
-if mount -t virtiofs rosetta /rosetta 2>/dev/null; then
+if [ -z "$net" ] && mount -t virtiofs rosetta /rosetta 2>/dev/null; then
   mount -t binfmt_misc none /proc/sys/fs/binfmt_misc 2>/dev/null
   echo ':rosetta:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00:\xff\xff\xff\xff\xff\xfe\xfe\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/rosetta/rosetta:OCF' > /proc/sys/fs/binfmt_misc/register && touch /run/rosetta
 fi
+# Linux reads this much around every place in a file that a program touches. It would be 8 MB here, and with little memory left
+# that pushed out what the next program needed: starting a few Java programs read hundreds of gigabytes.
+for f in /sys/block/vd*/queue/read_ahead_kb /sys/block/loop0/queue/read_ahead_kb /sys/class/bdi/btrfs-*/read_ahead_kb; do echo 256 > "$f"; done
 mkdir -p /var/run 2>/dev/null; ln -sf /run/cr8.sock /var/run/docker.sock
 wait $firewall
 echo "cr8: ready after $(cut -d' ' -f1 /proc/uptime) s"

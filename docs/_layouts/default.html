@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  {% include metadata.html %}
+  <link rel="icon" href="{{ '/cr8.svg' | relative_url }}">
+  {% assign version = site.time | date: '%s' %}
+  <script src="{{ '/theme.js' | relative_url }}?v={{ version }}"></script>
+  <link rel="stylesheet" href="{{ '/site.css' | relative_url }}?v={{ version }}">
+  <script defer src="{{ '/site.js' | relative_url }}?v={{ version }}"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="wrap">
+  <a class="brand" href="{{ '/' | relative_url }}"><img src="{{ '/cr8.svg' | relative_url }}" alt="" width="20" height="33">Cr8</a>
+  <nav aria-label="Main" id="navigation">
+    {% for n in site.nav %}
+    <a href="{{ n.url | relative_url }}"{% if page.url == n.url %} aria-current="page"{% assign position = forloop.index0 %}{% endif %}>{{ n.name }}</a>
+    {% endfor %}
+    <a href="{{ site.repo }}">GitHub ↗</a>
+  </nav>
+  <div class="tools">
+    <button id="theme" type="button" aria-label="Toggle dark theme">Theme</button>
+    <button id="menu" type="button" aria-expanded="false" aria-controls="navigation">Menu</button>
+  </div>
+</header>
+<main id="main">
+{% if page.lead %}
+  <div class="top">
+    <div class="wrap">
+      <div><h1>{{ page.title }}</h1><p>{{ page.lead }}</p></div>
+      {% include train.html %}
+    </div>
+  </div>
+  <div class="wrap reading">
+    <article class="text">
+      {{ content }}
+      {% if position != nil %}
+        {% assign next_index = position | plus: 1 %}
+        {% assign next_page = site.nav[next_index] %}
+        <div class="continue">
+          <a href="#main">Back to top ↑</a>
+          {% if next_page %}<a href="{{ next_page.url | relative_url }}">{{ next_page.name }} →</a>
+          {% else %}<a href="{{ '/' | relative_url }}">Home →</a>{% endif %}
+        </div>
+      {% endif %}
+    </article>
+  </div>
+{% else %}
+  {{ content }}
+{% endif %}
+</main>
+<footer><div class="wrap">
+  <a class="brand" href="{{ '/' | relative_url }}"><img src="{{ '/cr8.svg' | relative_url }}" alt="" width="20" height="33">Cr8</a>
+  <div>
+    <p>Cr8 is free and open source under the <a href="{{ site.repo }}/blob/dev/LICENSE">Apache License 2.0</a>. The <a href="{{ site.repo }}/blob/dev/TRADEMARK.md">name and logo</a> are not.</p>
+    <p><a href="{{ '/llms.txt' | relative_url }}">Text index</a> · <a href="{{ '/llms-full.txt' | relative_url }}">Full documentation (text)</a></p>
+    <p>Cr8 is not made by or connected to Docker, Inc.</p>
+  </div>
+  <a href="{{ site.repo }}">GitHub ↗</a>
+</div></footer>
+</body>
+</html>

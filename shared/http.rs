@@ -1,5 +1,7 @@
 //! Small HTTP/1 helpers over named pipes and Unix sockets.
-use crate::{Res, platform};
+use crate::Res;
+#[cfg(not(test))]
+use crate::platform;
 use http_body_util::{BodyExt, Empty, Full, combinators::UnsyncBoxBody};
 use hyper::{Method, Request, Response, StatusCode, body::Bytes, body::Incoming, header, upgrade};
 use hyper_util::rt::TokioIo;
@@ -75,13 +77,21 @@ pub async fn checked(res: Response<Incoming>) -> Res<Response<Incoming>> {
     Err(msg.unwrap_or_else(|| status.to_string()).into())
 }
 
+/// Connects to the Cr8 service. Unit tests get a stand-in, so they never talk to a real one.
+#[cfg(not(test))]
+pub async fn connect() -> std::io::Result<impl Io> {
+    platform::dial(&crate::sock()).await
+}
+#[cfg(test)]
+pub use fake::connect;
+
 /// Calls the Cr8 service.
 pub async fn call(method: Method, path: &str, body: Body) -> Res<Response<Incoming>> {
     call_with(method, path, body, &[]).await
 }
 
 pub async fn call_with(method: Method, path: &str, body: Body, headers: &[(&'static str, String)]) -> Res<Response<Incoming>> {
-    let io = platform::dial(&crate::sock()).await.map_err(|e| format!("Cr8 is not running. Run: cr8 doctor ({e})"))?;
+    let io = connect().await.map_err(|e| format!("Cr8 is not running. Run: cr8 doctor ({e})"))?;
     let mut req = request(method, path, body)?;
     for (name, value) in headers {
         req.headers_mut().insert(*name, value.parse()?);
@@ -177,4 +187,36 @@ pub fn base64_encode(b: &[u8]) -> String {
         }
     }
     out
+}
+
+/// The service in unit tests of the command line: a function that gets method, path and body, and says what to answer.
+#[cfg(test)]
+pub mod fake {
+    use super::*;
+    use std::{cell::RefCell, sync::Arc};
+
+    type Answer = Arc<dyn Fn(&str, &str, Value) -> Res<Value> + Send + Sync>;
+    thread_local!(static ANSWER: RefCell<Option<Answer>> = const { RefCell::new(None) });
+
+    /// For this test only, because each runs in a thread of its own.
+    pub fn serve(answer: impl Fn(&str, &str, Value) -> Res<Value> + Send + Sync + 'static) {
+        ANSWER.set(Some(Arc::new(answer)));
+    }
+
+    pub async fn connect() -> std::io::Result<impl Io> {
+        let answer = ANSWER.with_borrow(Clone::clone).ok_or(std::io::Error::other("this test has no service"))?;
+        let (here, there) = tokio::io::duplex(1 << 16);
+        tokio::spawn(crate::service::serve_connection(there, move |req| {
+            let answer = answer.clone();
+            async move {
+                let (method, path) = (req.method().to_string(), req.uri().to_string());
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                match answer(&method, &path, serde_json::from_slice(&body).unwrap_or_default()) {
+                    Ok(v) => reply(&v),
+                    Err(e) => fail(StatusCode::NOT_FOUND, e),
+                }
+            }
+        }));
+        Ok(here)
+    }
 }

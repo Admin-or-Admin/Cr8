@@ -20,10 +20,12 @@ use std::{
 };
 
 pub const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-const NODES: [(&str, u32, u32); 6] = [("null", 1, 3), ("zero", 1, 5), ("full", 1, 7), ("random", 1, 8), ("urandom", 1, 9), ("tty", 5, 0)];
+pub(super) const NODES: [(&str, u32, u32); 6] = [("null", 1, 3), ("zero", 1, 5), ("full", 1, 7), ("random", 1, 8), ("urandom", 1, 9), ("tty", 5, 0)];
 /// What reveals or controls the computer itself: hidden, or only readable.
 const HIDDEN: [&str; 12] = ["/proc/acpi", "/proc/asound", "/proc/interrupts", "/proc/kcore", "/proc/keys", "/proc/latency_stats", "/proc/sched_debug", "/proc/scsi", "/proc/timer_list", "/proc/timer_stats", "/sys/firmware", "/sys/devices/virtual/powercap"];
 const FIXED: [&str; 5] = ["/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"];
+/// What tools like LXCFS replace, to show a container its own limits. Nothing else in /proc can be covered.
+const REPLACED: [&str; 8] = ["/proc/cpuinfo", "/proc/diskstats", "/proc/loadavg", "/proc/meminfo", "/proc/slabinfo", "/proc/stat", "/proc/swaps", "/proc/uptime"];
 
 /// `cr8 __container JOB CONTROL`, where both are open files handed down by the engine.
 pub fn main(args: &[String]) -> u8 {
@@ -40,6 +42,9 @@ pub fn main(args: &[String]) -> u8 {
 }
 
 fn work(job: RawFd, control: RawFd) -> Res<Infallible> {
+    // Until the container's program takes over, nobody in the container may look into this process or change it.
+    // SAFETY: plain call.
+    at(ok(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong) }), "protecting the container's process")?;
     // SAFETY: the engine opened this file for us and nobody else uses it.
     let job: Job = serde_json::from_str(&io::read_to_string(unsafe { File::from_raw_fd(job) })?)?;
     let group = at(File::open(&job.cgroup), "opening the container's control group")?;
@@ -53,6 +58,9 @@ fn work(job: RawFd, control: RawFd) -> Res<Infallible> {
         files = Files::open(s)?;
         if let Some(net) = s.network {
             at(setns(net, libc::CLONE_NEWNET), "joining the container's network")?;
+        }
+        if let Some(other) = s.processes {
+            at(setns(other, libc::CLONE_NEWPID), "joining the processes of the other container")?;
         }
     }
     // It is born in its control group. Moving there afterwards makes the kernel wait for all processors.
@@ -87,6 +95,7 @@ struct Files {
     mounts: Vec<Option<OwnedFd>>,
     devices: Vec<OwnedFd>,
     nodes: Vec<OwnedFd>,
+    gifts: Vec<Option<OwnedFd>>,
 }
 
 impl Files {
@@ -106,8 +115,11 @@ impl Files {
                 }
             });
         }
-        for (from, _) in &s.devices {
-            f.devices.push(tree(Path::new(from))?);
+        for d in &s.devices {
+            f.devices.push(tree(Path::new(&d.source))?);
+        }
+        for (path, g) in &s.gifts {
+            f.gifts.push(super::devices::open_gift(path, g)?);
         }
         if rootless() {
             for (name, ..) in NODES {
@@ -119,7 +131,7 @@ impl Files {
 }
 
 /// Makes sure there is something to mount on. Runs inside the container's own root.
-fn spot(path: &Path, folder: bool) -> Res<()> {
+pub(super) fn spot(path: &Path, folder: bool) -> Res<()> {
     if folder {
         return at(std::fs::create_dir_all(path), path.display());
     }
@@ -130,6 +142,24 @@ fn spot(path: &Path, folder: bool) -> Res<()> {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => at(Err(e), path.display()),
         _ => Ok(()),
     }
+}
+
+/// Opens the place for a mount, and makes it if it is missing. Whatever is mounted goes to exactly what was opened and checked here,
+/// also if a link in the image leads somewhere else. The kernel's own files stay visible, because programs and Cr8 trust them.
+pub(super) fn open_spot(path: &Path, folder: bool, allowed: bool) -> Res<OwnedFd> {
+    use std::os::unix::fs::OpenOptionsExt;
+    spot(path, folder)?;
+    let f = at(File::options().read(true).custom_flags(libc::O_PATH).open(path), path.display())?;
+    // SAFETY: the struct is live and only read after the call filled it.
+    let kind = unsafe {
+        let mut s: libc::statfs = std::mem::zeroed();
+        at(ok(libc::fstatfs(f.as_raw_fd(), &mut s)), path.display())?;
+        s.f_type as i64
+    };
+    if !allowed && [0x9fa0, 0x6265_6572].contains(&kind) { // proc and sysfs
+        return Err(format!("{} is part of /proc or /sys, where nothing can be mounted", path.display()).into());
+    }
+    Ok(f.into())
 }
 
 fn prepare(s: &Setup, files: Files, privileged: bool) -> Res<()> {
@@ -152,9 +182,11 @@ fn prepare(s: &Setup, files: Files, privileged: bool) -> Res<()> {
         mount(kind, Path::new(target), kind, flags, data)
     };
     for (tree, target) in [(proc, "/proc"), (sys, "/sys")] {
+        no_link(target)?;
         spot(Path::new(target), true)?;
         place(&tree, Path::new(target))?;
     }
+    no_link("/dev")?;
     put("tmpfs", "/dev", libc::MS_NOSUID | libc::MS_STRICTATIME, "mode=755,size=65536k")?;
     put("devpts", "/dev/pts", libc::MS_NOSUID | libc::MS_NOEXEC, "newinstance,ptmxmode=0666,mode=0620,gid=5")?;
     put("tmpfs", "/dev/shm", safe, &format!("mode=1777,size={}", s.shm))?;
@@ -177,14 +209,6 @@ fn prepare(s: &Setup, files: Files, privileged: bool) -> Res<()> {
     for (from, to) in [("/proc/self/fd", "/dev/fd"), ("/proc/self/fd/0", "/dev/stdin"), ("/proc/self/fd/1", "/dev/stdout"), ("/proc/self/fd/2", "/dev/stderr"), ("pts/ptmx", "/dev/ptmx")] {
         std::os::unix::fs::symlink(from, to)?;
     }
-    for ((_, to), device) in s.devices.iter().zip(&files.devices) {
-        spot(Path::new(to), is_folder(device)?)?;
-        place(device, Path::new(to))?;
-    }
-    for (m, file) in s.mounts.iter().zip(&files.mounts) {
-        put_mount(m, file.as_ref())?;
-    }
-    drop(files);
     for (key, value) in &s.settings {
         let path = Path::new("/proc/sys").join(key.replace('.', "/"));
         at(std::fs::write(&path, value), format_args!("setting {key}"))?;
@@ -213,20 +237,39 @@ fn prepare(s: &Setup, files: Files, privileged: bool) -> Res<()> {
             }
         }
     }
+    // Only now what the image and the user decide, so that none of it can take the place of what was protected above.
+    for (d, device) in s.devices.iter().zip(&files.devices) {
+        let to = Path::new(&d.target);
+        place_on(device, &open_spot(to, is_folder(device)?, false)?, to)?;
+    }
+    for (m, file) in s.mounts.iter().zip(&files.mounts) {
+        put_mount(m, file.as_ref())?;
+    }
+    for ((path, g), file) in s.gifts.iter().zip(&files.gifts) {
+        super::devices::give(path, g, file.as_ref()).map_err(|e| format!("{path}: {e}"))?;
+    }
+    drop(files);
     if s.read_only {
         restrict(libc::AT_FDCWD, "/", READ_ONLY, 0, false)?;
     }
     Ok(())
 }
 
-fn is_folder(fd: &OwnedFd) -> Res<bool> {
+/// An image could make one of these a link, and what is protected would then be somewhere else.
+fn no_link(path: &str) -> Res<()> {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) { Err(format!("{path} is a link in this image, which is not allowed").into()) } else { Ok(()) }
+}
+
+pub(super) fn is_folder(fd: &OwnedFd) -> Res<bool> {
     Ok(File::from(fd.try_clone()?).metadata()?.is_dir())
 }
 
 fn put_mount(m: &Mount, file: Option<&OwnedFd>) -> Res<()> {
     let target = Path::new(&m.target);
+    // Files of /sys may only be covered with what this computer has in its own /sys, as monitoring tools want it.
+    let allowed = REPLACED.contains(&m.target.as_str()) || target.starts_with("/sys") && m.source.as_ref().is_some_and(|s| s.starts_with("/sys"));
     let Some(file) = file else {
-        spot(target, true)?;
+        let place = open_spot(target, true, false)?;
         let (mut flags, mut data) = (libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC, vec![]);
         for word in m.options.split(',').filter(|w| !w.is_empty()) {
             match word {
@@ -238,10 +281,9 @@ fn put_mount(m: &Mount, file: Option<&OwnedFd>) -> Res<()> {
                 _ => data.push(word),
             }
         }
-        return mount("tmpfs", target, "tmpfs", flags, &data.join(","));
+        return mount("tmpfs", Path::new(&format!("/proc/self/fd/{}", place.as_raw_fd())), "tmpfs", flags, &data.join(",")).map_err(|e| format!("{}: {e}", target.display()).into());
     };
-    spot(target, is_folder(file)?)?;
-    place(file, target)
+    place_on(file, &open_spot(target, is_folder(file)?, allowed)?, target)
 }
 
 /// A terminal of the container's own. The engine gets the other end.
@@ -438,8 +480,10 @@ fn filter(admin: bool) -> Vec<libc::sock_filter> {
     let op = |code: u32, jt: usize, jf: usize, k: u32| libc::sock_filter { code: code as u16, jt: jt as u8, jf: jf as u8, k };
     let (load, equal, greater, any_bit, answer) = (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, libc::BPF_JMP | libc::BPF_JGT | libc::BPF_K, libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K, libc::BPF_RET | libc::BPF_K);
     let refuse = |e: i32| libc::SECCOMP_RET_ERRNO | e as u32;
-    let half = |always: &[u32], admin_only: &[u32], clone: u32| {
+    let half = |always: &[u32], admin_only: &[u32], clone: u32, socket: u32| {
         let mut p = vec![op(load, 0, 0, 0), op(greater, 0, 1, NEWEST), op(answer, 0, 0, refuse(libc::ENOSYS))];
+        // The line between a virtual machine and its host is not for containers: folders of the Mac or of Windows come through it.
+        p.extend([op(equal, 0, 4, socket), op(load, 0, 0, 16), op(equal, 0, 1, libc::AF_VSOCK as u32), op(answer, 0, 0, refuse(libc::EAFNOSUPPORT)), op(load, 0, 0, 0)]);
         for n in always.iter().chain(if admin { &[] } else { admin_only }) {
             p.extend([op(equal, 0, 1, *n), op(answer, 0, 0, refuse(libc::EPERM))]);
         }
@@ -452,14 +496,14 @@ fn filter(admin: bool) -> Vec<libc::sock_filter> {
     };
     // The processor mode a call comes from, as the kernel names it.
     let mode = if cfg!(target_arch = "x86_64") { 0xC000_003E } else { 0xC000_00B7 };
-    let wide = half(&always, &admin_only, libc::SYS_clone as u32);
+    let wide = half(&always, &admin_only, libc::SYS_clone as u32, libc::SYS_socket as u32);
     let mut p = vec![op(load, 0, 0, 4), op(equal, 0, wide.len(), mode)];
     p.extend(wide);
     // 32-bit programs number their calls differently. On ARM they are refused, because Apple's processors cannot run them anyway.
     #[cfg(target_arch = "x86_64")]
     {
         p.extend([op(equal, 1, 0, 0x4000_0003), op(answer, 0, 0, libc::SECCOMP_RET_KILL_PROCESS)]);
-        p.extend(half(&[286, 287, 288, 374, 425, 426, 427], &[357, 336, 21, 52, 22, 217, 310, 346, 428, 429, 430, 431, 432, 433, 442, 338, 253], 120));
+        p.extend(half(&[286, 287, 288, 374, 425, 426, 427], &[357, 336, 21, 52, 22, 217, 310, 346, 428, 429, 430, 431, 432, 433, 442, 338, 253], 120, 359));
     }
     #[cfg(not(target_arch = "x86_64"))]
     p.push(op(answer, 0, 0, libc::SECCOMP_RET_KILL_PROCESS));
@@ -507,6 +551,43 @@ pub fn find_user(wanted: &str, extra: &[String], passwd: &str, group: &str) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the filter answers to a call, worked out as the kernel does it.
+    fn answer(p: &[libc::sock_filter], mode: u32, call: u32, first: u32) -> u32 {
+        let (mut a, mut i) = (0u32, 0);
+        loop {
+            let o = p[i];
+            i += 1 + match o.code as u32 {
+                0x20 => { a = match o.k { 0 => call, 4 => mode, 16 => first, k => panic!("reads {k}") }; 0 }
+                0x15 => if a == o.k { o.jt } else { o.jf },
+                0x25 => if a > o.k { o.jt } else { o.jf },
+                0x45 => if a & o.k != 0 { o.jt } else { o.jf },
+                0x06 => return o.k,
+                c => panic!("operation {c:#x}"),
+            } as usize;
+        }
+    }
+
+    #[test]
+    fn filtered_calls() {
+        let (allow, no) = (libc::SECCOMP_RET_ALLOW, |e: i32| libc::SECCOMP_RET_ERRNO | e as u32);
+        let mode = if cfg!(target_arch = "x86_64") { 0xC000_003E } else { 0xC000_00B7 };
+        for admin in [false, true] {
+            let p = filter(admin);
+            let ask = |call: libc::c_long, first: i32| answer(&p, mode, call as u32, first as u32);
+            assert!(p.len() < 256);
+            assert_eq!(ask(libc::SYS_socket, libc::AF_INET), allow);
+            assert_eq!(ask(libc::SYS_socket, libc::AF_UNIX), allow);
+            assert_eq!(ask(libc::SYS_socket, libc::AF_VSOCK), no(libc::EAFNOSUPPORT));
+            assert_eq!(ask(libc::SYS_read, 0), allow);
+            assert_eq!(ask(libc::SYS_keyctl, 0), no(libc::EPERM));
+            assert_eq!(ask(libc::SYS_mount, 0), if admin { allow } else { no(libc::EPERM) });
+            assert_eq!(ask(libc::SYS_clone, libc::CLONE_NEWUSER), if admin { allow } else { no(libc::EPERM) });
+            assert_eq!(ask(libc::SYS_clone, libc::SIGCHLD), allow);
+            #[cfg(target_arch = "x86_64")]
+            assert_eq!([libc::AF_INET, libc::AF_VSOCK].map(|f| answer(&p, 0x4000_0003, 359, f as u32)), [allow, no(libc::EAFNOSUPPORT)]);
+        }
+    }
 
     #[test]
     fn users() {

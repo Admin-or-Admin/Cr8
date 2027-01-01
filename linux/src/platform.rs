@@ -2,6 +2,8 @@
 use crate::{Config, Res, guest, http::Body, service::Engine, sock};
 use hyper::{Request, Response, body::Incoming};
 use std::{
+    fs::File,
+    os::{fd::{AsRawFd, FromRawFd}, unix::fs::OpenOptionsExt},
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
@@ -34,6 +36,46 @@ pub fn default_data() -> PathBuf {
     "/var/lib/cr8".into()
 }
 pub fn hide_window(_: &mut tokio::process::Command) {}
+
+/// Finds something in a folder that containers write to. We are root and they could put a link anywhere, at any time, so
+/// each step starts from the folder before it and follows none. Nothing is opened yet: that alone can set off a device.
+fn inside(dir: &Path, parts: &[String]) -> Res<File> {
+    let mut at = File::options().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY).open(dir)?;
+    for part in parts {
+        let name = std::ffi::CString::new(part.as_str())?;
+        // SAFETY: the name is NUL-terminated and outlives the call; the new descriptor is ours alone.
+        at = unsafe {
+            let fd = libc::openat(at.as_raw_fd(), name.as_ptr(), libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            if fd < 0 {
+                return Err(format!("{}: {}", parts.join("/"), std::io::Error::last_os_error()).into());
+            }
+            File::from_raw_fd(fd)
+        };
+    }
+    Ok(at)
+}
+
+fn opened(f: &File) -> PathBuf {
+    format!("/proc/self/fd/{}", f.as_raw_fd()).into()
+}
+
+/// A folder inside another one, and the path to list it by, which is good for as long as the first is kept.
+pub fn folder_inside(dir: &Path, parts: &[String]) -> Res<(File, PathBuf)> {
+    let f = inside(dir, parts)?;
+    if !f.metadata()?.is_dir() {
+        return Err(format!("{} is not a folder", parts.join("/")).into());
+    }
+    let path = opened(&f);
+    Ok((f, path))
+}
+
+pub fn file_inside(dir: &Path, parts: &[String]) -> Res<File> {
+    let f = inside(dir, parts)?;
+    if !f.metadata()?.is_file() {
+        return Err(format!("{} is not a file", parts.join("/")).into());
+    }
+    Ok(File::open(opened(&f))?)
+}
 
 pub fn run_daemon(cfg: Config) -> Res<u8> {
     // Otherwise every thread gets a heap of its own, and each keeps some memory.
@@ -214,7 +256,33 @@ pub async fn before(engine: &Arc<Engine>, req: Request<Incoming>) -> Result<Resp
     if guest::is_guest() && req.uri().path().starts_with("/_vm/") { Ok(guest::handle(engine, req).await) } else { Err(req.into()) }
 }
 
+/// Containers are in networks of this computer.
+pub async fn reach(_: &Arc<Engine>, ip: &str, port: u16) -> Res<Box<dyn crate::http::Io>> {
+    Ok(Box::new(tokio::net::TcpStream::connect((ip, port)).await?))
+}
+
 pub async fn visit(talk: impl Future<Output = ()>) {
     talk.await;
 }
 pub fn closing() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn follows_no_links_out_of_a_volume() {
+        let dir = std::env::temp_dir().join(format!("cr8-inside-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("d/sub")).unwrap();
+        std::fs::write(dir.join("d/sub/f"), "hi").unwrap();
+        std::os::unix::fs::symlink("/etc", dir.join("d/out")).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", dir.join("d/file")).unwrap();
+        let at = |p: &str| p.split('/').map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(std::io::read_to_string(file_inside(&dir, &at("d/sub/f")).unwrap()).unwrap(), "hi");
+        let (_open, path) = folder_inside(&dir, &at("d/sub")).unwrap();
+        assert_eq!(std::fs::read_dir(path).unwrap().count(), 1);
+        assert!(folder_inside(&dir, &at("d/out")).is_err() && file_inside(&dir, &at("d/file")).is_err() && file_inside(&dir, &at("d/out/passwd")).is_err());
+        assert!(file_inside(&dir, &at("d/sub")).is_err() && folder_inside(&dir, &at("d/sub/f")).is_err() && file_inside(&dir, &at("d/none")).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
