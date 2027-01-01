@@ -569,13 +569,9 @@ mod tests {
     /// A folder with these files, and what is found in it.
     fn found(name: &str, files: &[(&str, &str)]) -> Res<Option<Plan>> {
         let dir = std::env::temp_dir().join(format!("cr8-detect-{}-{name}", std::process::id()));
-        // Another test changes the umask for a moment, and a folder made just then cannot be used.
-        let make = || files.iter().try_for_each(|(f, t)| std::fs::create_dir_all(dir.join(f).parent().unwrap()).and_then(|()| std::fs::write(dir.join(f), t)));
-        for _ in 0..100 {
-            let _ = std::fs::remove_dir_all(&dir);
-            if make().is_ok() {
-                break;
-            }
+        for (f, text) in files {
+            std::fs::create_dir_all(dir.join(f).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(f), text).unwrap();
         }
         let out = look(&dir);
         std::fs::remove_dir_all(&dir).unwrap();

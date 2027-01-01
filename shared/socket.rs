@@ -54,6 +54,9 @@ mod tests {
     #[test]
     fn only_for_its_owner() {
         use std::os::unix::fs::MetadataExt;
+        if !crate::app::alone() {
+            return;
+        }
         let path = std::env::temp_dir().join(format!("cr8-private-{}.sock", std::process::id()));
         crate::runtime().block_on(async {
             // SAFETY: plain call.
