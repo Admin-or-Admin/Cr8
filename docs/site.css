@@ -118,6 +118,11 @@ header nav [aria-current] {
 .button:hover {
   text-decoration: underline;
 }
+video {
+  display: block;
+  width: 100%;
+  height: auto;
+}
 picture img {
   display: block;
   margin: 36px auto 0;
@@ -305,12 +310,24 @@ header {
   .express {
     overflow: hidden;
     isolation: isolate;
+    /* The train stands at the bottom of the window, so it is seen without scrolling. */
+    display: flex;
+    flex-direction: column;
+    min-height: min(100svh - 74px, 52vw);
+  }
+  .express .launch {
+    width: min(100% - 40px, 1280px);
+    padding-block: clamp(20px, 4svh, 70px) 12px;
+  }
+  .express .railway {
+    margin-top: 0;
   }
   .express .launch {
     position: relative;
     z-index: 1;
   }
   .express .journey {
+    margin-top: auto;
     overflow: visible;
   }
   .express .crane {

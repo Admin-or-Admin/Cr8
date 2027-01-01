@@ -891,7 +891,23 @@ impl Native {
         if c.running() {
             return Err(Fail(StatusCode::NOT_MODIFIED, String::new()));
         }
-        let r = self.launch(c, busy).await;
+        let mut r = self.launch(c, busy).await;
+        // "The driver was not loaded because it failed its initialization call": its disk is broken and will never work.
+        // One that has never run has nothing on it yet, so it gets another.
+        if let Err(e) = &r
+            && e.to_string().contains("-2147024249")
+            && c.meta().started == 0
+        {
+            eprintln!("{}: {e}, trying again with a new disk", c.meta().name);
+            let busy = c.busy.clone().lock_owned().await;
+            if !c.running() && !c.gone.load(SeqCst) {
+                let (disk, parents) = (c.disk(), self.layer_dirs(&c.meta().layers));
+                r = match blocking(move || os::remove_tree(&disk).and_then(|()| os::create_writable(&disk, &parents))).await {
+                    Ok(()) => self.launch(c, busy).await,
+                    Err(e) => Err(e),
+                };
+            }
+        }
         let r = r.map_err(|e| if platform::restart_needed() { "Windows needs one restart to finish turning on its Containers feature. After that this will work.".into() } else { e });
         if let Err(e) = &r {
             c.change(|m| (m.running, m.error, m.exit_code, m.finished) = (false, e.to_string(), start_failure(&e.to_string()), now()));
