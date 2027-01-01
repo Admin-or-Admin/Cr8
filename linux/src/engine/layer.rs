@@ -673,7 +673,7 @@ fn tidy_name(from: &Path, name: &Path) -> Option<String> {
     for c in from.join(name).components() {
         match c {
             Component::Normal(n) => out.push(n),
-            Component::ParentDir => if !out.pop() { return None },
+            Component::ParentDir if !out.pop() => return None,
             _ => {}
         }
     }
