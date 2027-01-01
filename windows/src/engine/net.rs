@@ -125,15 +125,21 @@ pub fn connect(id: &str, ports: &[(String, String, u16, u16)]) -> Res<Address> {
     result
 }
 
-/// What went through the network card of a container so far.
+#[link(name = "vmcompute", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn HNSCall(method: *const u16, path: *const u16, request: *const u16, response: *mut PWSTR) -> HRESULT;
+}
+
+/// What went through the network card of a container so far. The newer HcnQueryEndpointStats leaves the numbers out.
 pub fn traffic(id: &str) -> Res<Value> {
-    let (mut end, mut stats, query) = (null_mut(), null_mut(), wide(&json!({ "SchemaVersion": { "Major": 2, "Minor": 0 } })));
-    // SAFETY: the id and the out pointers are live locals, the query is NUL-terminated, and the card is closed once.
-    call("finding the network card failed", |e| unsafe { HcnOpenEndpoint(&guid(id), &mut end, e) })?;
-    let read = call("reading the network card failed", |e| unsafe { HcnQueryEndpointStats(end, query.as_ptr(), &mut stats, e) });
-    unsafe { HcnCloseEndpoint(end) };
-    read?;
-    Ok(serde_json::from_str(&take_text(stats))?)
+    let text = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (method, path, mut answer) = (text("GET"), text(&format!("/endpointstats/{}", namespace(id))), null_mut());
+    // SAFETY: the texts are NUL-terminated and outlive the call, and the out pointer is a live local.
+    let hr = unsafe { HNSCall(method.as_ptr(), path.as_ptr(), [0].as_ptr(), &mut answer) };
+    let answer = take_text(answer);
+    check("reading the network card failed", hr)?;
+    let mut v: Value = serde_json::from_str(&answer)?;
+    if v["Success"] == true { Ok(v["Output"].take()) } else { Err(format!("reading the network card failed: {}", v["Error"]).into()) }
 }
 
 pub fn namespace(id: &str) -> String {
