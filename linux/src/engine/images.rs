@@ -1,6 +1,6 @@
 //! Files going in and out: docker cp, commit, import, export, save, load and push.
 use super::{
-    api::{feed, is_on, json_in, streaming},
+    api::{feed, is_on, json_in, parts, streaming},
     build,
     layer::{self, How},
     sys::{Root, inside},
@@ -8,18 +8,93 @@ use super::{
 };
 use crate::http::{Body, empty, query, reply};
 use http_body_util::BodyExt;
-use hyper::{Method, Request, Response, body::Incoming};
-use std::{fs::File, io::Write, os::unix::fs::MetadataExt};
+use hyper::{Method, Request, Response};
+use std::{fs::File, io::{Read, Write}, os::unix::fs::MetadataExt};
 
-/// Sends what is written to it to a client. Fails once the client is gone.
-struct Sink(mpsc::Sender<Bytes>);
+/// Sends what is written to it to a client, in larger pieces. Fails once the client is gone.
+struct Sink(mpsc::Sender<Res<Bytes>>, Vec<u8>);
 impl Write for Sink {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.blocking_send(Bytes::copy_from_slice(b)).map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+        self.1.extend_from_slice(b);
+        if self.1.len() >= 64 << 10 {
+            self.flush()?;
+        }
         Ok(b.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
+        if !self.1.is_empty() {
+            self.0.blocking_send(Ok(std::mem::replace(&mut self.1, Vec::with_capacity(72 << 10)).into())).map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+        }
         Ok(())
+    }
+}
+
+/// An upload while it arrives, and the piece that is being read. An empty piece is its end: without one it was cut off.
+struct Upload(mpsc::Receiver<Bytes>, Option<Bytes>);
+impl Read for Upload {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let piece = match &mut self.1 {
+            Some(p) => p,
+            None => self.1.insert(self.0.blocking_recv().ok_or_else(|| std::io::Error::other("the upload was cut off"))?),
+        };
+        let n = buf.len().min(piece.len());
+        buf[..n].copy_from_slice(&piece.split_to(n));
+        if n > 0 && piece.is_empty() {
+            self.1 = None;
+        }
+        Ok(n)
+    }
+}
+
+/// Lets a thread work with an upload while it arrives.
+async fn receive<T: Send + 'static>(req: Request<Body>, work: impl FnOnce(Upload) -> Res<T> + Send + 'static) -> Res<T> {
+    let (upload, arriving) = upload(req);
+    tokio::join!(blocking(move || work(upload)), arriving).0
+}
+
+/// An upload, and what has to run beside whoever reads it.
+fn upload(req: Request<Body>) -> (Upload, impl Future<Output = ()>) {
+    let (tx, rx) = mpsc::channel(4);
+    let mut body = req.into_body();
+    let arriving = async move {
+        while let Some(frame) = body.frame().await {
+            let Ok(frame) = frame else { return };
+            if let Ok(data) = frame.into_data() && !data.is_empty() {
+                let _ = tx.send(data).await; // read to the end also when the work is over, or the client sees no answer
+            }
+        }
+        let _ = tx.send(Bytes::new()).await;
+    };
+    (Upload(rx, None), arriving)
+}
+
+/// What was in an archive of images.
+enum Found {
+    File(Vec<u8>),
+    Link(String),
+    /// Unpacked, with the size of its files and its checksum.
+    Layer(Scratch, u64, String),
+    /// It became this layer, of this size.
+    Used(String, u64),
+    /// Skipped, because we have it.
+    Here,
+}
+
+/// Follows links, which some archives have for layers that are in there twice.
+fn target(found: &HashMap<String, Found>, name: &str) -> String {
+    let mut name = name.trim_start_matches("./");
+    for _ in 0..8 {
+        if let Some(Found::Link(to)) = found.get(name) {
+            name = to;
+        }
+    }
+    name.to_owned()
+}
+
+fn file<'a>(found: &'a HashMap<String, Found>, name: &str) -> Res<&'a [u8]> {
+    match found.get(&target(found, name)) {
+        Some(Found::File(f)) => Ok(f),
+        _ => Err(format!("{name} is missing in this archive").into()),
     }
 }
 
@@ -72,27 +147,25 @@ impl Native {
         Ok(Scratch(self.temp.join(new_id()?)))
     }
 
-    /// Writes an upload to disk first, because unpacking is slow work for another thread.
-    pub(super) async fn spool(&self, req: Request<Incoming>) -> Res<Scratch> {
-        let path = self.passing()?;
-        let mut file = tokio::fs::File::create(&path.0).await?;
-        let mut body = req.into_body();
-        while let Some(frame) = body.frame().await {
-            if let Ok(data) = frame?.into_data() {
-                file.write_all(&data).await?;
-            }
-        }
-        file.flush().await?;
-        Ok(path)
+    /// Unpacks an upload into this new folder while it arrives, so that the archive itself is never stored.
+    pub(super) async fn unpack_upload(&self, req: Request<Body>, dir: Scratch, how: How) -> Res<Scratch> {
+        receive(req, move |upload| {
+            std::fs::create_dir_all(&dir.0)?;
+            layer::unpack_archive(upload, Root::Folder(&dir.0), Path::new("/"), &how)?;
+            Ok(dir)
+        })
+        .await
     }
 
     /// Works on a container's files: with its volumes while it runs, otherwise on its disk.
     async fn in_container<T: Send + 'static>(&self, c: &Arc<Container>, f: impl FnOnce(Root) -> Res<T> + Send + 'static) -> Res<T> {
+        c.settled().await;
         let system = c.run.lock().unwrap().as_ref().map(|r| r.system.clone());
         if let Some(s) = system {
             return blocking(move || f(Root::Process(s.main()?))).await;
         }
-        let busy = c.busy.clone().lock_owned().await;
+        // None: it started just now, so its disk is in use.
+        let busy = c.at_rest().await.ok_or("the container is starting. Try again")?;
         let (disk, parents) = (c.disk(), self.layer_dirs(&c.meta().layers));
         blocking(move || {
             let _busy = busy; // so that it cannot start or go away meanwhile
@@ -104,7 +177,7 @@ impl Native {
         .await
     }
 
-    pub(super) async fn archive(self: &Arc<Self>, req: Request<Incoming>, c: Arc<Container>) -> Api<Response<Body>> {
+    pub(super) async fn archive(self: &Arc<Self>, req: Request<Body>, c: Arc<Container>) -> Api<Response<Body>> {
         let path = query(req.uri(), "path");
         if path.is_empty() {
             return Err(bad("path cannot be empty"));
@@ -113,13 +186,12 @@ impl Native {
         if req.method() == Method::PUT {
             // Without this option files belong to root, as docker cp promises.
             let owner = if is_on(&req, "copyUIDGID") { None } else { Some((0, 0)) };
-            let upload = self.spool(req).await?;
-            self.in_container(&c, move |root| {
+            let (upload, arriving) = upload(req);
+            let unpacked = self.in_container(&c, move |root| {
                 inside(root, || if path.is_dir() { Ok(()) } else { Err(format!("Could not find the file {} in container", path.display()).into()) })?;
-                layer::unpack_archive(File::open(&upload.0)?, root, &path, &How { owner, ..Default::default() })
-            })
-            .await
-            .map_err(|e| if e.to_string().starts_with("Could not find") { missing(e) } else { bad(e) })?;
+                layer::unpack_archive(upload, root, &path, &How { owner, ..Default::default() })
+            });
+            tokio::join!(unpacked, arriving).0.map_err(|e| if e.to_string().starts_with("Could not find") { missing(e) } else { bad(e) })?;
             return Ok(Response::new(empty()));
         }
         let shown = path.clone();
@@ -138,22 +210,28 @@ impl Native {
 
     /// Streams a file or folder of a container as an archive. The whole disk is `/`.
     pub(super) fn send_files(self: &Arc<Self>, c: Arc<Container>, path: PathBuf) -> Body {
-        let (tx, body) = feed();
+        let (tx, body) = parts();
         let n = self.clone();
         tokio::spawn(async move {
             // "/etc/." asks for the contents without the folder's name; Rust drops that dot, so look at the text.
             let name = if path.as_os_str().to_string_lossy().ends_with("/.") { PathBuf::new() } else { path.file_name().map(PathBuf::from).unwrap_or_default() };
-            let sent = n.in_container(&c, move |root| inside(root, || layer::pack(Sink(tx), &[(path, name)], &How::default())));
+            let out = Sink(tx.clone(), vec![]);
+            let sent = n.in_container(&c, move |root| inside(root, || layer::pack(out, &[(path, name)], &How::default())));
             if let Err(e) = sent.await {
                 eprintln!("copying from a container: {e}");
+                let _ = tx.send(Err(e)).await;
             }
         });
         body
     }
 
     /// Takes a folder over as a layer on top of others. Returns its name and its checksum.
-    pub(super) fn commit_layer(&self, dir: &Path, below: Option<&String>) -> Res<(String, String)> {
-        let diff = layer::checksum(dir)?;
+    /// `known`: the size and checksum, if it was just unpacked from an archive.
+    pub(super) fn commit_layer(&self, dir: &Path, below: Option<&String>, known: Option<(u64, String)>) -> Res<(String, String)> {
+        let (size, diff) = match known {
+            Some((size, diff)) => (size, diff),
+            None => (api::folder_size(dir), layer::checksum(dir)?),
+        };
         let chain = match below {
             None => diff.trim_start_matches("sha256:").to_owned(),
             Some(b) => hex(&Sha256::digest(format!("sha256:{b} {diff}"))),
@@ -162,7 +240,7 @@ impl Native {
         if !note.exists() {
             layer::remove_tree(&to)?;
             std::fs::rename(dir, &to)?;
-            save(&note, &json!({ "size": api::folder_size(&to) }))?;
+            save(&note, &json!({ "size": size }))?;
         }
         Ok((chain, diff))
     }
@@ -173,13 +251,13 @@ impl Native {
         {
             let mut images = self.images.lock().unwrap();
             for i in images.iter_mut() {
-                i.tags.retain(|t| !tags.contains(t));
+                Arc::make_mut(i).tags.retain(|t| !tags.contains(t));
             }
             match images.iter_mut().find(|i| i.id == id) {
-                Some(i) => i.tags.extend(tags.iter().cloned()),
+                Some(i) => Arc::make_mut(i).tags.extend(tags.iter().cloned()),
                 None => {
                     let size = layers.iter().map(|l| self.layer_size(l)).sum();
-                    images.push(Image { id: id.clone(), config, layers, size, tags: tags.to_vec(), digests: vec![], used: now() });
+                    images.push(Arc::new(Image { id: id.clone(), config, layers, size, tags: tags.to_vec(), digests: vec![], used: now() }));
                 }
             }
         }
@@ -190,8 +268,9 @@ impl Native {
         Ok(id)
     }
 
-    pub(super) async fn commit(self: &Arc<Self>, req: Request<Incoming>) -> Api<Value> {
-        let q = |k: &str| query(req.uri(), k);
+    pub(super) async fn commit(self: &Arc<Self>, req: Request<Body>) -> Api<Value> {
+        let uri = req.uri().clone();
+        let q = |k: &str| query(&uri, k);
         let (c, repo, tag, comment, author, changes, pause) = (self.find(&q("container"))?, q("repo"), q("tag"), q("comment"), q("author"), q("changes"), !["0", "false"].contains(&q("pause").as_str()));
         let tags = named(&repo, &tag)?;
         let m = c.meta();
@@ -215,7 +294,7 @@ impl Native {
         let made = blocking(move || {
             let copy = n.scratch()?;
             layer::transfer(Root::Folder(&disk.join("upper")), &[("/".into(), PathBuf::new())], Root::Folder({ std::fs::create_dir(&copy.0)?; &copy.0 }), Path::new("/"), &How { layer: true, ..Default::default() })?;
-            n.commit_layer(&copy.0, below.as_ref())
+            n.commit_layer(&copy.0, below.as_ref(), None)
         })
         .await;
         if let Some(s) = &system {
@@ -223,18 +302,19 @@ impl Native {
         }
         let (chain, diff) = made?;
         // The image may be gone by name, but its layers are still here as long as the container is.
-        let mut config = self.image(&m.image_id).map(|i| i.config).unwrap_or_else(|_| json!({ "architecture": ARCH, "os": OS, "rootfs": { "type": "layers", "diff_ids": [] } }));
+        let mut config = self.image(&m.image_id).map(|i| i.config.clone()).unwrap_or_else(|_| json!({ "architecture": ARCH, "os": OS, "rootfs": { "type": "layers", "diff_ids": [] } }));
         (config["config"], config["created"], config["author"]) = (settings, json!(stamp(now())), json!(author));
         build::push_to(&mut config["rootfs"]["diff_ids"], json!(diff));
         build::push_to(&mut config["history"], json!({ "created": stamp(now()), "created_by": arguments(&m.config).join(" "), "comment": comment, "author": author }));
-        let id = self.add_image(config, [m.layers, vec![chain]].concat(), &tags)?;
+        let id = self.add_image(config, [&m.layers[..], &[chain]].concat(), &tags)?;
         self.container_event(&c, "commit", json!({ "imageID": id }));
         Ok(json!({ "Id": id }))
     }
 
     /// `docker import`: a plain archive of files becomes an image with one layer.
-    pub(super) async fn import_files(self: &Arc<Self>, req: Request<Incoming>) -> Api<Response<Body>> {
-        let q = |k: &str| query(req.uri(), k);
+    pub(super) async fn import_files(self: &Arc<Self>, req: Request<Body>) -> Api<Response<Body>> {
+        let uri = req.uri().clone();
+        let q = |k: &str| query(&uri, k);
         let (from, repo, tag, message) = (q("fromSrc"), q("repo"), q("tag"), q("message"));
         if from != "-" {
             return Err(bad("Cr8 imports files only. Download the address first"));
@@ -245,16 +325,17 @@ impl Native {
             build::change(&mut settings, &crate::http::dec(&change.replace('+', " "))).map_err(bad)?;
         }
         let tags = named(&repo, &tag)?;
-        let upload = self.spool(req).await?;
-        let _one = self.pulling.write().await;
         let n = self.clone();
-        let (chain, diff) = blocking(move || {
+        let (dir, known) = receive(req, move |upload| {
             let dir = n.scratch()?;
-            layer::unpack_layer(File::open(&upload.0)?, None, &dir.0, |_| true)?;
-            n.commit_layer(&dir.0, None)
+            let known = layer::unpack_stream(upload, &dir.0)?;
+            Ok((dir, known))
         })
         .await
         .map_err(bad)?;
+        let _one = self.pulling.write().await;
+        let n = self.clone();
+        let (chain, diff) = blocking(move || n.commit_layer(&dir.0, None, Some(known))).await.map_err(bad)?;
         let time = stamp(now());
         let config = json!({ "architecture": ARCH, "os": OS, "created": time, "config": settings, "rootfs": { "type": "layers", "diff_ids": [diff] }, "history": [{ "created": time, "comment": crate::first(&message, "Imported from -") }] });
         let id = self.add_image(config, vec![chain], &tags)?;
@@ -263,7 +344,7 @@ impl Native {
 
     /// `docker save`: an archive that `docker load` reads here and everywhere else.
     pub(super) fn save_archive(self: &Arc<Self>, names: Vec<String>) -> Api<Response<Body>> {
-        let mut wanted: Vec<(Image, Vec<String>)> = vec![];
+        let mut wanted: Vec<(Arc<Image>, Vec<String>)> = vec![];
         for name in names {
             let i = self.image(&name)?;
             let tag: Vec<String> = Ref::parse(&name).ok().map(|r| r.full()).filter(|t| i.tags.contains(t)).into_iter().collect();
@@ -272,87 +353,112 @@ impl Native {
                 None => wanted.push((i, tag)),
             }
         }
-        let (tx, body) = feed();
+        let (tx, body) = parts();
         let n = self.clone();
-        tokio::spawn(blocking(move || {
-            let dir = n.scratch()?;
-            std::fs::create_dir(&dir.0)?;
-            let (mut list, mut done) = (vec![], HashMap::<String, String>::new());
-            for (image, tags) in wanted {
-                let (mut config, mut files, mut diffs) = (image.config, vec![], vec![]);
-                for l in &image.layers {
-                    let file = format!("{l}.tar");
-                    if !done.contains_key(l) {
-                        done.insert(l.clone(), n.write_layer(l, File::create(dir.0.join(&file))?)?);
+        tokio::spawn(async move {
+            let (n, mut out) = (n.clone(), tar::Builder::new(Sink(tx.clone(), vec![])));
+            let sent = blocking(move || {
+                // Straight to the client. An archive says first how long each file is, so every layer is measured before.
+                let add = |out: &mut tar::Builder<Sink>, name: &str, size: u64, data: &[u8]| -> Res<()> {
+                    let mut h = tar::Header::new_gnu();
+                    h.set_size(size);
+                    h.set_mode(0o644);
+                    Ok(out.append_data(&mut h, name, data)?)
+                };
+                let (mut list, mut done) = (vec![], HashMap::<String, String>::new());
+                for (image, tags) in wanted {
+                    let (mut config, mut files, mut diffs) = (image.config.clone(), vec![], vec![]);
+                    for l in &image.layers {
+                        let file = format!("{l}.tar");
+                        if !done.contains_key(l) {
+                            let size = layer::packed_size(&n.layer_dir(l))?;
+                            add(&mut out, &file, size, &[])?;
+                            let (diff, real) = n.write_layer(l, out.get_mut())?;
+                            if real != size {
+                                return Err(format!("the layer {l} changed while it was read").into());
+                            }
+                            done.insert(l.clone(), diff);
+                        }
+                        diffs.push(done[l].clone());
+                        files.push(file);
                     }
-                    diffs.push(done[l].clone());
-                    files.push(file);
+                    config["rootfs"]["diff_ids"] = json!(diffs);
+                    let raw = serde_json::to_vec(&config)?;
+                    let name = format!("{}.json", hex(&Sha256::digest(&raw)));
+                    add(&mut out, &name, raw.len() as u64, &raw)?;
+                    list.push(json!({ "Config": name, "RepoTags": tags, "Layers": files }));
                 }
-                config["rootfs"]["diff_ids"] = json!(diffs);
-                let raw = serde_json::to_vec(&config)?;
-                let name = format!("{}.json", hex(&Sha256::digest(&raw)));
-                std::fs::write(dir.0.join(&name), raw)?;
-                list.push(json!({ "Config": name, "RepoTags": tags, "Layers": files }));
+                let raw = serde_json::to_vec(&list)?;
+                add(&mut out, "manifest.json", raw.len() as u64, &raw)?;
+                Ok(out.into_inner()?.flush()?)
+            });
+            if let Err(e) = sent.await {
+                eprintln!("saving images: {e}");
+                let _ = tx.send(Err(e)).await;
             }
-            std::fs::write(dir.0.join("manifest.json"), serde_json::to_vec(&list)?)?;
-            layer::pack(Sink(tx), &[(dir.0.clone(), PathBuf::new())], &How::default())
-        }));
+        });
         Ok(streaming("application/x-tar", body))
     }
 
-    /// Writes a layer as an archive and returns its checksum. It can differ from the one it was downloaded with,
+    /// Writes a layer as an archive and returns its checksum and length. It can differ from the one it was downloaded with,
     /// because the order of files in an archive is not kept; the files themselves are the same.
-    fn write_layer(&self, name: &str, mut out: impl Write) -> Res<String> {
-        struct Both<'a, W>(&'a mut W, Sha256);
+    fn write_layer(&self, name: &str, mut out: impl Write) -> Res<(String, u64)> {
+        struct Both<'a, W>(&'a mut W, Sha256, u64);
         impl<W: Write> Write for Both<'_, W> {
             fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
                 self.0.write_all(b)?;
                 self.1.update(b);
+                self.2 += b.len() as u64;
                 Ok(b.len())
             }
             fn flush(&mut self) -> std::io::Result<()> {
                 self.0.flush()
             }
         }
-        let mut both = Both(&mut out, Sha256::new());
+        let mut both = Both(&mut out, Sha256::new(), 0);
         layer::pack(&mut both, &[(self.layer_dir(name), PathBuf::new())], &How { layer: true, ..Default::default() })?;
-        Ok(format!("sha256:{}", hex(&both.1.finalize())))
+        Ok((format!("sha256:{}", hex(&both.1.finalize())), both.2))
     }
 
-    pub(super) async fn load(self: &Arc<Self>, req: Request<Incoming>) -> Api<Response<Body>> {
-        let upload = self.spool(req).await?;
+    pub(super) async fn load(self: &Arc<Self>, req: Request<Body>) -> Api<Response<Body>> {
+        let n = self.clone();
+        let mut found = receive(req, move |upload| n.take_apart(upload)).await.map_err(bad)?;
         let _one = self.pulling.write().await;
         let n = self.clone();
         let names = blocking(move || {
-            let dir = n.scratch()?;
-            std::fs::create_dir(&dir.0)?;
-            layer::unpack_archive(File::open(&upload.0)?, Root::Folder(&dir.0), Path::new("/"), &How { owner: Some((0, 0)), ..Default::default() })?;
-            // Opened with the archive's folder as root, so a link in it cannot point at this computer's files.
-            let open = |name: &str| inside(Root::Folder(&dir.0), || File::open(Path::new("/").join(name)).map_err(|e| format!("{name}: {e}").into()));
-            let list: Vec<Value> = serde_json::from_reader(open("manifest.json").map_err(|_| "this is not an image archive from docker save. For a plain archive of files use: cr8 import")?)?;
+            let list: Vec<Value> = serde_json::from_slice(file(&found, "manifest.json").map_err(|_| "this is not an image archive from docker save. For a plain archive of files use: cr8 import")?)?;
             let mut names = vec![];
             for i in list {
-                let config: Value = serde_json::from_reader(open(i["Config"].as_str().unwrap_or(""))?)?;
+                let config: Value = serde_json::from_slice(file(&found, i["Config"].as_str().unwrap_or(""))?)?;
                 let (files, diffs) = (strings(&i["Layers"]), strings(&config["rootfs"]["diff_ids"]));
-                if config["os"] != OS || !runs(config["architecture"].as_str().unwrap_or("")) || files.len() != diffs.len() {
+                if config["os"] != OS || !runs(config["architecture"].as_str().unwrap_or("")) || files.len() != diffs.len() || !diffs.iter().all(|d| is_checksum(d)) {
                     return Err(format!("this image is not made for {OS} on {ARCH}, or it is damaged").into());
                 }
-                let mut chains: Vec<String> = vec![];
-                for (file, diff) in files.iter().zip(&diffs) {
-                    let to = n.scratch()?;
-                    layer::import(open(file)?, None, &to.0, &[], diff, |_| true)?;
-                    let below = chains.last().cloned();
-                    let (chain, own) = n.commit_layer(&to.0, below.as_ref())?;
-                    if own != *diff {
-                        // Keep the name everyone else has for this layer, so a later download finds it.
-                        let right = chain_ids(&diffs[..=chains.len()]).pop().unwrap();
-                        if right != chain {
-                            n.rename_layer(&chain, &right)?;
-                        }
-                        chains.push(right);
-                        continue;
+                let chains = chain_ids(&diffs);
+                for (i, (name, diff)) in files.iter().zip(&diffs).enumerate() {
+                    if n.have_layer(&chains[i]) {
+                        continue; // came with another image
                     }
-                    chains.push(chain);
+                    let name = target(&found, name);
+                    let below = i.checked_sub(1).map(|b| &chains[b]);
+                    let to = match found.get(&name) {
+                        Some(Found::Layer(_, _, got)) if got != diff => return Err("a layer does not match its checksum".into()),
+                        Some(Found::Layer(dir, size, _)) => {
+                            n.commit_layer(&dir.0, below, Some((*size, diff.clone())))?;
+                            Found::Used(chains[i].clone(), *size)
+                        }
+                        // The same files on top of something else, which makes it another layer.
+                        Some(Found::Used(other, size)) => {
+                            let copy = n.scratch()?;
+                            std::fs::create_dir(&copy.0)?;
+                            layer::transfer(Root::Folder(&n.layer_dir(other)), &[("/".into(), PathBuf::new())], Root::Folder(&copy.0), Path::new("/"), &How { layer: true, ..Default::default() })?;
+                            n.commit_layer(&copy.0, below, Some((*size, diff.clone())))?;
+                            continue;
+                        }
+                        Some(Found::Here) => return Err("one of these layers was deleted meanwhile. Load the archive again".into()),
+                        _ => return Err(format!("{name} is missing in this archive").into()),
+                    };
+                    found.insert(name, to);
                 }
                 let tags = strings(&i["RepoTags"]).iter().map(|t| Ok(Ref::parse(t)?.full())).collect::<Res<Vec<_>>>()?;
                 let id = n.add_image(config, chains, &tags)?;
@@ -365,19 +471,36 @@ impl Native {
         Ok(reply(&json!({ "stream": names.iter().map(|n| format!("{n}\n")).collect::<String>() })))
     }
 
-    fn rename_layer(&self, from: &str, to: &str) -> Res<()> {
-        let dir = self.root.join("layers");
-        if self.layers_in_use().contains(from) {
-            return Err("this layer is already used under another name; remove the image that uses it first".into());
-        }
-        let (old, new) = (dir.join(format!("{from}.json")), dir.join(format!("{to}.json")));
-        if new.exists() {
-            std::fs::remove_file(old)?;
-            return layer::remove_tree(&dir.join(from));
-        }
-        layer::remove_tree(&dir.join(to))?;
-        std::fs::rename(dir.join(from), dir.join(to))?;
-        Ok(std::fs::rename(old, new)?)
+    fn have_layer(&self, chain: &str) -> bool {
+        self.root.join("layers").join(format!("{chain}.json")).exists()
+    }
+
+    /// Unpacks the layers of an image archive while it arrives. Which image they belong to is only said at its end.
+    fn take_apart(&self, upload: Upload) -> Res<HashMap<String, Found>> {
+        let (mut found, mut room) = (HashMap::new(), 32 << 20);
+        layer::each_entry(upload, |name, what| {
+            let it = match what {
+                layer::Inner::Link(to) => Found::Link(to),
+                layer::Inner::File(size, mut from) => {
+                    let mut all = vec![];
+                    if size <= room {
+                        room -= size;
+                        from.read_to_end(&mut all)?;
+                    }
+                    Found::File(all)
+                }
+                // Our own archives name a layer after everything up to it, so there is no need to unpack one that is here.
+                layer::Inner::Archive(_) if name.strip_suffix(".tar").is_some_and(|l| l.len() == 64 && self.have_layer(l)) => Found::Here,
+                layer::Inner::Archive(from) => {
+                    let to = self.scratch()?;
+                    let (size, diff) = layer::unpack_stream(from, &to.0).map_err(|e| format!("{name}: {e}"))?;
+                    Found::Layer(to, size, diff)
+                }
+            };
+            found.insert(name.to_owned(), it);
+            Ok(())
+        })?;
+        Ok(found)
     }
 
     pub(super) fn push(self: &Arc<Self>, name: &str, tag: &str, login: String) -> Api<Response<Body>> {
@@ -396,10 +519,10 @@ impl Native {
         Ok(streaming("application/json", body))
     }
 
-    fn push_now(&self, name: &Ref, image: Image, login: String, tell: impl Fn(Value) -> bool) -> Res<()> {
+    fn push_now(&self, name: &Ref, image: Arc<Image>, login: String, tell: impl Fn(Value) -> bool) -> Res<()> {
         tell(json!({ "status": format!("The push refers to repository [{}/{}]", name.host, name.repo) }));
         let mut reg = Registry::new(name, login);
-        let (mut config, mut layers, mut diffs) = (image.config, vec![], vec![]);
+        let (mut config, mut layers, mut diffs) = (image.config.clone(), vec![], vec![]);
         for l in &image.layers {
             let label = &l[..12];
             if !tell(json!({ "status": "Preparing", "progressDetail": {}, "id": label })) {
@@ -407,7 +530,7 @@ impl Native {
             }
             let file = self.passing()?;
             let mut zip = flate2::write::GzEncoder::new(File::create(&file.0)?, flate2::Compression::fast());
-            diffs.push(self.write_layer(l, &mut zip)?);
+            diffs.push(self.write_layer(l, &mut zip)?.0);
             zip.finish()?;
             tell(json!({ "status": "Pushing", "progressDetail": {}, "id": label }));
             let (digest, size, new) = reg.upload(&file.0)?;

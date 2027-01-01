@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncWrite, Interest, unix::AsyncFd},
     net::unix::pipe,
 };
 
@@ -150,6 +150,7 @@ fn groups() -> Res<&'static PathBuf> {
 
 /// Checks that this computer can run containers, and ends whatever a crash left running.
 pub fn prepare() -> Res<()> {
+    rootless(); // remembers the answer, which it could not read from inside another root folder
     for d in std::fs::read_dir(groups()?)?.flatten().filter(|d| d.path().is_dir()) {
         end_group(&d.path());
     }
@@ -380,8 +381,9 @@ impl System {
         }
         let pipes = match &terminal {
             Some(t) => {
-                let file = || Ok::<_, std::io::Error>(tokio::fs::File::from_std(t.try_clone()?));
-                Pipes { stdin: if spec.stdin { Some(Box::new(file()?)) } else { None }, stdout: Some(Box::new(file()?)), stderr: None }
+                // SAFETY: plain call on a descriptor we own.
+                ok(unsafe { libc::fcntl(t.as_raw_fd(), libc::F_SETFL, libc::O_RDWR | libc::O_NONBLOCK) })?;
+                Pipes { stdin: if spec.stdin { Some(Box::new(pipe::Sender::from_file_unchecked(t.try_clone()?)?)) } else { None }, stdout: Some(Box::new(pipe::Receiver::from_file_unchecked(t.try_clone()?)?)), stderr: None }
             }
             None => {
                 let read = |f: OwnedFd| pipe::Receiver::from_owned_fd(f).map(|p| Box::new(p) as Reader);
@@ -431,9 +433,15 @@ fn reap(pid: i32) -> i64 {
 }
 
 impl Process {
-    /// Blocks until the process ends and returns its exit code. To be called once.
-    pub fn wait(&self) -> i64 {
-        reap(self.id as i32)
+    /// Waits until the process ends and returns its exit code. To be called once, and to its end, or the kernel keeps a trace of it.
+    pub async fn ended(&self) -> i64 {
+        // The kernel says so through this file. A waiting thread for each container would take memory, and there is a limit to them.
+        // SAFETY: the shared descriptor stays open and the same for as long as it is in here.
+        if let Ok(f) = unsafe { AsyncFd::register_with_interest(self.fd.clone(), Interest::READABLE) } {
+            let _ = f.readable().await;
+        }
+        let id = self.id as i32;
+        tokio::task::spawn_blocking(move || reap(id)).await.unwrap_or(255)
     }
 
     pub fn resize(&self, rows: u64, columns: u64) -> Res<()> {

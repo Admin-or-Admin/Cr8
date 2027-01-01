@@ -39,6 +39,16 @@ impl Engine {
         Ok(Box::new(ours))
     }
 
+    /// Hands a client's request to the engine.
+    pub async fn ask(&self, req: Request<Body>) -> Res<Response<Body>> {
+        // Without a connection in between, which would copy everything twice. The Windows engine still needs one.
+        #[cfg(target_os = "linux")]
+        if self.cfg.attach.is_empty() {
+            return Ok(self.native().await?.handle(req).await);
+        }
+        forward(self.dial().await?, req).await
+    }
+
     pub async fn stop(&self) {
         let running = self.state.lock().await.take();
         if let Some(n) = running {

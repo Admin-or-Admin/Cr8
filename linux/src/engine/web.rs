@@ -195,10 +195,16 @@ impl Library {
 }
 
 fn frame(kind: u8, data: &[u8]) -> io::Result<()> {
-    let mut out = io::stdout().lock();
-    out.write_all(&[&[kind][..], &(data.len() as u32).to_le_bytes()].concat())?;
-    out.write_all(data)?;
-    out.flush()
+    // SAFETY: the output stays open as long as this process. Not through `stdout()`, which looks for lines in it and keeps the last one.
+    let mut out = std::mem::ManuallyDrop::new(unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(1) });
+    let [a, b, c, d] = (data.len() as u32).to_le_bytes();
+    let head = [kind, a, b, c, d];
+    let n = match out.write_vectored(&[io::IoSlice::new(&head), io::IoSlice::new(data)]) {
+        Err(e) if e.kind() != io::ErrorKind::Interrupted => return Err(e),
+        n => n.unwrap_or(0),
+    };
+    out.write_all(&head[n.min(5)..])?;
+    out.write_all(&data[n.saturating_sub(5)..])
 }
 
 /// Called by libcurl for every header line and piece of the body. Taking less than offered ends the transfer.

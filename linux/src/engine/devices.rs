@@ -378,7 +378,7 @@ impl Native {
     pub(super) async fn connect_device(self: &Arc<Self>, device: &str, container: &str, on: bool) -> Api<()> {
         // One that is gone can still be on the list, by its name.
         let name = match self.find(container) {
-            Ok(c) => c.meta().name,
+            Ok(c) => c.meta().name.clone(),
             Err(_) if !on => container.to_owned(),
             Err(e) => return Err(e),
         };
@@ -534,7 +534,7 @@ impl Native {
         let _one = self.devices.busy.lock().unwrap();
         let mut problems = vec![];
         for c in self.list() {
-            let name = c.meta().name;
+            let name = c.meta().name.clone();
             let Some(system) = c.run.lock().unwrap().as_ref().map(|r| r.system.clone()) else { continue };
             let Ok(main) = system.main() else { continue };
             let have = self.devices.given.lock().unwrap().get(&c.id).cloned().unwrap_or_default();

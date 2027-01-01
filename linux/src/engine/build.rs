@@ -8,7 +8,7 @@ use super::{
     *,
 };
 use crate::http::{Body, query};
-use hyper::{Request, Response, body::Incoming};
+use hyper::{Request, Response};
 use std::{collections::BTreeMap, fs::File, io::Write};
 
 /// One instruction with everything that belongs to it.
@@ -558,8 +558,9 @@ impl Native {
         Ok(json!({ "CachesDeleted": gone, "SpaceReclaimed": freed }))
     }
 
-    pub(super) async fn build(self: &Arc<Self>, req: Request<Incoming>) -> Api<Response<Body>> {
-        let q = |k: &str| query(req.uri(), k);
+    pub(super) async fn build(self: &Arc<Self>, req: Request<Body>) -> Api<Response<Body>> {
+        let uri = req.uri().clone();
+        let q = |k: &str| query(&uri, k);
         if q("version") == "2" {
             return Err(bad("BuildKit is not part of Cr8. Build with 'cr8 build', or set DOCKER_BUILDKIT=0"));
         }
@@ -595,13 +596,13 @@ impl Native {
             logins,
             gift: req.headers().get("X-Cr8-Build").and_then(|t| self.cache.gifts.lock().unwrap().remove(t.to_str().ok()?)).map(|g| g.1).unwrap_or_default(),
         };
-        let upload = self.spool(req).await?;
+        let context = self.unpack_upload(req, self.scratch()?, How { owner: Some((0, 0)), ..Default::default() }).await;
         let (tx, body) = feed();
         let n = self.clone();
         tokio::spawn(async move {
             n.cache.running.fetch_add(1, SeqCst);
             let _running = Running(&n.cache);
-            let result = n.build_now(upload, &wish, &tx).await;
+            let result = n.build_now(context, &wish, &tx).await;
             if result.is_ok()
                 && !wish.slot.is_empty()
                 && let Err(e) = n.forget_replaced(&wish).await
@@ -616,12 +617,10 @@ impl Native {
         Ok(streaming("application/json", body))
     }
 
-    async fn build_now(self: &Arc<Self>, upload: Scratch, wish: &Wish, tx: &mpsc::Sender<Bytes>) -> Res<()> {
-        let context = Arc::new(self.scratch()?);
+    async fn build_now(self: &Arc<Self>, context: Res<Scratch>, wish: &Wish, tx: &mpsc::Sender<Bytes>) -> Res<()> {
+        let context = Arc::new(context?);
         let (ctx, file) = (context.clone(), wish.dockerfile.clone());
         let text = blocking(move || {
-            std::fs::create_dir(&ctx.0)?;
-            layer::unpack_archive(File::open(&upload.0)?, Root::Folder(&ctx.0), Path::new("/"), &How { owner: Some((0, 0)), ..Default::default() })?;
             inside(Root::Folder(&ctx.0), || {
                 let path = Path::new("/").join(&file);
                 let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read the Dockerfile {file}: {e}"))?;
@@ -730,7 +729,7 @@ impl Native {
     }
 
     /// Finds an image, or downloads it.
-    async fn image_for_build(self: &Arc<Self>, name: &str, wish: &Wish, tx: &mpsc::Sender<Bytes>) -> Res<Image> {
+    async fn image_for_build(self: &Arc<Self>, name: &str, wish: &Wish, tx: &mpsc::Sender<Bytes>) -> Res<Arc<Image>> {
         if let Some(i) = self.image(name).ok().filter(|_| !wish.pull) {
             return Ok(i);
         }
@@ -746,7 +745,7 @@ impl Native {
         self.touch_image(&i.id);
         let time = i.config["created"].as_str().and_then(|t| humantime::parse_rfc3339(t).ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |t| t.as_nanos() as i64);
         let settings = if i.config["config"].is_object() { i.config["config"].clone() } else { json!({}) };
-        Ok(Stage { settings, base: i.config, layers: i.layers, key: i.id, time, ..Default::default() })
+        Ok(Stage { settings, base: i.config.clone(), layers: i.layers.clone(), key: i.id.clone(), time, ..Default::default() })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -865,7 +864,7 @@ impl Native {
     async fn keep(self: &Arc<Self>, key: &str, made: Scratch, stage: &Stage, step: &str) -> Res<Kept> {
         let _one = self.pulling.write().await; // so that nobody removes it as unused before it is remembered
         let (n, below) = (self.clone(), stage.layers.last().cloned());
-        let (layer, diff) = blocking(move || n.commit_layer(&made.0.join("disk/upper"), below.as_ref())).await?;
+        let (layer, diff) = blocking(move || n.commit_layer(&made.0.join("disk/upper"), below.as_ref(), None)).await?;
         let k = Kept { layer, diff, created: now(), used: now(), step: step.into() };
         let mut steps = self.cache.steps.lock().unwrap();
         steps.insert(key.into(), k.clone());
@@ -913,7 +912,7 @@ impl Native {
             Some(i) => done[i].as_ref().map(|s| (s.layers.clone(), s.key.clone())).ok_or("this stage is not built yet")?,
             None => {
                 let i = self.image_for_build(from, wish, tx).await?;
-                (i.layers, i.id)
+                (i.layers.clone(), i.id.clone())
             }
         };
         let (dir, parents) = (self.scratch()?, self.layer_dirs(&layers));

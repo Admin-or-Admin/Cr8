@@ -167,10 +167,14 @@ fn plain<'a>(mut file: File, more: Option<&'a Arriving>, tell: impl FnMut(u64) -
                 m.wait(u64::MAX)?; // that program cannot know that more comes
             }
             file.rewind()?;
-            let child = Command::new(program).arg("-dc").stdin(file).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
-            Box::new(Finished(child.map_err(|e| format!("this archive is compressed with {program}, which could not start: {e}"))?))
+            Box::new(unpack_with(program, file.into())?)
         }
     })
+}
+
+fn unpack_with(program: &str, from: Stdio) -> Res<Finished> {
+    let child = Command::new(program).arg("-dc").stdin(from).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
+    Ok(Finished(child.map_err(|e| format!("this archive is compressed with {program}, which could not start: {e}"))?))
 }
 
 /// The output of a program that has to succeed.
@@ -202,6 +206,10 @@ pub fn import(blob: File, more: Option<&Arriving>, dest: &Path, _parents: &[Path
 pub fn unpack_layer(blob: File, more: Option<&Arriving>, dest: &Path, progress: impl FnMut(u64) -> bool + Send) -> Res<(u64, String)> {
     std::fs::create_dir_all(dest)?;
     let from = plain(blob, more, progress)?;
+    extract_layer(from, dest)
+}
+
+fn extract_layer(from: impl Read + Send, dest: &Path) -> Res<(u64, String)> {
     inside(Root::Folder(dest), move || {
         let mut from = Watched { from, done: 0, hash: Some(Sha256::new()), tell: |_| true };
         let size = extract(&mut from, Path::new("/"), &How { layer: true, ..Default::default() })?;
@@ -216,6 +224,8 @@ pub struct How {
     pub layer: bool,
     /// Leave out times, so equal files give equal archives.
     pub timeless: bool,
+    /// Do not read the files, and write as many zeros instead.
+    pub measure: bool,
     pub owner: Option<(u32, u32)>,
     pub mode: Option<u32>,
 }
@@ -232,7 +242,11 @@ pub(super) fn set_xattr(path: &Path, name: &std::ffi::CStr, value: &[u8]) -> io:
 
 pub(super) fn xattrs(path: &Path) -> io::Result<Vec<(String, Vec<u8>)>> {
     let p = text(path)?;
-    let mut names = vec![0u8; 65536];
+    // SAFETY: without a buffer it only says how much there is. Most files have none, and then this is all.
+    if unsafe { libc::llistxattr(p.as_ptr(), std::ptr::null_mut(), 0) } == 0 {
+        return Ok(vec![]);
+    }
+    let (mut names, mut value) = (vec![0u8; 65536], vec![0u8; 65536]);
     // SAFETY: the buffer is as long as we say.
     let n = match ok(unsafe { libc::llistxattr(p.as_ptr(), names.as_mut_ptr().cast(), names.len()) } as i64) {
         Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => return Ok(vec![]),
@@ -244,11 +258,10 @@ pub(super) fn xattrs(path: &Path) -> io::Result<Vec<(String, Vec<u8>)>> {
         if name.starts_with("trusted.") || name.starts_with("user.overlay.") || name == "security.selinux" {
             continue;
         }
-        let (c, mut value) = (text(name)?, vec![0u8; 65536]);
+        let c = text(name)?;
         // SAFETY: as above.
         let n = ok(unsafe { libc::lgetxattr(p.as_ptr(), c.as_ptr(), value.as_mut_ptr().cast(), value.len()) } as i64)?;
-        value.truncate(n as usize);
-        out.push((name.to_owned(), value));
+        out.push((name.to_owned(), value[..n as usize].to_vec()));
     }
     out.sort();
     Ok(out)
@@ -267,12 +280,20 @@ fn below(to: &Path, name: &Path) -> Res<Option<PathBuf>> {
     Ok(Some(out).filter(|o| o != to))
 }
 
+/// Programs in Go may add their own bits for links and folders, which need the binary form that the tar library cannot read here.
+fn mode_of(h: &tar::Header) -> io::Result<u32> {
+    match h.as_old().mode {
+        [first, .., a, b] if first & 0x80 != 0 => Ok(u16::from_be_bytes([a, b]).into()),
+        _ => h.mode(),
+    }
+}
+
 /// Unpacks an archive into a folder. Only to be used with a root folder that contains nothing else worth protecting.
 pub fn extract(from: impl Read, to: &Path, how: &How) -> Res<u64> {
     let mut archive = tar::Archive::new(from);
     archive.set_preserve_permissions(true);
     archive.set_preserve_ownerships(true);
-    let (mut size, mut times) = (0, vec![]);
+    let (mut size, mut times, mut buf) = (0, vec![], vec![0; 128 << 10]);
     make_folders(to, how.owner)?;
     for entry in archive.entries()? {
         let mut e = entry?;
@@ -316,11 +337,34 @@ pub fn extract(from: impl Read, to: &Path, how: &How) -> Res<u64> {
         if kind.is_block_special() || kind.is_character_special() {
             continue; // these would do nothing in a container anyway
         }
-        let (owner, mode) = (how.owner.unwrap_or((e.header().uid()? as u32, e.header().gid()? as u32)), how.mode.unwrap_or(e.header().mode()?) & 0o7777);
+        let (owner, mode) = (how.owner.unwrap_or((e.header().uid()? as u32, e.header().gid()? as u32)), how.mode.map_or_else(|| mode_of(e.header()), Ok)? & 0o7777);
         if kind.is_fifo() {
             let p = text(&path)?;
             // SAFETY: the path is NUL-terminated.
             ok(unsafe { libc::mkfifo(p.as_ptr(), 0o600) })?;
+        } else if kind.is_file() && !e.path_bytes().ends_with(b"/") {
+            // Most of an archive. In larger pieces than the library does it, and everything about the file is set only once.
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(e.header().mtime()?.max(1));
+            let mut write = |e: &mut tar::Entry<_>| -> io::Result<()> {
+                let mut f = File::create_new(&path)?;
+                let mut left = e.size();
+                while left > 0 {
+                    let n = match e.read(&mut buf) {
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        n => n?,
+                    };
+                    if n == 0 {
+                        return Err(io::ErrorKind::UnexpectedEof.into());
+                    }
+                    f.write_all(&buf[..n])?;
+                    left -= n as u64;
+                }
+                std::os::unix::fs::fchown(&f, Some(owner.0), Some(owner.1))?;
+                f.set_permissions(std::fs::Permissions::from_mode(mode))?; // after the owner, which resets some bits
+                f.set_times(std::fs::FileTimes::new().set_accessed(time).set_modified(time))
+            };
+            size += e.size();
+            at(write(&mut e), path.display())?;
         } else {
             size += e.size();
             at(e.unpack(&path), path.display())?;
@@ -328,7 +372,7 @@ pub fn extract(from: impl Read, to: &Path, how: &How) -> Res<u64> {
         if kind.is_dir() || kind.is_symlink() {
             times.push((path.clone(), e.header().mtime()?));
         }
-        if kind.is_fifo() || how.owner.is_some() || how.mode.is_some() {
+        if !kind.is_file() && (kind.is_fifo() || how.owner.is_some() || how.mode.is_some()) {
             std::os::unix::fs::lchown(&path, Some(owner.0), Some(owner.1))?;
             if !kind.is_symlink() && !(kind.is_dir() && how.mode.is_some()) {
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?; // after the owner, which resets some bits
@@ -363,18 +407,35 @@ fn make_folders(path: &Path, owner: Option<(u32, u32)>) -> Res<()> {
     Ok(())
 }
 
-/// Writes files and folders, each under the given name, as an archive.
+/// How long the archive of a layer will be, from its names and sizes alone.
+pub fn packed_size(dir: &Path) -> Res<u64> {
+    struct Count<'a>(&'a mut u64);
+    impl Write for Count<'_> {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            *self.0 += b.len() as u64;
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut size = 0;
+    pack(Count(&mut size), &[(dir.to_path_buf(), PathBuf::new())], &How { layer: true, measure: true, ..Default::default() })?;
+    Ok(size)
+}
+
+/// Writes files and folders, each under the given name, as an archive. In small pieces, so `out` may need a buffer.
 pub fn pack(out: impl Write, items: &[(PathBuf, PathBuf)], how: &How) -> Res<()> {
-    let mut b = tar::Builder::new(BufWriter::with_capacity(1 << 16, out));
-    let mut links = HashMap::new();
+    let mut b = tar::Builder::new(out);
+    let (mut links, mut buf) = (HashMap::new(), vec![0; 64 << 10]);
     for (path, name) in items {
-        pack_one(&mut b, path, name, how, &mut links)?;
+        pack_one(&mut b, path, name, how, &mut links, &mut buf)?;
     }
     b.into_inner()?.flush()?;
     Ok(())
 }
 
-fn pack_one(b: &mut tar::Builder<impl Write>, path: &Path, name: &Path, how: &How, links: &mut HashMap<(u64, u64), PathBuf>) -> Res<()> {
+fn pack_one(b: &mut tar::Builder<impl Write>, path: &Path, name: &Path, how: &How, links: &mut HashMap<(u64, u64), PathBuf>, buf: &mut [u8]) -> Res<()> {
     let m = at(std::fs::symlink_metadata(path), path.display())?;
     let kind = m.file_type();
     let mut h = tar::Header::new_gnu();
@@ -415,7 +476,7 @@ fn pack_one(b: &mut tar::Builder<impl Write>, path: &Path, name: &Path, how: &Ho
         let mut list = std::fs::read_dir(path)?.map(|e| e.map(|e| e.file_name())).collect::<io::Result<Vec<_>>>()?;
         list.sort();
         for n in list {
-            pack_one(b, &path.join(&n), &name.join(&n), how, links)?;
+            pack_one(b, &path.join(&n), &name.join(&n), how, links, buf)?;
         }
         return Ok(());
     }
@@ -423,9 +484,35 @@ fn pack_one(b: &mut tar::Builder<impl Write>, path: &Path, name: &Path, how: &Ho
         return Ok(b.append_link(&mut h, name, std::fs::read_link(path)?)?);
     }
     if kind.is_file() {
-        let f = at(File::open(path), path.display())?;
-        // The size is already written, so a file that changes meanwhile is cut or filled up.
-        return Ok(b.append_data(&mut h, name, f.chain(io::repeat(0)).take(m.len()))?);
+        // The size is already written, so a file that changes meanwhile is cut or filled up. The library only writes the
+        // start of the entry, because it would copy the content in very small pieces.
+        let whole = m.len().next_multiple_of(512);
+        b.append_data(&mut h, name, io::empty())?;
+        if how.measure {
+            static ZEROS: [u8; 64 << 10] = [0; 64 << 10];
+            let mut left = whole;
+            while left > 0 {
+                let n = left.min(ZEROS.len() as u64);
+                b.get_mut().write_all(&ZEROS[..n as usize])?;
+                left -= n;
+            }
+            return Ok(());
+        }
+        let mut f = at(File::open(path), path.display())?.chain(io::repeat(0)).take(whole);
+        let (out, mut left) = (b.get_mut(), m.len());
+        loop {
+            let n = match f.read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                n => at(n, path.display())?,
+            };
+            if n == 0 {
+                return Ok(());
+            }
+            let real = left.min(n as u64) as usize;
+            buf[real..n].fill(0); // it may have grown, and this is only the padding
+            left -= real as u64;
+            out.write_all(&buf[..n])?;
+        }
     }
     device(&mut h, &m)?;
     Ok(b.append_data(&mut h, name, io::empty())?)
@@ -495,8 +582,11 @@ pub fn changes(disk: &Path, parents: &[PathBuf]) -> Res<Vec<(u8, PathBuf)>> {
 /// Copies between two places that each have their own idea of "/".
 pub fn transfer(from: Root, items: &[(PathBuf, PathBuf)], to: Root, folder: &Path, how: &How) -> Res<()> {
     let (r, w) = io::pipe()?;
+    // Room for several pieces, so that the two sides do not wait for each other at every one. Without it, it is only slower.
+    // SAFETY: plain call on a pipe we own.
+    unsafe { libc::fcntl(w.as_raw_fd(), libc::F_SETPIPE_SZ, 256 << 10) };
     std::thread::scope(|s| {
-        let reading = s.spawn(move || inside(from, move || pack(w, items, how)));
+        let reading = s.spawn(move || inside(from, move || pack(BufWriter::with_capacity(1 << 16, w), items, how)));
         let written = inside(to, move || extract(BufReader::with_capacity(1 << 16, r), folder, how));
         // The first problem on the reading side is usually the cause of any on the other.
         reading.join().map_err(|_| "copying ended unexpectedly")??;
@@ -504,10 +594,90 @@ pub fn transfer(from: Root, items: &[(PathBuf, PathBuf)], to: Root, folder: &Pat
     })
 }
 
+/// Hands on what is read without its compression.
+fn plainly<T>(mut from: impl Read + Send, work: impl FnOnce(&mut (dyn Read + Send)) -> Res<T>) -> Res<T> {
+    let mut start = vec![];
+    from.by_ref().take(6).read_to_end(&mut start)?;
+    let kind = unpacker(&start);
+    let mut from = BufReader::with_capacity(1 << 16, io::Cursor::new(start).chain(from));
+    match kind {
+        None => work(&mut from),
+        Some("gzip") => work(&mut MultiGzDecoder::new(from)),
+        Some(program) => std::thread::scope(|s| {
+            let mut child = unpack_with(program, Stdio::piped())?;
+            let mut input = child.0.stdin.take().unwrap();
+            // Ends with an error when the program does, which then says what is wrong.
+            s.spawn(move || io::copy(&mut from, &mut input));
+            work(&mut child)
+        }),
+    }
+}
+
 /// Unpacks an archive the user gave us, whatever its compression.
-pub fn unpack_archive(file: File, to: Root, folder: &Path, how: &How) -> Res<()> {
-    let from = plain(file, None, |_| true)?;
-    inside(to, move || extract(from, folder, how)).map(drop)
+pub fn unpack_archive(from: impl Read + Send, to: Root, folder: &Path, how: &How) -> Res<()> {
+    plainly(from, |r| inside(to, move || extract(r, folder, how))).map(drop)
+}
+
+/// The same for a layer. Returns the size of its files and its checksum.
+pub fn unpack_stream(from: impl Read + Send, dest: &Path) -> Res<(u64, String)> {
+    std::fs::create_dir_all(dest)?;
+    plainly(from, |r| extract_layer(r, dest))
+}
+
+/// Reads an archive of archives. `file` gets each name with what it is, which it need not read.
+pub fn each_entry(from: impl Read + Send, mut file: impl FnMut(&str, Inner) -> Res<()>) -> Res<()> {
+    plainly(from, |r| {
+        for e in tar::Archive::new(r).entries()? {
+            let mut e = e?;
+            let (kind, name) = (e.header().entry_type(), e.path()?.to_path_buf());
+            let Some(path) = tidy_name(Path::new(""), &name) else { continue };
+            if kind.is_symlink() || kind.is_hard_link() {
+                let to = e.link_name()?.ok_or("a link without a target")?;
+                let from = if kind.is_symlink() { name.parent().unwrap_or(Path::new("")) } else { Path::new("") };
+                if let Some(to) = tidy_name(from, &to) {
+                    file(&path, Inner::Link(to))?;
+                }
+            } else if kind.is_file() {
+                let mut start = vec![];
+                e.by_ref().take(512).read_to_end(&mut start)?;
+                let archive = unpacker(&start).is_some() || start.get(257..262) == Some(b"ustar") || path.ends_with(".tar") || !start.is_empty() && start.iter().all(|b| *b == 0);
+                let size = e.size();
+                let all = io::Cursor::new(start).chain(&mut e);
+                file(&path, if archive { Inner::Archive(Box::new(Lent(all))) } else { Inner::File(size, Box::new(all)) })?;
+            }
+        }
+        Ok(())
+    })
+}
+
+pub enum Inner<'a> {
+    Archive(Box<dyn Read + Send + 'a>),
+    File(u64, Box<dyn Read + 'a>),
+    /// The name of what it stands for.
+    Link(String),
+}
+
+struct Lent<T>(T);
+// SAFETY: only used for an entry of an archive whose source may move between threads. The thread that lends it out waits
+// until the other one is done, so they never use it at the same time.
+unsafe impl<T> Send for Lent<T> {}
+impl<T: Read> Read for Lent<T> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+/// A name in an archive without detours. None: it leads out of it, or to nothing.
+fn tidy_name(from: &Path, name: &Path) -> Option<String> {
+    let mut out = PathBuf::new();
+    for c in from.join(name).components() {
+        match c {
+            Component::Normal(n) => out.push(n),
+            Component::ParentDir if !out.pop() => return None,
+            _ => {}
+        }
+    }
+    out.to_str().filter(|o| !o.is_empty()).map(str::to_owned)
 }
 
 pub fn is_archive(path: &Path) -> bool {
@@ -569,6 +739,52 @@ mod tests {
     }
 
     #[test]
+    fn rights_as_go_writes_them() {
+        let mut h = tar::Header::new_gnu();
+        h.set_mode(0o4755);
+        assert_eq!(mode_of(&h).unwrap() & 0o7777, 0o4755);
+        h.as_old_mut().mode = [0x80, 0, 0, 0, 0x08, 0, 0x01, 0xff]; // a link
+        assert_eq!(mode_of(&h).unwrap() & 0o7777, 0o777);
+    }
+
+    #[test]
+    fn archives_of_archives() {
+        let (mut b, inner) = (tar::Builder::new(vec![]), archive(&[("f", tar::EntryType::Regular, "")]));
+        let mut add = |name: &str, data: &[u8]| {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            b.append_data(&mut h, name, data).unwrap();
+        };
+        let mut packed = flate2::write::GzEncoder::new(vec![], flate2::Compression::fast());
+        packed.write_all(&inner).unwrap();
+        add("manifest.json", b"[]");
+        add("blobs/one", &inner);
+        add("blobs/two", &packed.finish().unwrap());
+        add("none/layer.tar", &[0; 1024]);
+        for (name, to) in [("b/layer.tar", "../blobs/one"), ("out", "../../x")] {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_size(0);
+            b.append_link(&mut h, name, to).unwrap();
+        }
+        let mut seen = vec![];
+        each_entry(&b.into_inner().unwrap()[..], |name, what| {
+            seen.push(match what {
+                Inner::Archive(from) => {
+                    let mut all = vec![];
+                    plainly(from, |r| Ok(r.read_to_end(&mut all)?))?;
+                    format!("{name} {}", if all == inner { "same" } else { "other" })
+                }
+                Inner::File(size, _) => format!("{name} {size}"),
+                Inner::Link(to) => format!("{name}>{to}"),
+            });
+            Ok(())
+        }).unwrap();
+        assert_eq!(seen, ["manifest.json 2", "blobs/one same", "blobs/two same", "none/layer.tar other", "b/layer.tar>blobs/one"]);
+    }
+
+    #[test]
     fn archives_cannot_leave_their_folder() {
         let dir = std::env::temp_dir().join(format!("cr8-layer-{}", std::process::id()));
         let to = dir.join("to");
@@ -593,6 +809,12 @@ mod tests {
         }
         assert_eq!(names, ["abs", "d", "d/e", "d/late", "h>abs", "s>/etc"]);
         assert_eq!(checksum(&to).unwrap(), checksum(&to).unwrap());
+
+        // The length is known before, also of files with something in them.
+        std::fs::write(to.join("full"), vec![7; 200_001]).unwrap();
+        let mut whole = vec![];
+        pack(&mut whole, &[(to.clone(), PathBuf::new())], &How { layer: true, ..Default::default() }).unwrap();
+        assert_eq!(packed_size(&to).unwrap(), whole.len() as u64);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

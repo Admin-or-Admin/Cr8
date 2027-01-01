@@ -1,9 +1,10 @@
 //! Container output on disk: small binary records that any number of readers can follow.
 //! Record: time in ns (8 bytes), stream (1), length (4), data. A record never holds more than one line.
 use crate::Res;
+use hyper::body::Bytes;
 use std::{
     fs::File,
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -21,7 +22,8 @@ pub struct Log {
 pub struct Record {
     pub time: i64,
     pub stream: u8,
-    pub data: Vec<u8>,
+    /// A part of what was read, not a copy of it.
+    pub data: Bytes,
 }
 
 impl Log {
@@ -91,13 +93,54 @@ impl Log {
         if from_end {
             files.drain(..files.len().saturating_sub(1));
             if let Some(f) = files.first_mut() {
-                let _ = std::io::Seek::seek(f, std::io::SeekFrom::End(0));
+                let _ = f.seek(SeekFrom::End(0));
             }
         }
         let version = *self.changed.borrow() >> 32;
         drop(slot);
         Reader { log: self, files, version, pending: Vec::new() }
     }
+
+    /// For the last lines: starts shortly before them, if they are close to the end, and otherwise at the oldest record.
+    pub fn last(&self, lines: usize) -> Reader<'_> {
+        let mut reader = self.reader(false);
+        let _slot = self.file.lock().unwrap(); // so the newest record is whole
+        if let Some(f) = reader.files.last_mut() {
+            let at = before_last(f, lines).ok().flatten();
+            if f.seek(SeekFrom::Start(at.unwrap_or(0))).is_ok() && at.is_some() {
+                reader.files.drain(..reader.files.len() - 1);
+            }
+        }
+        reader
+    }
+}
+
+/// Where a record begins that has more than this many lines after it. Records can only be read forwards, so this looks
+/// for a place from which they fit together up to the very end of the file.
+fn before_last(f: &mut File, lines: usize) -> std::io::Result<Option<u64>> {
+    let size = f.metadata()?.len();
+    for room in [64 << 10, 256 << 10].into_iter().filter(|r| *r < size) {
+        let mut buf = vec![0; room as usize];
+        f.seek(SeekFrom::Start(size - room))?;
+        f.read_exact(&mut buf)?;
+        let lines_from = |mut at: usize| {
+            let mut ends = 0;
+            while at < buf.len() {
+                let head = buf.get(at..at + 13)?;
+                // The years 2006 to 2043. The highest byte of these is never part of readable text.
+                let real = (1 << 60..1 << 61).contains(&i64::from_le_bytes(head[..8].try_into().unwrap())) && head[8] <= 2;
+                let end = at + 13 + u32::from_le_bytes(head[9..].try_into().unwrap()) as usize;
+                ends += buf.get(at + 13..end).filter(|_| real)?.ends_with(b"\n") as usize;
+                at = end;
+            }
+            Some(ends)
+        };
+        // A record is smaller than this, so one begins in here.
+        if let Some((at, _)) = (0..64 << 10).find_map(|at| Some((at, lines_from(at)?))).filter(|(_, n)| *n > lines) {
+            return Ok(Some(size - room + at as u64));
+        }
+    }
+    Ok(None)
 }
 
 pub struct Reader<'a> {
@@ -108,16 +151,14 @@ pub struct Reader<'a> {
 }
 
 impl Reader<'_> {
-    /// Everything written since the last call, up to about 1 MB at a time.
+    /// Everything written since the last call, up to about 300 KB at a time.
     pub fn next(&mut self) -> Vec<Record> {
-        let mut buf = vec![0; 256 << 10];
-        while self.pending.len() < 1 << 20 {
+        while self.pending.len() < 256 << 10 {
             let n = match self.files.first_mut() {
-                Some(f) => f.read(&mut buf).unwrap_or(0),
+                Some(f) => f.take(64 << 10).read_to_end(&mut self.pending).unwrap_or(0),
                 None => 0,
             };
             if n > 0 {
-                self.pending.extend(&buf[..n]);
                 continue;
             }
             if self.files.len() > 1 {
@@ -128,9 +169,8 @@ impl Reader<'_> {
             let version = *self.log.changed.borrow() >> 32;
             if self.files.is_empty() || version != self.version {
                 if let Some(f) = self.files.first_mut()
-                    && let Ok(n @ 1..) = f.read(&mut buf)
+                    && let Ok(1..) = f.take(64 << 10).read_to_end(&mut self.pending)
                 {
-                    self.pending.extend(&buf[..n]);
                     continue;
                 }
                 match File::open(&self.log.path) {
@@ -141,25 +181,36 @@ impl Reader<'_> {
             }
             break;
         }
-        let (mut out, mut at) = (Vec::new(), 0);
-        while let Some(head) = self.pending.get(at..at + 13) {
-            let len = u32::from_le_bytes(head[9..13].try_into().unwrap()) as usize;
-            let Some(data) = self.pending.get(at + 13..at + 13 + len) else { break };
-            out.push(Record { time: i64::from_le_bytes(head[..8].try_into().unwrap()), stream: head[8], data: data.to_vec() });
-            at += 13 + len;
+        let len = |at: usize| Some(u32::from_le_bytes(self.pending.get(at + 9..at + 13)?.try_into().unwrap()) as usize);
+        let mut whole = 0;
+        while let Some(end) = len(whole).map(|n| whole + 13 + n).filter(|end| *end <= self.pending.len()) {
+            whole = end;
         }
-        self.pending.drain(..at);
+        let rest = self.pending.split_off(whole);
+        let all = Bytes::from(std::mem::replace(&mut self.pending, rest));
+        let (mut out, mut at) = (Vec::new(), 0);
+        while at < all.len() {
+            let head = &all[at..at + 13];
+            let end = at + 13 + u32::from_le_bytes(head[9..].try_into().unwrap()) as usize;
+            out.push(Record { time: i64::from_le_bytes(head[..8].try_into().unwrap()), stream: head[8], data: all.slice(at + 13..end) });
+            at = end;
+        }
         out
     }
 
-    pub fn all(&mut self) -> Vec<Record> {
-        let mut out = Vec::new();
+    /// The last lines of everything written since the last call. No more than these are kept while reading.
+    pub fn tail(&mut self, lines: usize) -> Vec<Record> {
+        let mut out: Vec<Record> = Vec::new();
         loop {
             let more = self.next();
             if more.is_empty() {
                 return out;
             }
             out.extend(more);
+            let len = out.len();
+            let before = out.iter().enumerate().rev().filter(|(i, r)| i + 1 == len || r.data.ends_with(b"\n")).nth(lines);
+            let from = before.map_or(0, |(i, _)| i + 1);
+            out.drain(..from);
         }
     }
 }
@@ -175,8 +226,10 @@ mod tests {
         let log = Log::new(&dir);
         let mut early = log.reader(true);
         log.write(1, b"one\ntwo\npart").unwrap();
-        let text = |r: Vec<Record>| r.into_iter().map(|r| String::from_utf8(r.data).unwrap()).collect::<Vec<_>>();
+        let text = |r: Vec<Record>| r.into_iter().map(|r| String::from_utf8(r.data.into()).unwrap()).collect::<Vec<_>>();
         assert_eq!(text(early.next()), ["one\n", "two\n", "part"]);
+        assert_eq!(text(log.reader(false).tail(2)), ["two\n", "part"]);
+        assert!(log.reader(false).tail(0).is_empty());
         let mut late = log.reader(true);
         log.write(2, b"three\n").unwrap();
         assert_eq!(text(late.next()), ["three\n"]);
@@ -186,12 +239,21 @@ mod tests {
         for i in 0..12_000 {
             log.write(1, &line).unwrap();
             if i % 3000 == 0 {
-                seen += early.all().len();
+                seen += early.tail(usize::MAX).len();
             }
         }
-        seen += early.all().len();
+        seen += early.tail(usize::MAX).len();
         assert_eq!(seen, 12_001, "a follower lost lines when the file was replaced");
         assert!(std::fs::metadata(dir.join("output.log")).unwrap().len() < LIMIT);
+        // The last lines are the same from wherever the reading starts, and the far ones too.
+        for i in 0..5000u32 {
+            log.write(1 + (i % 2) as u8, format!("line {i}\n").as_bytes()).unwrap();
+        }
+        for n in [0, 1, 10, 3000, 6000] {
+            let mut short = log.last(n);
+            assert_eq!(short.files[0].stream_position().unwrap() > 0, n < 6000, "{n}");
+            assert_eq!(text(short.tail(n)), text(log.reader(false).tail(n)), "{n}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -203,13 +265,13 @@ mod tests {
         log.clear().unwrap(); // nothing there yet
         log.write(1, b"old\n").unwrap();
         let mut follower = log.reader(false);
-        let text = |r: Vec<Record>| r.into_iter().map(|r| String::from_utf8(r.data).unwrap()).collect::<Vec<_>>();
+        let text = |r: Vec<Record>| r.into_iter().map(|r| String::from_utf8(r.data.into()).unwrap()).collect::<Vec<_>>();
         assert_eq!(text(follower.next()), ["old\n"]);
         log.clear().unwrap();
-        assert!(follower.next().is_empty() && log.reader(false).all().is_empty());
+        assert!(follower.next().is_empty() && log.reader(false).tail(usize::MAX).is_empty());
         log.write(1, b"new\n").unwrap();
         assert_eq!(text(follower.next()), ["new\n"]);
-        assert_eq!(text(log.reader(false).all()), ["new\n"]);
+        assert_eq!(text(log.reader(false).tail(usize::MAX)), ["new\n"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

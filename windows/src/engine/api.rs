@@ -861,7 +861,10 @@ pub async fn follow(c: Arc<Container>, want: Wanted, tx: mpsc::Sender<Bytes>) {
     let (tty, mut life, mut changed) = (c.tty(), c.life.subscribe(), c.log.changed.subscribe());
     let exits = life.borrow().exits;
     let waits = want.follow && (want.live || c.running());
-    let mut reader = c.log.reader(want.live);
+    let mut reader = match want.tail {
+        Some(n) if !want.live => c.log.last(n),
+        _ => c.log.reader(want.live),
+    };
     let mut fresh = [true; 3];
     let mut show = |r: &log::Record| -> Option<Bytes> {
         let n = (r.stream as usize).min(2);
@@ -878,15 +881,12 @@ pub async fn follow(c: Arc<Container>, want: Wanted, tx: mpsc::Sender<Bytes>) {
         changed.mark_unchanged();
         let over = !waits || life.borrow().exits > exits;
         loop {
-            // Skipping to the last lines needs all of them; afterwards pieces are enough.
-            let mut batch = if first && want.tail.is_some() { reader.all() } else { reader.next() };
+            let batch = match want.tail.filter(|_| first) {
+                Some(n) => reader.tail(n),
+                None => reader.next(),
+            };
             if batch.is_empty() {
                 break;
-            }
-            if let Some(n) = want.tail.filter(|_| first) {
-                let ends: Vec<usize> = batch.iter().enumerate().filter(|(i, r)| r.data.ends_with(b"\n") || *i == batch.len() - 1).map(|(i, _)| i).collect();
-                let from = if n == 0 { batch.len() } else if ends.len() > n { ends[ends.len() - n - 1] + 1 } else { 0 };
-                batch.drain(..from);
             }
             first = false;
             // Joined, so a busy log is not sent line by line.
