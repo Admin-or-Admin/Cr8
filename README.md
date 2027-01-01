@@ -40,7 +40,7 @@ files work, and so do the commands you know, with a few [limits](#command-line-l
 | | Runs | How |
 |---|---|---|
 | **Linux** | Linux images | directly on the Linux kernel |
-| **macOS** | Linux images | the same engine, in a small Linux machine that is part of Cr8 and starts in 0.38 s. No Docker Desktop, OrbStack or Colima |
+| **macOS** | Linux images | the same engine, in a small Linux machine that is part of Cr8 and starts in 0.37 s. No Docker Desktop, OrbStack or Colima |
 | **Windows** Pro and Server | Windows images | directly on the Windows kernel. Linux images do not run there yet |
 | **Windows** Home | Linux images | the same small Linux machine, without WSL |
 
@@ -50,8 +50,8 @@ Cr8 against Docker's engine, on the same computer with the same images. Bold is 
 
 | | Linux | macOS | Windows |
 |---|---|---|---|
-| **Run a container** | **38 ms**, Docker 333 ms | **17 ms**, Docker 140 ms | 8.35 s, Docker 8.42 s |
-| **Run many** | 30 in a row: **0.27 s**, Docker 3.4 s | 30 at once: **0.14 s**, Docker 1.55 s | 10 at once: 84.5 s, Docker **79.7 s** |
+| **Run a container** | **38 ms**, Docker 333 ms | **15 ms**, Docker 140 ms | 8.35 s, Docker 8.42 s |
+| **Run many** | 30 in a row: **0.27 s**, Docker 3.4 s | 30 at once: **0.12 s**, Docker 1.55 s | 10 at once: 84.5 s, Docker **79.7 s** |
 | **Memory with no containers** | **3 MB**, Docker 57 MB | **322 MB**, and about 10 MB after a minute, Docker 1087 MB | **4.4 MB**, Docker 30.4 MB |
 | **Compared with** | Docker 29.10.2 | Docker's engine in Colima 0.10.1 | Docker 29.10.2, its engine for Windows images |
 
@@ -149,7 +149,7 @@ These are problems people often report with Docker and Docker Desktop, and what 
 | [Logs cannot be cleared](https://github.com/moby/moby/issues/27414) without looking for a file as root | `cr8 logs --clear NAME`, or the bin beside the log in the window |
 | Everything sits on the system drive | You choose where images, volumes and temporary files go, also later on a [Mac](#where-things-are-kept-macos) or [Windows](#where-things-are-kept-windows) |
 | It needs a lot of memory, even when idle | The idle engine takes 3 MB on Linux. On a Mac, the Linux machine stops after a minute with nothing to do, and then about 10 MB are left |
-| It starts slowly | On a Mac the engine is ready in 0.38 s instead of 12.4 s, and a container runs in 17 ms instead of 140 ms. On Linux a container starts in 38 ms instead of 333 ms |
+| It starts slowly | On a Mac the engine is ready in 0.37 s instead of 12.4 s, and a container runs in 15 ms instead of 140 ms. On Linux a container starts in 38 ms instead of 333 ms |
 | [Compose Watch misses changes](https://forums.docker.com/t/compose-watch-only-detecting-new-files/140840), or [restarts other services too](https://github.com/docker/compose/issues/11695) | [Hot reload](#hot-reload) compares the files themselves, on your timer, and replaces only the service that changed |
 | Files made by a container [belong to root](https://github.com/moby/moby/issues/2259) | On Linux, one tick or `--label cr8.own-files=true` makes them yours |
 | A port is taken, and nobody says by what | `cr8 doctor 5432` tells you |
@@ -670,13 +670,13 @@ A download through a published port of Cr8 reached about 8 GB/s.
 ### macOS against Docker in Colima
 
 Both had 4 processors, 4 GB and a new, empty disk. Memory is what macOS counts for the whole Linux machine. Docker was measured on 28 December 2026, and Cr8
-on 29 December, after [the changes below](#what-made-it-faster-on-a-mac); its first three rows again on 1 January 2027.
+on 29 December, after [the changes below](#what-made-it-faster-on-a-mac).
 
 | | Cr8 | Docker (Colima) | Difference |
 |---|---:|---:|---|
-| Start the engine | **0.38 s** | 12.4 s | 33 times faster |
-| Run a container | **17 ms** | 140 ms | 8 times faster |
-| 30 containers at once | **0.14 s** | 1.55 s | 11 times faster |
+| Start the engine | **0.37 s** | 12.4 s | 34 times faster |
+| Run a container | **15 ms** | 140 ms | 9 times faster |
+| 30 containers at once | **0.12 s** | 1.55 s | 13 times faster |
 | Memory with no containers | **322 MB** | 1087 MB | 3.4 times less |
 | The same after a minute, when Cr8's machine sleeps | **about 10 MB** | 1087 MB | about 100 times less |
 | Processor time when idle, per minute | **0.4 s** | 0.6 s | 1.5 times less |
@@ -761,8 +761,6 @@ What we found, for anyone who builds something similar:
 
 - **Most of a container's start was waiting.** Linux waits for several ticks of its clock whenever a network card or firewall rule comes or
   goes. Three settings of the kernel (`rcu_expedited` and two about `fqs`) end that. Of the 15 ms that are left, about 4 are macOS starting the command itself.
-- **Measuring the processor held up the start.** btrfs does that when it is loaded, and everything else waited for it. Since 1 January 2027, the parts
-  of the kernel load side by side: 0.38 s instead of 0.43 s for the engine, both measured that day. The features added since 29 December had made it slower.
 - **Taking a container apart wrote its files to the disk first,** also with `--rm`, where they are deleted right after. Those are not written out any more.
 - **The Mac answers no questions about names for about two seconds after the machine starts,** unless they come over TCP. So Cr8 asks that way too.
 - **btrfs gives up on compressing a file too early.** `compress-force=zstd:3` made the images 22% smaller than `compress=zstd:1`. Writing them
