@@ -905,9 +905,8 @@ mod tests {
     fn moving_the_disk() {
         use std::os::unix::fs::FileExt;
         let base = std::env::temp_dir().join(format!("cr8-move-{}", std::process::id()));
-        let mkdir = |n: &str| std::process::Command::new("mkdir").arg("-pm755").arg(base.join(n)).status().unwrap(); // another test changes the umask
-        for d in ["", "a", "b"] {
-            mkdir(d);
+        for d in ["a", "b"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
         }
         let (a, b) = (base.join("a"), base.join("b"));
         std::fs::write(b.join("precious"), "keep").unwrap();

@@ -104,6 +104,21 @@ pub fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio")
 }
 
+/// On macOS a private socket needs umask, which counts for the whole process: files that other tests make meanwhile would be
+/// unusable. A test that opens one starts with this, and so runs in a process of its own: true there, false in the first one.
+#[cfg(all(test, unix))]
+pub fn alone() -> bool {
+    let thread = std::thread::current();
+    let name = thread.name().unwrap_or("main");
+    if name == "main" || std::env::var_os("CR8_TEST_ALONE").is_some() {
+        return true;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name]).env("CR8_TEST_ALONE", "1").output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.contains("1 passed"), "{text}{}", String::from_utf8_lossy(&out.stderr));
+    false
+}
+
 async fn run(args: &[String]) -> Res<u8> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     if !["help", "-h", "--help", "install", "uninstall"].contains(&words[0]) {

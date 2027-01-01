@@ -386,6 +386,10 @@ mod tests {
     /// The whole path a docker command takes: client, our socket, proxy, engine, and back.
     #[test]
     fn proxy_end_to_end() {
+        #[cfg(unix)]
+        if !crate::app::alone() {
+            return;
+        }
         crate::runtime().block_on(async {
             let base = std::env::temp_dir().join(format!("cr8-test-{}", std::process::id()));
             let path = |n: &str| if cfg!(windows) { format!(r"\\.\pipe\cr8-test-{}-{n}", std::process::id()) } else { format!("{}-{n}", base.display()) };
