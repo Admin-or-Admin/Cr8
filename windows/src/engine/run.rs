@@ -69,32 +69,30 @@ impl Drop for System {
 impl System {
     pub fn start(id: &str, config: Value) -> Res<System> {
         let (id, doc) = (wide(id), wide(&config.to_string()));
-        let mut h = null_mut();
-        // SAFETY: both strings are NUL-terminated and outlive the call.
-        let mut create = || operate("creating the container failed", 120, None, |op| unsafe { HcsCreateComputeSystem(id.as_ptr(), doc.as_ptr(), op, null(), &mut h) });
-        let mut created = create();
-        // When several containers with folders are made at the same time, Windows may refuse one with "Incorrect function". A moment later it works.
+        let once = || -> Res<System> {
+            let mut h = null_mut();
+            // SAFETY: both strings are NUL-terminated and outlive the call.
+            let created = operate("creating the container failed", 120, None, |op| unsafe { HcsCreateComputeSystem(id.as_ptr(), doc.as_ptr(), op, null(), &mut h) });
+            let sys = (!h.is_null()).then(|| System(h));
+            created?;
+            let sys = sys.ok_or("creating the container failed")?;
+            // SAFETY: the handle is valid; null options are allowed.
+            if let Err(e) = operate("starting the container failed", 120, None, |op| unsafe { HcsStartComputeSystem(sys.0, op, null()) }) {
+                sys.end();
+                return Err(e);
+            }
+            Ok(sys)
+        };
+        // Now and then Windows refuses a container with "Incorrect function", mostly when several are made at the same time, or with
+        // "The driver was not loaded because it failed its initialization call". A moment later it works.
         for wait in [100, 300, 900] {
-            match &created {
-                Err(e) if e.to_string().contains("-2147024895") => eprintln!("{e}, trying again"),
-                _ => break,
+            match once() {
+                Err(e) if ["-2147024895", "-2147024249"].iter().any(|code| e.to_string().contains(code)) => eprintln!("{e}, trying again"),
+                done => return done,
             }
             std::thread::sleep(std::time::Duration::from_millis(wait));
-            created = create();
         }
-        let sys = System(h);
-        if let Err(e) = created {
-            if h.is_null() {
-                std::mem::forget(sys);
-            }
-            return Err(e);
-        }
-        // SAFETY: the handle is valid; null options are allowed.
-        if let Err(e) = operate("starting the container failed", 120, None, |op| unsafe { HcsStartComputeSystem(sys.0, op, null()) }) {
-            sys.end();
-            return Err(e);
-        }
-        Ok(sys)
+        once()
     }
 
     /// Adds something to a running machine, or takes it away.
