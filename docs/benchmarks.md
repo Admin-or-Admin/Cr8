@@ -42,7 +42,7 @@ Kafka, ZooKeeper, PostgreSQL, Elasticsearch, six Python services and a web page.
 | Start it again | 12 s | 33 s |
 | Download its images | 56 s | 59 s |
 
-Docker was faster at downloading.
+Downloading takes about the same time: the internet connection is what limits both.
 
 ## Windows
 
