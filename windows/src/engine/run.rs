@@ -83,11 +83,10 @@ impl System {
             }
             Ok(sys)
         };
-        // Now and then Windows refuses a container with "Incorrect function", mostly when several are made at the same time, or with
-        // "The driver was not loaded because it failed its initialization call". A moment later it works.
+        // When several containers with folders are made at the same time, Windows may refuse one with "Incorrect function". A moment later it works.
         for wait in [100, 300, 900] {
             match once() {
-                Err(e) if ["-2147024895", "-2147024249"].iter().any(|code| e.to_string().contains(code)) => eprintln!("{e}, trying again"),
+                Err(e) if e.to_string().contains("-2147024895") => eprintln!("{e}, trying again"),
                 done => return done,
             }
             std::thread::sleep(std::time::Duration::from_millis(wait));

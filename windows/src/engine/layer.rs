@@ -5,6 +5,7 @@ use crate::Res;
 use flate2::read::MultiGzDecoder;
 use sha2::{Digest, Sha256};
 use std::{
+    sync::Mutex,
     collections::{HashMap, HashSet},
     fs::File,
     io::{self, BufReader, BufWriter, Read, Seek, Write},
@@ -493,8 +494,13 @@ pub fn guid_text(g: &GUID) -> String {
     format!("{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{}", g.data1, g.data2, g.data3, d[0], d[1], hex(&d[2..]))
 }
 
+/// Windows now and then breaks a new disk for good when several are made or opened at the same time, mostly the first ones after
+/// it has started. Microsoft's own library (hcsshim) also lets only one pass.
+static ONE: Mutex<()> = Mutex::new(());
+
 /// Creates the writable layer of a container.
 pub fn create_writable(dir: &Path, parents: &[PathBuf]) -> Res<()> {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let d = Descriptors::new(parents)?;
     // SAFETY: strings are NUL-terminated, and the descriptors outlive the call.
     check("creating the container's disk failed", unsafe { CreateSandboxLayer(&driver(), wide(dir).as_ptr(), 0, d.list.as_ptr(), d.list.len()) })
@@ -502,6 +508,7 @@ pub fn create_writable(dir: &Path, parents: &[PathBuf]) -> Res<()> {
 
 /// Makes the container's file system appear, and returns where.
 pub fn mount(dir: &Path, parents: &[PathBuf]) -> Res<String> {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let (d, id, info) = (Descriptors::new(parents)?, wide(dir), driver());
     // SAFETY: strings are NUL-terminated, the descriptors outlive the calls, and buf is as long as we say.
     unsafe {
