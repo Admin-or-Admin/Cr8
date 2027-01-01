@@ -27,13 +27,15 @@ running() {
   same "input" "$(echo hello | run -i $image "${read[@]}")" hello
   $cr8 run -d --name life -e X=1 $image "${shell[@]}" "echo started&& $idle" >/dev/null
   same "exec, with the container's variables" "$($cr8 exec life "${shell[@]}" "echo $var")" 1
-  has "ps" "$($cr8 ps)" ' life *$'; same "logs" "$($cr8 logs life)" started; has "stats" "$($cr8 stats --no-stream life)" 'iB'
+  has "ps" "$($cr8 ps)" ' life *$'; same "logs" "$($cr8 logs life)" started; has "stats, with its processes" "$($cr8 stats --no-stream life)" 'iB.* [1-9][0-9]* *$'
+  has "a shell, without a terminal" "$(echo 'echo hi' | $cr8 shell life 2>&1)" '^hi'
   $cr8 stop -t 1 life >/dev/null; same "stop" "$($cr8 inspect -f '{{.State.Running}}' life)" false
   $cr8 rm life >/dev/null; $cr8 inspect life >/dev/null 2>&1; same "rm" $? 1
 }
 
 ports() {
   $cr8 run -d --name web1 -p $port:80 "${serve[@]}" >/dev/null; soon "a published port answers" shows $port page
+  has "stats, with its network traffic" "$($cr8 stats --no-stream --format '{{.NetIO}}' web1)" '^[1-9].* / [1-9]'
   has "a port that is taken" "$(run -p $port:80 $image "${shell[@]}" 'exit 0' 2>&1)" 'already'
   $cr8 stop -t 1 web1 >/dev/null; same "and is closed after a stop" "$(page $port)" ""; $cr8 rm web1 >/dev/null
 }

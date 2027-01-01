@@ -564,4 +564,4 @@ What we found, for anyone who builds something similar:
 - **By hand:** well-known images on Linux, the window against the real Windows engine, and the engine on a Mac.
 
 Not tested on Windows yet: recovery after a crash, interactive terminals and UDP traffic.
-Known there: `cr8 stats` always shows 0 for the network. On macOS, the automatic checks build the Linux machine but cannot start it.
+On macOS, the automatic checks build the Linux machine but cannot start it.
