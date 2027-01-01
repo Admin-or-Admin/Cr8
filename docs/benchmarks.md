@@ -25,9 +25,9 @@ A MacBook with an M2 and 8 GB of memory, against Docker's engine in Colima 0.10.
 
 | | Cr8 | Docker in Colima |
 |---|---|---|
-| Start the engine | 0.38 s | 12.4 s |
-| Run a container | 17 ms | 140 ms |
-| 30 containers at once | 0.14 s | 1.55 s |
+| Start the engine | 0.37 s | 12.4 s |
+| Run a container | 15 ms | 140 ms |
+| 30 containers at once | 0.12 s | 1.55 s |
 | Memory with no containers | 322 MB, and about 10 MB after a minute | 1087 MB |
 | New, empty disk | 10 MB | 2.1 GB |
 

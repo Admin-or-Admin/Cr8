@@ -41,16 +41,17 @@ network() {
 [ -n "$net" ] || modules virtio_pci
 network &
 modules $(grep -E '^(nf|nft|xt|br)_|^(bridge|veth|tun)$' /etc/modules-at-start) & firewall=$!
-modules btrfs & btrfs=$! # measures the processor first, which takes longer than all others
-modules $(grep -vE '^(nf|nft|xt|br)_|^(bridge|veth|tun|btrfs|ext4|loop)$' /etc/modules-at-start) & others=$!
-modules ext4 loop
+modules $(grep -vE '^(nf|nft|xt|br)_|^(bridge|veth|tun)$' /etc/modules-at-start)
 hostname cr8
+# Containers with a network of their own get no line to the Mac or to Windows. Older kernels do not have this, and there the filter
+# for system calls does it alone.
+[ ! -e /proc/sys/net/vsock/child_ns_mode ] || echo local > /proc/sys/net/vsock/child_ns_mode
 sysctl -qw fs.inotify.max_user_watches=1048576 fs.inotify.max_user_instances=8192 vm.max_map_count=1048576 net.ipv4.ip_unprivileged_port_start=0 vm.overcommit_memory=1
 
 # Disks are told apart by the name the Mac gives them, never by their order.
 # Windows has no names, but always the same places.
 disk() { [ -n "$net" ] && { [ "$1" = data ] && for d in /sys/block/sd*; do case $(readlink $d/device) in *:0:0:1) echo /dev/${d##*/};; esac; done; return; }; for d in /sys/block/vd*; do [ "$(cat $d/serial 2>/dev/null)" = "$1" ] && echo /dev/${d##*/} && return; done; }
-for i in $(seq 100); do data=$(disk data); [ -n "$data" ] && break; usleep 10000; done # Linux may still be looking for it
+data=$(disk data)
 [ -n "$data" ] || { echo "cr8: FAILED the disk is missing"; exit 1; }
 # Only a disk that was never written to gets a new file system. Anything else is left alone, also when it is damaged.
 if cmp -s -n 4194304 "$data" /dev/zero; then
@@ -68,7 +69,6 @@ mkdir -p $layers
 if [ ! -e $images ] && ! ls $layers | grep -q json; then # a disk from before this keeps its images as they are
   truncate -s $size $images.new && mkfs.btrfs -q -m single $images.new && mv $images.new $images
 fi
-wait $btrfs
 if [ -e $images ]; then
   truncate -s $size $images
   loop=$(losetup -f --show --direct-io=on $images) && mount -t btrfs -o noatime,compress-force=zstd:3 $loop $layers || { echo "cr8: FAILED the images cannot be read"; exit 1; }
@@ -79,10 +79,6 @@ fi
 temp=$(disk temp)
 [ -n "$temp" ] && mkfs.ext4 -q -F -m 0 -O ^has_journal "$temp" && mount -o noatime "$temp" /temp
 
-wait $others
-# Containers with a network of their own get no line to the Mac or to Windows. Older kernels do not have this, and there the filter
-# for system calls does it alone.
-[ ! -e /proc/sys/net/vsock/child_ns_mode ] || echo local > /proc/sys/net/vsock/child_ns_mode
 # The folders of Windows that containers use. C:\Users is /mnt/c/Users. More can come later, see guest.rs.
 if [ -n "$(arg shares)" ]; then
   mkdir -p /run/shares && cr8 __share "$(arg shares)" /run/shares || echo "cr8: the folders of Windows cannot be used"
