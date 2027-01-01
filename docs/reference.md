@@ -499,14 +499,14 @@ stays in memory: 268 MB when idle and 2,067 MB after a few runs, against 1.1 MB 
 
 ### macOS against Docker in Colima
 
-A MacBook with an M2 and 8 GB of memory. Docker was measured on 28 December 2026, Cr8 again on 29 December after the changes below. "Docker" is Docker's own engine in Colima 0.10.1. Docker Desktop
+A MacBook with an M2 and 8 GB of memory. Docker was measured on 28 December 2026, Cr8 again on 29 December after the changes below, and its first three rows on 1 January 2027. "Docker" is Docker's own engine in Colima 0.10.1. Docker Desktop
 was not measured. Both had 4 processors, 4 GB and a new, empty disk. Memory is what macOS counts for the whole Linux machine.
 
 | | Cr8 | Docker (Colima) |
 |---|---:|---:|
-| Start the engine | 0.37 s | 12.4 s |
-| Run a container | 15 ms | 140 ms |
-| 30 containers at once | 0.12 s | 1.55 s |
+| Start the engine | 0.38 s | 12.4 s |
+| Run a container | 17 ms | 140 ms |
+| 30 containers at once | 0.14 s | 1.55 s |
 | Memory with no containers | 322 MB, and about 10 MB once it sleeps after a minute | 1087 MB |
 | Processor time when idle, per minute | 0.4 s | 0.6 s |
 | New, empty disk | 10 MB | 2.1 GB |
@@ -546,6 +546,8 @@ What we found, for anyone who builds something similar:
 
 - **Most of a container's start was waiting.** Linux waits for several ticks of its clock whenever a network card or firewall rule comes or
   goes. Three settings of the kernel (`rcu_expedited` and two about `fqs`) end that. Of the 15 ms that are left, about 4 are macOS starting the command itself.
+- **Measuring the processor held up the start.** btrfs does that when it is loaded, and everything else waited for it. Since 1 January 2027, the parts
+  of the kernel load side by side: 0.38 s instead of 0.43 s for the engine, both measured that day. The features added since 29 December had made it slower.
 - **Taking a container apart wrote its files to the disk first,** also with `--rm`, where they are deleted right after. Those are not written out any more.
 - **The Mac answers no questions about names for about two seconds after the machine starts,** unless they come over TCP. So Cr8 asks that way too.
 - **btrfs gives up on compressing a file too early.** `compress-force=zstd:3` made the images 22% smaller than `compress=zstd:1`. Writing them
