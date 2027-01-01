@@ -280,6 +280,14 @@ fn below(to: &Path, name: &Path) -> Res<Option<PathBuf>> {
     Ok(Some(out).filter(|o| o != to))
 }
 
+/// Programs in Go may add their own bits for links and folders, which need the binary form that the tar library cannot read here.
+fn mode_of(h: &tar::Header) -> io::Result<u32> {
+    match h.as_old().mode {
+        [first, .., a, b] if first & 0x80 != 0 => Ok(u16::from_be_bytes([a, b]).into()),
+        _ => h.mode(),
+    }
+}
+
 /// Unpacks an archive into a folder. Only to be used with a root folder that contains nothing else worth protecting.
 pub fn extract(from: impl Read, to: &Path, how: &How) -> Res<u64> {
     let mut archive = tar::Archive::new(from);
@@ -329,7 +337,7 @@ pub fn extract(from: impl Read, to: &Path, how: &How) -> Res<u64> {
         if kind.is_block_special() || kind.is_character_special() {
             continue; // these would do nothing in a container anyway
         }
-        let (owner, mode) = (how.owner.unwrap_or((e.header().uid()? as u32, e.header().gid()? as u32)), how.mode.unwrap_or(e.header().mode()?) & 0o7777);
+        let (owner, mode) = (how.owner.unwrap_or((e.header().uid()? as u32, e.header().gid()? as u32)), how.mode.map_or_else(|| mode_of(e.header()), Ok)? & 0o7777);
         if kind.is_fifo() {
             let p = text(&path)?;
             // SAFETY: the path is NUL-terminated.
@@ -728,6 +736,15 @@ mod tests {
             if complete { assert!(got.unwrap() == text) } else { assert!(got.unwrap_err().contains("the download failed")) }
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rights_as_go_writes_them() {
+        let mut h = tar::Header::new_gnu();
+        h.set_mode(0o4755);
+        assert_eq!(mode_of(&h).unwrap() & 0o7777, 0o4755);
+        h.as_old_mut().mode = [0x80, 0, 0, 0, 0x08, 0, 0x01, 0xff]; // a link
+        assert_eq!(mode_of(&h).unwrap() & 0o7777, 0o777);
     }
 
     #[test]
