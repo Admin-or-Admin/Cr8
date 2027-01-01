@@ -33,14 +33,14 @@ A MacBook with an M2 and 8 GB of memory, against Docker's engine in Colima 0.10.
 
 ### A project with 11 services
 
-Kafka, ZooKeeper, PostgreSQL, Elasticsearch, six Python services and a web page. Measured once on each, so small differences mean little.
+Kafka, ZooKeeper, PostgreSQL, Elasticsearch, six Python services and a web page. Measured once on each, and the download three times, so small differences mean little.
 
 | | Cr8 | Docker in Colima |
 |---|---|---|
 | Memory | 2.9 GB | 4.4 GB |
 | Build it from nothing | 86 s | 131 s |
 | Start it again | 12 s | 33 s |
-| Download its images | 127 s | **71 s** |
+| Download its images | 56 s | 59 s |
 
 Docker was faster at downloading.
 

@@ -687,10 +687,11 @@ on 29 December, after [the changes below](#what-made-it-faster-on-a-mac).
 | Build it from nothing | **86 s** | 131 s | 1.5 times faster |
 | Start it the first time | **26 s** | 33 s | 1.3 times faster |
 | Start it again | **12 s** | 33 s | 2.8 times faster |
-| Download its images | 127 s | **71 s** | 1.8 times slower |
+| Download its images | **56 s** | 59 s | 5% faster |
 
-The project was measured once on each, so small differences mean little. Building and downloading also depend on the internet:
-earlier downloads with Cr8 took 88 to 99 s, which is still slower than Docker.
+The project was measured once on each, so small differences mean little. Building also depends on the internet. The download was measured again on
+1 January 2027, three times each in turns, all images at once, against Docker 29.2.1; the table has the middle result. Cr8 took 127 s on
+28 December, before it downloaded images side by side. Now the internet connection (about 35 MB/s) is what limits both.
 
 ### Windows against Docker's Windows engine
 
