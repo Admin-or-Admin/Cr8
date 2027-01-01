@@ -123,9 +123,14 @@ jobs:
           compression-level: 0 # it is packed already
 
   machine-windows: # the same for Windows Home
+    needs: version
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+      - name: Set the version # of the engine in it
+        run: sed -i.old "s/^version = \".*\"/version = \"$VERSION\"/" linux/Cargo.toml
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: linux
@@ -141,9 +146,14 @@ jobs:
           path: windows/target/release/vm
 
   machine: # the Linux that runs the containers, with the engine from `linux`
+    needs: version
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
+      - name: Set the version # of the engine in it
+        run: sed -i.old "s/^version = \".*\"/version = \"$VERSION\"/" linux/Cargo.toml
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: linux
