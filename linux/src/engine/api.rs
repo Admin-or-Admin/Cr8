@@ -1,8 +1,8 @@
 //! The part of the Docker Engine API that docker, compose and the window need, answered by our own engine.
 use super::*;
 use crate::http::{Body, dec, empty, fail, full, query, reply};
-use http_body_util::{BodyExt, Limited};
-use hyper::{Method, Request, Response, body::Incoming, header};
+use http_body_util::BodyExt;
+use hyper::{Method, Request, Response, header};
 use hyper_util::rt::TokioIo;
 
 const VERSION: &str = "1.47";
@@ -10,6 +10,20 @@ pub const ROOM: usize = 32;
 /// How messages about missing features start.
 const ENGINE: &str = "Cr8's Linux engine";
 const DRIVER: &str = "overlay2";
+
+/// The same for files that are read on the way. An error breaks the connection off, so that nobody takes half of it for the whole.
+struct Parts(mpsc::Receiver<Res<Bytes>>);
+impl hyper::body::Body for Parts {
+    type Data = Bytes;
+    type Error = crate::Error;
+    fn poll_frame(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, crate::Error>>> {
+        self.0.poll_recv(cx).map(|b| b.map(|b| b.map(hyper::body::Frame::data)))
+    }
+}
+pub fn parts() -> (mpsc::Sender<Res<Bytes>>, Body) {
+    let (tx, rx) = mpsc::channel(4); // these pieces are large
+    (tx, Parts(rx).boxed_unsync())
+}
 
 /// A response body fed from elsewhere. The sender notices when the reader is gone.
 struct Feed(mpsc::Receiver<Bytes>);
@@ -39,24 +53,27 @@ fn created(v: &Value) -> Response<Body> {
     r
 }
 
-/// Docker's framing: which stream, then the length, then the data.
-fn frame(stream: u8, data: &[u8]) -> Bytes {
-    let mut out = Vec::with_capacity(data.len() + 8);
-    out.extend([stream, 0, 0, 0]);
-    out.extend((data.len() as u32).to_be_bytes());
-    out.extend(data);
-    out.into()
+/// Docker's framing, in front of the data: which stream, then the length.
+pub fn head(stream: u8, len: usize) -> [u8; 8] {
+    let [a, b, c, d] = (len as u32).to_be_bytes();
+    [stream, 0, 0, 0, a, b, c, d]
 }
 
-pub async fn json_in(req: Request<Incoming>) -> Api<Value> {
-    let raw = Limited::new(req.into_body(), 16 << 20).collect().await.map_err(bad)?.to_bytes();
+pub async fn json_in(req: Request<Body>) -> Api<Value> {
+    let (mut body, mut raw) = (req.into_body(), vec![]);
+    while let Some(frame) = body.frame().await {
+        raw.extend(frame.map_err(bad)?.into_data().unwrap_or_default());
+        if raw.len() > 16 << 20 {
+            return Err(bad("the request is too large"));
+        }
+    }
     if raw.is_empty() { Ok(Value::Null) } else { Ok(serde_json::from_slice(&raw)?) }
 }
 
 /// Both forms the tools send: {"label":["a"]} and {"label":{"a":true}}.
 struct Filters(HashMap<String, Vec<String>>);
 impl Filters {
-    fn read(req: &Request<Incoming>) -> Api<Self> {
+    fn read(req: &Request<Body>) -> Api<Self> {
         let raw = query(req.uri(), "filters");
         let v: Value = if raw.is_empty() { Value::Null } else { serde_json::from_str(&raw)? };
         let list = |v: &Value| v.as_object().map_or_else(|| strings(v), |o| o.keys().cloned().collect());
@@ -88,8 +105,21 @@ impl Filters {
     }
 }
 
-pub fn is_on(req: &Request<Incoming>, key: &str) -> bool {
+pub fn is_on(req: &Request<Body>, key: &str) -> bool {
     matches!(query(req.uri(), key).as_str(), "1" | "true" | "True")
+}
+
+/// Filters for names find a part of them, and with ^ and $ they look at the beginning and the end.
+fn name_fits(name: &str, wanted: &str) -> bool {
+    let (w, begins) = wanted.strip_prefix('^').map_or((wanted, false), |w| (w, true));
+    let (w, ends) = w.strip_suffix('$').map_or((w, false), |w| (w, true));
+    let w = w.strip_prefix('/').unwrap_or(w);
+    match (begins, ends) {
+        (true, true) => name == w,
+        (true, false) => name.starts_with(w),
+        (false, true) => name.ends_with(w),
+        (false, false) => name.contains(w),
+    }
 }
 
 /// "1712345678.5" or "" as nanoseconds.
@@ -124,7 +154,11 @@ fn network(m: &Meta) -> Value {
 const NETWORK_ID: &str = "bd0c4e5d7a1b4f0e9c55be77e2d0c4e2bd0c4e5d7a1b4f0e9c55be77e2d0c4e2";
 
 impl Native {
-    pub async fn handle(self: Arc<Self>, req: Request<Incoming>) -> Response<Body> {
+    pub fn handle<B: hyper::body::Body<Data = Bytes, Error: Into<crate::Error>> + Send + 'static>(self: Arc<Self>, req: Request<B>) -> std::pin::Pin<Box<dyn Future<Output = Response<Body>> + Send>> {
+        Box::pin(self.answer(req.map(|b| b.map_err(Into::into).boxed_unsync())))
+    }
+
+    async fn answer(self: Arc<Self>, req: Request<Body>) -> Response<Body> {
         let mut r = self.route(req).await.unwrap_or_else(|Fail(status, text)| if status == StatusCode::NOT_MODIFIED { code(status) } else { fail(status, text) });
         let h = r.headers_mut();
         h.insert("Api-Version", VERSION.parse().unwrap());
@@ -134,19 +168,23 @@ impl Native {
         r
     }
 
-    async fn route(self: &Arc<Self>, req: Request<Incoming>) -> Api<Response<Body>> {
+    async fn route(self: &Arc<Self>, req: Request<Body>) -> Api<Response<Body>> {
         let raw = req.uri().path().to_owned();
         let versioned = raw.strip_prefix("/v1.").and_then(|r| r.split_once('/')).filter(|(v, _)| v.bytes().all(|b| b.is_ascii_digit()));
         let path: Vec<String> = versioned.map_or(raw.trim_start_matches('/'), |(_, rest)| rest).split('/').map(dec).collect();
         let parts: Vec<&str> = path.iter().map(String::as_str).collect();
-        let q = |k: &str| query(req.uri(), k);
+        let uri = req.uri().clone();
+        let q = |k: &str| query(&uri, k);
         let get = req.method() == Method::GET || req.method() == Method::HEAD;
         match (req.method().as_str(), &parts[..]) {
             (_, ["_ping"]) => Ok(Response::new(if req.method() == Method::HEAD { empty() } else { full("OK") })),
             ("GET", ["version"]) => Ok(reply(&version())),
             ("GET", ["info"]) => Ok(reply(&self.info())),
             ("GET", ["events"]) => self.watch_events(&req),
-            ("GET", ["system", "df"]) => Ok(reply(&self.usage())),
+            ("GET", ["system", "df"]) => {
+                let n = self.clone();
+                Ok(reply(&blocking(move || Ok(n.usage())).await?))
+            }
             ("POST", ["auth"]) => {
                 let v = json_in(req).await?;
                 let (host, login) = (v["serveraddress"].as_str().unwrap_or("").to_owned(), login(&v)?);
@@ -180,7 +218,8 @@ impl Native {
                 let f = Filters::read(&req)?.only(&["until"])?;
                 let (mut gone, mut freed, until) = (vec![], 0, f.until()?);
                 for c in self.list().iter().filter(|c| !c.running() && c.meta().created < until && f.labels(&c.meta().config["Labels"])) {
-                    let size = disk_size(c);
+                    let d = c.disk();
+                    let size = blocking(move || Ok(layer::disk_size(&d))).await?;
                     if self.remove(c, false).await.is_ok() {
                         gone.push(c.id.clone());
                         freed += size;
@@ -227,7 +266,7 @@ impl Native {
                 let named = |t: &str, w: &str| t == w || t.rsplit_once(':').is_some_and(|(name, _)| name == w);
                 let hit = |i: &Image| f.any("reference", |w| i.tags.iter().any(|t| named(t, w))) && f.any("dangling", |w| (w == "true" || w == "1") == i.tags.is_empty()) && f.labels(&i.config["config"]["Labels"]);
                 let shown = images.iter().filter(|i| hit(i)).map(|i| {
-                    let mut v = self.image_summary(i, false);
+                    let mut v = self.image_summary(i, None);
                     // Someone who asks for a name wants only that name.
                     v["RepoTags"] = json!(i.tags.iter().filter(|t| f.any("reference", |w| named(t, w))).collect::<Vec<_>>());
                     v
@@ -330,6 +369,7 @@ impl Native {
                 let tag = q("tag");
                 let new = Ref::parse(&format!("{}:{}", q("repo"), crate::first(&tag, "latest"))).map_err(bad)?.full();
                 for o in self.images.lock().unwrap().iter_mut() {
+                    let o = Arc::make_mut(o);
                     o.tags.retain(|t| *t != new);
                     if o.id == i.id {
                         o.tags.push(new.clone());
@@ -368,8 +408,12 @@ impl Native {
                     if !all && v["Labels"].get("com.docker.volume.anonymous").is_none() || !f.labels(&v["Labels"]) {
                         continue;
                     }
-                    let size = folder_size(Path::new(v["Mountpoint"].as_str().unwrap_or("")));
-                    if self.remove_volume(name).is_ok() {
+                    if !self.volume_users(name).is_empty() {
+                        continue;
+                    }
+                    let place = PathBuf::from(v["Mountpoint"].as_str().unwrap_or(""));
+                    let size = blocking(move || Ok(folder_size(&place))).await?;
+                    if self.remove_volume(name).await.is_ok() {
                         gone.push(name.to_owned());
                         freed += size;
                     }
@@ -377,7 +421,7 @@ impl Native {
                 Ok(reply(&json!({ "VolumesDeleted": gone, "SpaceReclaimed": freed })))
             }
             ("GET", ["volumes", name]) => Ok(reply(&self.volume(name)?)),
-            ("DELETE", ["volumes", name]) => match self.remove_volume(name) {
+            ("DELETE", ["volumes", name]) => match self.remove_volume(name).await {
                 Err(Fail(StatusCode::NOT_FOUND, _)) if is_on(&req, "force") => Ok(code(StatusCode::NO_CONTENT)),
                 r => r.map(|()| code(StatusCode::NO_CONTENT)),
             },
@@ -385,7 +429,7 @@ impl Native {
             ("GET", ["networks"]) => {
                 let f = Filters::read(&req)?;
                 let text = |n: &Value, k: &str| n[k].as_str().unwrap_or("").to_owned();
-                Ok(reply(&json!(self.network_list().into_iter().filter(|n| f.any("name", |w| text(n, "Name").contains(w.trim_start_matches('^').trim_end_matches('$'))) && f.any("id", |w| text(n, "Id").starts_with(w)) && f.any("driver", |w| n["Driver"] == w) && f.labels(&n["Labels"])).collect::<Vec<_>>())))
+                Ok(reply(&json!(self.network_list().into_iter().filter(|n| f.any("name", |w| name_fits(&text(n, "Name"), w)) && f.any("id", |w| text(n, "Id").starts_with(w)) && f.any("driver", |w| n["Driver"] == w) && f.labels(&n["Labels"])).collect::<Vec<_>>())))
             }
             ("POST", ["networks", "create"]) => Ok(created(&self.clone().network_create(&json_in(req).await?)?)),
             ("POST", ["networks", "prune"]) => {
@@ -398,7 +442,7 @@ impl Native {
             ("POST", ["networks", name, verb @ ("connect" | "disconnect")]) => {
                 let v = json_in(req).await?;
                 let (c, n, name, join) = (self.find(v["Container"].as_str().unwrap_or(""))?, self.clone(), name.to_string(), *verb == "connect");
-                let _busy = if c.running() { None } else { Some(c.busy.clone().lock_owned().await) };
+                let _busy = c.at_rest().await;
                 spawn_blocking(move || if join { n.network_connect(&name, &c, &v["EndpointConfig"]) } else { n.network_disconnect(&name, &c) }).await.map_err(|e| Fail::from(crate::Error::from(e)))??;
                 Ok(code(StatusCode::OK))
             }
@@ -407,15 +451,16 @@ impl Native {
         }
     }
 
-    async fn container(self: &Arc<Self>, req: Request<Incoming>, c: Arc<Container>, rest: &[&str], get: bool) -> Api<Response<Body>> {
-        let q = |k: &str| query(req.uri(), k);
+    async fn container(self: &Arc<Self>, req: Request<Body>, c: Arc<Container>, rest: &[&str], get: bool) -> Api<Response<Body>> {
+        let uri = req.uri().clone();
+        let q = |k: &str| query(&uri, k);
         let done = || Ok(code(StatusCode::NO_CONTENT));
         let not_running = || conflict(format!("container {} is not running", c.id));
         if get {
             return match rest {
                 ["json"] => Ok(reply(&details(&c))),
                 ["logs"] => self.logs(&req, c),
-                ["stats"] => self.stats(&req, c).await,
+                ["stats"] => self.stats(req.uri(), c).await,
                 ["export"] => Ok(streaming("application/x-tar", self.send_files(c, "/".into()))),
                 ["changes"] => {
                     let (disk, parents) = (c.disk(), self.layer_dirs(&c.meta().layers));
@@ -430,7 +475,12 @@ impl Native {
             };
         }
         match (req.method().as_str(), rest) {
-            ("POST", ["start"]) => self.start(&c).await.and_then(|()| done()),
+            ("POST", ["start"]) => {
+                if !c.running() {
+                    c.note(|m| m.restarts = 0); // or a policy with a limit would not try again
+                }
+                self.start(&c).await.and_then(|()| done())
+            }
             ("DELETE", ["logs"]) => blocking(move || c.log.clear()).await.map_err(Into::into).and_then(|()| done()),
             ("POST", ["stop"]) => {
                 let t = seconds(&q("t"), &c);
@@ -454,17 +504,17 @@ impl Native {
             ("DELETE", []) => {
                 self.remove(&c, is_on(&req, "force")).await?;
                 if is_on(&req, "v") {
-                    for m in c.meta().mounts {
+                    for m in &c.meta().mounts {
                         let name = m["Name"].as_str().unwrap_or("");
                         if self.volume(name).is_ok_and(|v| v["Labels"].get("com.docker.volume.anonymous").is_some()) {
-                            let _ = self.remove_volume(name);
+                            let _ = self.remove_volume(name).await;
                         }
                     }
                 }
                 done()
             }
             ("POST", ["rename"]) => {
-                let (name, old) = (q("name").trim_start_matches('/').to_owned(), c.meta().name);
+                let (name, old) = (q("name").trim_start_matches('/').to_owned(), c.meta().name.clone());
                 self.check_name(&name)?;
                 c.change(|m| m.name = name.clone());
                 self.rename_in_devices(&old, &name);
@@ -517,7 +567,7 @@ impl Native {
         }
     }
 
-    async fn exec_start(self: &Arc<Self>, mut req: Request<Incoming>, e: Arc<Exec>) -> Api<Response<Body>> {
+    async fn exec_start(self: &Arc<Self>, mut req: Request<Body>, e: Arc<Exec>) -> Api<Response<Body>> {
         let upgrade = hyper::upgrade::on(&mut req);
         let wants_upgrade = req.headers().contains_key(header::UPGRADE);
         let options = json_in(req).await?;
@@ -547,9 +597,9 @@ impl Native {
         for (n, p) in [(1, pipes.stdout), (2, pipes.stderr)] {
             if let Some(p) = p {
                 let tx = tx.clone();
-                output.spawn(read_all(p, move |b| {
+                output.spawn(read_all(p, (!tty).then_some(n), move |b| {
                     let tx = tx.clone();
-                    async move { detached || tx.send(if tty { b } else { frame(n, &b) }).await.is_ok() }
+                    async move { detached || tx.send(b).await.is_ok() }
                 }));
             }
         }
@@ -568,7 +618,7 @@ impl Native {
         }
         let (n, e2) = (self.clone(), e.clone());
         tokio::spawn(async move {
-            let code = spawn_blocking(move || process.wait()).await.unwrap_or(255);
+            let code = process.ended().await;
             let _ = tokio::time::timeout(Duration::from_secs(2), async { while output.join_next().await.is_some() {} }).await;
             *e2.state.lock().unwrap() = (false, Some(code), 0);
             n.container_event(&e2.container, "exec_die", json!({ "execID": e2.id, "exitCode": code.to_string() }));
@@ -592,7 +642,7 @@ impl Native {
         let state = status(&m).0;
         (all || m.running)
             && f.any("id", |w| c.id.starts_with(w))
-            && f.any("name", |w| m.name.contains(w.trim_start_matches(['/', '^']).trim_end_matches('$')))
+            && f.any("name", |w| name_fits(&m.name, w))
             && f.any("status", |w| w == state)
             && f.any("health", |w| w == m.health["Status"].as_str().unwrap_or("none"))
             && f.any("volume", |w| m.mounts.iter().any(|v| v["Name"] == w || v["Destination"] == w))
@@ -602,20 +652,20 @@ impl Native {
             && f.labels(&m.config["Labels"])
     }
 
-    fn logs(&self, req: &Request<Incoming>, c: Arc<Container>) -> Api<Response<Body>> {
+    fn logs(&self, req: &Request<Body>, c: Arc<Container>) -> Api<Response<Body>> {
         let q = |k: &str| query(req.uri(), k);
         let want = Wanted { stdout: is_on(req, "stdout"), stderr: is_on(req, "stderr"), follow: is_on(req, "follow"), live: false, times: is_on(req, "timestamps"), tail: q("tail").parse().ok(), since: moment(&q("since")), until: moment(&q("until")) };
         if !want.stdout && !want.stderr {
             return Err(bad("Bad parameters: you must choose at least one stream"));
         }
-        let (tx, body) = feed();
+        let (tx, rx) = mpsc::channel(2); // these pieces are large
         let tty = c.tty();
         tokio::spawn(follow(c, want, tx));
-        Ok(streaming(raw_type(tty), body))
+        Ok(streaming(raw_type(tty), Feed(rx).boxed_unsync()))
     }
 
-    async fn stats(&self, req: &Request<Incoming>, c: Arc<Container>) -> Api<Response<Body>> {
-        let stream = !matches!(query(req.uri(), "stream").as_str(), "0" | "false" | "False");
+    async fn stats(&self, uri: &hyper::Uri, c: Arc<Container>) -> Api<Response<Body>> {
+        let stream = !matches!(query(uri, "stream").as_str(), "0" | "false" | "False");
         let cores = std::thread::available_parallelism()?.get();
         let read = {
             let c = c.clone();
@@ -624,25 +674,25 @@ impl Native {
                 async move {
                     let mut out = json!({ "id": c.id, "name": format!("/{}", c.meta().name), "read": "0001-01-01T00:00:00Z", "preread": "0001-01-01T00:00:00Z", "num_procs": cores, "cpu_stats": { "cpu_usage": { "total_usage": 0 } }, "precpu_stats": { "cpu_usage": { "total_usage": 0 } }, "memory_stats": {}, "storage_stats": {} });
                     if let Some(s) = system
-                        && let Ok(v) = blocking(move || s.statistics()).await
+                        && let Ok(Value::Object(v)) = blocking(move || s.statistics()).await
                     {
                         out["read"] = json!(stamp(now()));
-                        out.as_object_mut().unwrap().extend(v.as_object().cloned().unwrap_or_default());
+                        out.as_object_mut().unwrap().extend(v);
                     }
                     out
                 }
             }
         };
-        let next = move |old: &Value, mut new: Value| {
-            new["preread"] = old["read"].clone();
-            new["precpu_stats"] = old["cpu_stats"].clone();
+        let next = move |mut old: Value, mut new: Value| {
+            new["preread"] = old["read"].take();
+            new["precpu_stats"] = old["cpu_stats"].take();
             new
         };
         let mut old = read().await;
         if !stream {
-            if c.running() {
+            if c.running() && !matches!(query(uri, "one-shot").as_str(), "1" | "true" | "True") {
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                old = next(&old, read().await);
+                old = next(old, read().await);
             }
             return Ok(reply(&old));
         }
@@ -650,13 +700,13 @@ impl Native {
         tokio::spawn(async move {
             while tx.send(Bytes::from(format!("{old}\n"))).await.is_ok() {
                 tokio::time::sleep(Duration::from_secs(1)).await;
-                old = next(&old, read().await);
+                old = next(old, read().await);
             }
         });
         Ok(streaming("application/json", body))
     }
 
-    fn watch_events(&self, req: &Request<Incoming>) -> Api<Response<Body>> {
+    fn watch_events(&self, req: &Request<Body>) -> Api<Response<Body>> {
         let f = Filters::read(req)?;
         let (since, until) = (query(req.uri(), "since"), moment(&query(req.uri(), "until")));
         let hit = move |e: &Value| {
@@ -668,15 +718,15 @@ impl Native {
         // Subscribe before reading the past, under the same lock, so nothing falls in between.
         let (past, mut live) = {
             let p = self.past.lock().unwrap();
-            (p.iter().cloned().collect::<Vec<_>>(), self.events.subscribe())
+            (if since.is_empty() { vec![] } else { p.iter().cloned().collect::<Vec<_>>() }, self.events.subscribe())
         };
         tokio::spawn(async move {
             let line = |e: &Value| Bytes::from(format!("{e}\n"));
             let time = |e: &Value| e["timeNano"].as_i64().unwrap_or(0);
             if !since.is_empty() {
                 let since = moment(&since).unwrap_or(0);
-                for e in past.iter().filter(|e| time(e) >= since && until.is_none_or(|u| time(e) <= u) && hit(e)) {
-                    if tx.send(line(e)).await.is_err() {
+                for e in past.iter().filter_map(|e| serde_json::from_slice(e).ok()).filter(|e| time(e) >= since && until.is_none_or(|u| time(e) <= u) && hit(e)) {
+                    if tx.send(line(&e)).await.is_err() {
                         return;
                     }
                 }
@@ -719,15 +769,19 @@ impl Native {
         self.layers_in_use().iter().map(|l| self.layer_size(l)).sum()
     }
 
-    fn image_summary(&self, i: &Image, shared: bool) -> Value {
-        let others: HashSet<String> = if shared { self.images.lock().unwrap().iter().filter(|o| o.id != i.id).flat_map(|o| o.layers.clone()).collect() } else { HashSet::new() };
-        let common: i64 = if shared { i.layers.iter().filter(|l| others.contains(*l)).map(|l| self.layer_size(l) as i64).sum() } else { -1 };
-        let users = if shared { self.list().iter().filter(|c| c.meta.lock().unwrap().needs(&i.id)).count() as i64 } else { -1 };
+    /// `uses`: how many images have each layer, if it matters what they share.
+    fn image_summary(&self, i: &Image, uses: Option<&HashMap<&str, usize>>) -> Value {
+        let common: i64 = uses.map_or(-1, |u| i.layers.iter().filter(|l| u[l.as_str()] > 1).map(|l| self.layer_size(l) as i64).sum());
+        let users = if uses.is_some() { self.list().iter().filter(|c| c.meta.lock().unwrap().needs(&i.id)).count() as i64 } else { -1 };
         json!({ "Id": i.id, "ParentId": "", "RepoTags": i.tags, "RepoDigests": i.digests, "Created": created_at(i), "Size": i.size, "VirtualSize": i.size, "SharedSize": common, "Containers": users, "Labels": i.config["config"]["Labels"], "LastUsed": i.used / 1_000_000_000 })
     }
 
     fn usage(&self) -> Value {
         let images = self.images.lock().unwrap().clone();
+        let mut uses = HashMap::new();
+        for l in images.iter().flat_map(|i| &i.layers) {
+            *uses.entry(l.as_str()).or_insert(0) += 1;
+        }
         let volumes: Vec<Value> = self.volumes().into_iter().map(|mut v| {
             let users = self.volume_users(v["Name"].as_str().unwrap_or("")).len();
             v["UsageData"] = json!({ "RefCount": users, "Size": folder_size(Path::new(v["Mountpoint"].as_str().unwrap_or(""))) });
@@ -741,7 +795,7 @@ impl Native {
             v
         }).collect();
         let cache = self.cache_list();
-        json!({ "LayersSize": self.layers_size(), "Images": images.iter().map(|i| self.image_summary(i, true)).collect::<Vec<_>>(), "Containers": containers, "Volumes": volumes, "BuildCache": cache })
+        json!({ "LayersSize": self.layers_size(), "Images": images.iter().map(|i| self.image_summary(i, Some(&uses))).collect::<Vec<_>>(), "Containers": containers, "Volumes": volumes, "BuildCache": cache })
     }
 
     fn info(&self) -> Value {
@@ -760,7 +814,7 @@ fn version() -> Value {
         "Components": [{ "Name": "Engine", "Version": env!("CARGO_PKG_VERSION"), "Details": { "ApiVersion": VERSION, "MinAPIVersion": "1.24", "Os": OS, "Arch": ARCH, "GitCommit": "", "GoVersion": "none (Rust)" } }] })
 }
 
-fn login_in(req: &Request<Incoming>) -> Api<String> {
+fn login_in(req: &Request<Body>) -> Api<String> {
     match req.headers().get("X-Registry-Auth").and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty()) {
         Some(v) => login(&serde_json::from_slice(&registry::base64_decode(v)?).unwrap_or_default()),
         None => Ok(String::new()),
@@ -899,39 +953,40 @@ pub async fn follow(c: Arc<Container>, want: Wanted, tx: mpsc::Sender<Bytes>) {
     let (tty, mut life, mut changed) = (c.tty(), c.life.subscribe(), c.log.changed.subscribe());
     let exits = life.borrow().exits;
     let waits = want.follow && (want.live || c.running());
-    let mut reader = c.log.reader(want.live);
+    let mut reader = match want.tail {
+        Some(n) if !want.live => c.log.last(n),
+        _ => c.log.reader(want.live),
+    };
     let mut fresh = [true; 3];
-    let mut show = |r: &log::Record| -> Option<Bytes> {
+    let mut show = |r: &log::Record, out: &mut Vec<u8>| {
         let n = (r.stream as usize).min(2);
         let starts_line = std::mem::replace(&mut fresh[n], r.data.ends_with(b"\n"));
         if !(if r.stream == 2 { want.stderr } else { want.stdout }) || want.since.is_some_and(|t| r.time < t) || want.until.is_some_and(|t| r.time > t) {
-            return None;
+            return;
         }
-        let mut data = if want.times && starts_line { format!("{} ", stamp(r.time)).into_bytes() } else { vec![] };
-        data.extend(&r.data);
-        Some(if tty { data.into() } else { frame(r.stream, &data) })
+        let time = if want.times && starts_line { format!("{} ", stamp(r.time)) } else { String::new() };
+        if !tty {
+            out.extend(head(r.stream, time.len() + r.data.len()));
+        }
+        out.extend(time.as_bytes());
+        out.extend(&r.data);
     };
     let mut first = true;
     loop {
         changed.mark_unchanged();
         let over = !waits || life.borrow().exits > exits;
         loop {
-            // Skipping to the last lines needs all of them; afterwards pieces are enough.
-            let mut batch = if first && want.tail.is_some() { reader.all() } else { reader.next() };
+            let batch = match want.tail.filter(|_| first) {
+                Some(n) => reader.tail(n),
+                None => reader.next(),
+            };
             if batch.is_empty() {
                 break;
             }
-            if let Some(n) = want.tail.filter(|_| first) {
-                let ends: Vec<usize> = batch.iter().enumerate().filter(|(i, r)| r.data.ends_with(b"\n") || *i == batch.len() - 1).map(|(i, _)| i).collect();
-                let from = if n == 0 { batch.len() } else if ends.len() > n { ends[ends.len() - n - 1] + 1 } else { 0 };
-                batch.drain(..from);
-            }
             first = false;
             // Joined, so a busy log is not sent line by line.
-            let mut out = Vec::new();
-            for b in batch.iter().filter_map(&mut show) {
-                out.extend_from_slice(&b);
-            }
+            let mut out = Vec::with_capacity(batch.iter().map(|r| r.data.len() + 8).sum());
+            batch.iter().for_each(|r| show(r, &mut out));
             if !out.is_empty() && tx.send(out.into()).await.is_err() {
                 return;
             }
@@ -952,7 +1007,7 @@ fn switched(tty: bool) -> Response<Body> {
     Response::builder().status(StatusCode::SWITCHING_PROTOCOLS).header(header::CONNECTION, "Upgrade").header(header::UPGRADE, "tcp").header(header::CONTENT_TYPE, raw_type(tty)).body(empty()).unwrap()
 }
 
-fn hijack(mut req: Request<Incoming>, output: mpsc::Receiver<Bytes>, stdin: Option<mpsc::Sender<Bytes>>, ends: bool, tty: bool) -> Response<Body> {
+fn hijack(mut req: Request<Body>, output: mpsc::Receiver<Bytes>, stdin: Option<mpsc::Sender<Bytes>>, ends: bool, tty: bool) -> Response<Body> {
     if !req.headers().contains_key(header::UPGRADE) {
         return streaming(raw_type(tty), Feed(output).boxed_unsync());
     }
@@ -989,4 +1044,14 @@ async fn connect(upgrade: hyper::upgrade::OnUpgrade, mut output: mpsc::Receiver<
         let _ = to.shutdown().await;
     };
     tokio::select! { () = input => {}, () = output => {} }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn filters_for_names() {
+        let fits = |wanted| super::name_fits("web-1", wanted);
+        assert!(["web", "^web", "1$", "^web-1$", "^/web-1$", "/web", ""].iter().all(|w| fits(w)));
+        assert!(!["^1", "web$", "^web$", "db"].iter().any(|w| fits(w)));
+    }
 }

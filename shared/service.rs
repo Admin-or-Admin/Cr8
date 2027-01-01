@@ -95,7 +95,7 @@ impl Engine {
         } else {
             stream(body)
         };
-        forward(self.dial().await?, Request::from_parts(head, body)).await
+        self.ask(Request::from_parts(head, body)).await
     }
 
     /// Returns the folder of a plain local volume.

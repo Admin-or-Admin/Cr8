@@ -563,13 +563,19 @@ pub fn levels(all: Vec<Value>) -> Vec<Vec<Value>> {
     out
 }
 
-/// Works through containers, first those that nothing else needs.
+/// Works through containers, each as soon as those that need it are done. In a circle, nobody waits for those on the same level.
 pub async fn from_the_end<'a, F: Future<Output = Res<()>>>(all: &'a [Vec<Value>], f: impl Fn(&'a Value) -> F) -> Res<()> {
-    let mut results = vec![];
-    for level in all.iter().rev() {
-        results.extend(together(level.iter().map(&f)).await);
-    }
-    first_problem(results)
+    let all: Vec<(usize, &Value, tokio::sync::watch::Sender<bool>)> = all.iter().enumerate().flat_map(|(n, l)| l.iter().map(move |c| (n, c, tokio::sync::watch::channel(false).0))).collect();
+    let (everyone, f) = (&all, &f);
+    first_problem(together(everyone.iter().map(|(level, c, done)| async move {
+        let name = label(c, SERVICE);
+        for (_, _, other) in everyone.iter().filter(|o| o.0 > *level && label(o.1, NEEDS).split(',').any(|n| n.split(':').next() == Some(&name))) {
+            let _ = other.subscribe().wait_for(|d| *d).await;
+        }
+        let result = f(c).await;
+        done.send_replace(true);
+        result
+    })).await)
 }
 
 // ---- output ----
@@ -731,6 +737,27 @@ mod tests {
         let e = up("services:\n  web: {image: web, depends_on: {job: {condition: service_completed_successfully}}}\n  job: {image: job}\n").unwrap_err().to_string();
         assert!(e.contains("web did not start") && e.contains("job-1 ended with code 1"), "{e}");
         assert_eq!(done.lock().unwrap().join(", "), "create job, start job");
+    }
+
+    #[test]
+    fn the_end_waits_only_for_those_that_need_it() {
+        let c = |name: &str, needs: &str| json!({ "Labels": { SERVICE: name, NEEDS: needs } });
+        let all = levels(vec![c("db", ""), c("lone", ""), c("slow", "lone"), c("web", "db:service_started:false"), c("x", "y"), c("y", "x")]);
+        let order = Mutex::new(vec![]);
+        crate::runtime().block_on(from_the_end(&all, |c| {
+            let order = &order;
+            async move {
+                let name = label(c, SERVICE);
+                if name == "slow" {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                order.lock().unwrap().push(name);
+                Ok(())
+            }
+        })).unwrap();
+        let order = order.into_inner().unwrap();
+        let at = |n: &str| order.iter().position(|o| o == n).unwrap();
+        assert!(order.len() == 6 && at("web") < at("db") && at("db") < at("slow") && at("slow") < at("lone"), "{order:?}");
     }
 
     #[test]

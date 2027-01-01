@@ -38,7 +38,7 @@ impl Native {
         let images = self.images.lock().unwrap().clone();
         let version = |id: &str| images.iter().find(|i| i.id == id).map(|i| json!({ "Id": i.id, "Created": i.config["created"], "Platform": format!("{OS}/{}", i.config["architecture"].as_str().unwrap_or(ARCH)), "Version": i.config["config"]["Labels"]["org.opencontainers.image.version"], "Digests": i.digests }));
         let mut all = self.list();
-        all.sort_by_key(|c| c.meta().name);
+        all.sort_by_cached_key(|c| c.meta().name.clone());
         all.iter().map(|c| c.meta()).zip(&all).map(|(m, c)| {
             let before = m.before.as_ref().map(|b| json!({ "At": b.at / 1_000_000_000, "Image": version(&b.image_id), "Volumes": b.snapshots.iter().map(|s| &s.0).collect::<Vec<_>>() }));
             let folders: Vec<&Value> = m.mounts.iter().filter(|m| m["Type"] == "bind" && m["RW"] == true).map(|m| &m["Source"]).collect();
@@ -89,10 +89,7 @@ impl Native {
             return Err(self.as_it_was(c, old.running, e).await);
         }
         let changed = async {
-            let _busy = c.busy.lock().await;
-            if c.running() {
-                return Err(conflict("the container started meanwhile. Nothing was changed"));
-            }
+            let _busy = c.at_rest().await.ok_or_else(|| conflict("the container started meanwhile. Nothing was changed"))?;
             let (dir, parents) = (c.dir.clone(), self.layer_dirs(&image.layers));
             blocking(move || {
                 remove_tree(&dir.join("disk.new"))?;
@@ -104,8 +101,8 @@ impl Native {
                 }
                 Ok(())
             }).await?;
-            let before = Before { image_id: old.image_id.clone(), layers: old.layers, config: old.config, host: old.host, mounts: old.mounts, ports: old.ports, running: old.running, at: now(), snapshots };
-            c.change(|m| (m.image_id, m.layers, m.config, m.mounts, m.ports, m.fill, m.before) = (image.id.clone(), image.layers, config, mounts, ports, true, Some(Box::new(before))));
+            let before = Before { image_id: old.image_id.clone(), layers: old.layers.clone(), config: old.config.clone(), host: old.host.clone(), mounts: old.mounts.clone(), ports: old.ports.clone(), running: old.running, at: now(), snapshots };
+            c.change(|m| (m.image_id, m.layers, m.config, m.mounts, m.ports, m.fill, m.before) = (image.id.clone(), image.layers.clone(), config, mounts, ports, true, Some(Box::new(before))));
             Ok(())
         }.await;
         if let Err(e) = changed {
@@ -127,7 +124,7 @@ impl Native {
     pub(super) async fn downgrade(self: &Arc<Self>, c: &Arc<Container>, data: bool) -> Api<()> {
         let (n, c) = (self.clone(), c.clone());
         tokio::spawn(async move {
-            let Some(b) = c.meta().before else { return Err(conflict("there is no earlier image to go back to")) };
+            let Some(b) = c.meta().before.clone() else { return Err(conflict("there is no earlier image to go back to")) };
             let saved = n.snapshots();
             if data && let Some((v, _)) = b.snapshots.iter().find(|(v, id)| !saved.iter().any(|s| s["Volume"] == v.as_str() && s["Id"] == id.as_str())) {
                 return Err(conflict(format!("the snapshot of {v} from before the update was deleted. Go back without the volumes instead: --keep-data")));
@@ -166,10 +163,7 @@ impl Native {
     }
 
     async fn swap_back(&self, c: &Arc<Container>) -> Api<()> {
-        let _busy = c.busy.lock().await;
-        if c.running() {
-            return Err(conflict("the container started meanwhile. Nothing was changed"));
-        }
+        let _busy = c.at_rest().await.ok_or_else(|| conflict("the container started meanwhile. Nothing was changed"))?;
         let dir = c.dir.clone();
         blocking(move || {
             remove_tree(&dir.join("disk.new"))?;

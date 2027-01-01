@@ -210,7 +210,7 @@ impl Native {
     /// `docker update`: limits apply at once, also while the container runs.
     pub(super) fn update(&self, c: &Container, wanted: &Value) -> Api<()> {
         const KEYS: [&str; 10] = ["Memory", "MemorySwap", "MemoryReservation", "NanoCpus", "CpuQuota", "CpuPeriod", "CpuShares", "CpusetCpus", "CpusetMems", "PidsLimit"];
-        let mut host = c.meta().host;
+        let mut host = c.meta().host.clone();
         for k in KEYS {
             if !wanted[k].is_null() && wanted[k] != 0 && wanted[k] != "" {
                 host[k] = wanted[k].clone();

@@ -177,11 +177,12 @@ impl Native {
     }
 
     /// The other way: such an archive becomes a snapshot, which can then be gone back to. The volume need not exist.
-    pub(super) async fn unpack_snapshot(self: &Arc<Self>, volume: &str, name: &str, req: hyper::Request<hyper::body::Incoming>) -> Api<Value> {
+    pub(super) async fn unpack_snapshot(self: &Arc<Self>, volume: &str, name: &str, req: hyper::Request<crate::http::Body>) -> Api<Value> {
         if volume.contains('/') || !volume.starts_with(|c: char| c.is_ascii_alphanumeric()) {
             return Err(bad("this is not a volume's name"));
         }
-        let upload = self.spool(req).await?;
+        // Next to where it goes, so that it only has to be moved. The ending makes sure a crash leaves nothing behind.
+        let upload = self.unpack_upload(req, images::Scratch(self.snapshots_of(volume).join(format!("{}.part", new_id()?))), Default::default()).await?;
         let _one = self.snapping.lock().await;
         let (base, created) = (self.snapshots_of(volume), now());
         let time = stamp(created);
@@ -194,8 +195,8 @@ impl Native {
         let (part, to) = (base.join(format!("{id}.part")), base.join(&id));
         Ok(blocking(move || {
             let data = part.join("_data");
-            std::fs::create_dir_all(&data)?;
-            let done = layer::unpack_archive(File::open(&upload.0)?, sys::Root::Folder(&data), Path::new("/"), &Default::default()).and_then(|()| {
+            std::fs::create_dir_all(&part)?;
+            let done = std::fs::rename(&upload.0, &data).map_err(crate::Error::from).and_then(|()| {
                 let size = super::api::folder_size(&data);
                 (note["Size"], note["New"]) = (json!(size), json!(size));
                 save(&part.join("snapshot.json"), &note)?;
@@ -379,7 +380,8 @@ fn looks_same(a: &Path, m: &Metadata, b: &Path, o: &Metadata) -> Res<bool> {
 /// Compared for real: a program that writes through memory can change a file without a new time on it.
 fn same_content(a: &Path, b: &Path) -> Res<bool> {
     let (mut a, mut b) = (File::open(a)?, File::open(b)?);
-    let (mut x, mut y) = (vec![0u8; 256 << 10], vec![0u8; 256 << 10]);
+    let room = a.metadata()?.len().clamp(1, 256 << 10) as usize;
+    let (mut x, mut y) = (vec![0u8; room], vec![0u8; room]);
     loop {
         let n = a.read(&mut x)?;
         if n == 0 {

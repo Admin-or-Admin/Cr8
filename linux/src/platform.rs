@@ -237,12 +237,17 @@ pub fn on_request() {
 fn give_back_memory() {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     static PLANNED: AtomicBool = AtomicBool::new(false);
+    static USED: AtomicBool = AtomicBool::new(false);
+    USED.store(true, SeqCst);
     if !PLANNED.swap(true, SeqCst) {
         tokio::spawn(async {
-            tokio::time::sleep(std::time::Duration::from_secs(12)).await; // tokio ends unused threads after 10
+            // Once more after the last request, or what that one needed would stay until the next.
+            while USED.swap(false, SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await; // tokio ends unused threads after 2
+                // SAFETY: may be called at any time, by any thread.
+                unsafe { libc::malloc_trim(0) };
+            }
             PLANNED.store(false, SeqCst);
-            // SAFETY: may be called at any time, by any thread.
-            unsafe { libc::malloc_trim(0) };
         });
     }
 }

@@ -112,7 +112,12 @@ impl Drop for Claim<'_> {
 
 /// Runs a slow system call without holding up everything else.
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Res<T> + Send + 'static) -> Res<T> {
-    spawn_blocking(f).await?
+    let began = std::time::Instant::now();
+    let done = spawn_blocking(f).await?;
+    if began.elapsed() > Duration::from_secs(1) {
+        crate::platform::on_request(); // or what long work needed would stay until the next request
+    }
+    done
 }
 
 fn save(path: &Path, v: &impl Serialize) -> Res<()> {
@@ -188,7 +193,8 @@ struct Run {
 struct Container {
     id: String,
     dir: PathBuf,
-    meta: Mutex<Meta>,
+    /// Shared with whoever reads it. A change only copies it while someone still does.
+    meta: Mutex<Arc<Meta>>,
     run: Mutex<Option<Run>>,
     log: Log,
     life: watch::Sender<Life>,
@@ -202,15 +208,19 @@ struct Container {
 impl Container {
     fn new(id: String, dir: PathBuf, meta: Meta) -> Arc<Self> {
         let (tx, rx) = mpsc::channel(16);
-        Arc::new(Container { log: Log::new(&dir), id, dir, meta: Mutex::new(meta), run: Mutex::new(None), life: watch::Sender::default(), busy: Default::default(), stdin: Mutex::new((tx, Some(rx))), gone: AtomicBool::new(false) })
+        Arc::new(Container { log: Log::new(&dir), id, dir, meta: Mutex::new(Arc::new(meta)), run: Mutex::new(None), life: watch::Sender::default(), busy: Default::default(), stdin: Mutex::new((tx, Some(rx))), gone: AtomicBool::new(false) })
     }
-    fn meta(&self) -> Meta {
+    fn meta(&self) -> Arc<Meta> {
         self.meta.lock().unwrap().clone()
+    }
+    /// For what need not survive a restart of the engine.
+    fn note(&self, f: impl FnOnce(&mut Meta)) {
+        f(Arc::make_mut(&mut self.meta.lock().unwrap()));
     }
     fn change(&self, f: impl FnOnce(&mut Meta)) {
         let copy = {
             let mut m = self.meta.lock().unwrap();
-            f(&mut m);
+            f(Arc::make_mut(&mut m));
             m.clone()
         };
         if !self.gone.load(SeqCst)
@@ -227,6 +237,18 @@ impl Container {
     async fn settled(&self) {
         while if self.running() { self.run.lock().unwrap().is_none() } else { self.busy.try_lock().is_err() } {
             tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    /// Keeps a container that does not run from starting, until the answer is dropped. None: it runs.
+    async fn at_rest(&self) -> Option<OwnedMutexGuard<()>> {
+        loop {
+            self.settled().await;
+            if self.running() {
+                return None;
+            }
+            if let Ok(busy) = self.busy.clone().try_lock_owned() {
+                return Some(busy);
+            }
         }
     }
     fn tty(&self) -> bool {
@@ -254,10 +276,11 @@ pub struct Native {
     /// For files that are only needed while something is downloaded or sent.
     temp: PathBuf,
     containers: Mutex<Vec<Arc<Container>>>,
-    images: Mutex<Vec<Image>>,
+    images: Mutex<Vec<Arc<Image>>>,
     execs: Mutex<HashMap<String, Arc<Exec>>>,
-    past: Mutex<VecDeque<Value>>,
-    events: broadcast::Sender<Value>,
+    /// The latest events as text, which takes much less memory.
+    past: Mutex<VecDeque<Box<[u8]>>>,
+    events: broadcast::Sender<Arc<Value>>,
     /// Downloads share this. Whoever deletes layers, or makes some that nothing refers to yet, has it alone.
     pulling: tokio::sync::RwLock<()>,
     /// Layers that are being downloaded, so that two images with the same one do not both write it.
@@ -371,7 +394,8 @@ impl Native {
         let mut all = tokio::task::JoinSet::new();
         for c in self.list().into_iter().filter(|c| c.running()) {
             let n = self.clone();
-            all.spawn(async move { n.halt(&c, 10).await });
+            // As long as the container asks for, like a database that still has to write. systemd waits 90 seconds in all.
+            all.spawn(async move { n.halt(&c, c.stop_time().min(60)).await });
         }
         while all.join_next().await.is_some() {}
         self.close_devices();
@@ -408,12 +432,13 @@ impl Native {
             e["id"] = json!(id);
             e["from"] = e["Actor"]["Attributes"]["image"].clone();
         }
+        let text = e.to_string().into_bytes().into();
         let mut past = self.past.lock().unwrap();
-        if past.len() >= 1024 {
+        if past.len() >= 256 {
             past.pop_front();
         }
-        past.push_back(e.clone());
-        let _ = self.events.send(e);
+        past.push_back(text);
+        let _ = self.events.send(Arc::new(e));
     }
 
     fn container_event(&self, c: &Container, action: &str, extra: Value) {
@@ -421,7 +446,9 @@ impl Native {
         let mut a = m.config["Labels"].as_object().cloned().unwrap_or_default();
         a.insert("image".into(), json!(m.image));
         a.insert("name".into(), json!(m.name));
-        a.extend(extra.as_object().cloned().unwrap_or_default());
+        if let Value::Object(extra) = extra {
+            a.extend(extra);
+        }
         self.event("container", action, &c.id, a.into());
     }
 
@@ -431,7 +458,7 @@ impl Native {
         save(&self.root.join("images.json"), &*self.images.lock().unwrap())
     }
 
-    fn image(&self, key: &str) -> Api<Image> {
+    fn image(&self, key: &str) -> Api<Arc<Image>> {
         let images = self.images.lock().unwrap();
         let named = Ref::parse(key).ok().map(|r| r.full());
         let id = key.strip_prefix("sha256:").unwrap_or(key);
@@ -443,7 +470,7 @@ impl Native {
     /// Notes that an image is in use now. Written at most once an hour, because this happens with every start.
     fn touch_image(&self, id: &str) {
         let hour = 3600 * 1_000_000_000;
-        let stale = self.images.lock().unwrap().iter_mut().find(|i| i.id == id && now() - i.used > hour).map(|i| i.used = now()).is_some();
+        let stale = self.images.lock().unwrap().iter_mut().find(|i| i.id == id && now() - i.used > hour).map(|i| Arc::make_mut(i).used = now()).is_some();
         if stale && let Err(e) = self.save_images() {
             eprintln!("saving the images: {e}");
         }
@@ -475,7 +502,7 @@ impl Native {
         let ours = manifest["manifests"].as_array().is_none_or(|l| l.iter().any(|m| m["platform"]["architecture"] == ARCH));
         let arch = arch.unwrap_or(if ours || !runs("amd64") { ARCH } else { "amd64" });
         let right = |i: &Image| manifest["manifests"].is_null() || i.config["architecture"] == arch;
-        let same = |i: &&Image| right(i) && i.digests.iter().any(|d| d.ends_with(&format!("@{digest}"))) && i.layers.iter().all(have);
+        let same = |i: &&Arc<Image>| right(i) && i.digests.iter().any(|d| d.ends_with(&format!("@{digest}"))) && i.layers.iter().all(have);
         let known = self.images.lock().unwrap().iter().find(same).cloned();
         if let Some(i) = known {
             // The digest stands for everything below it, so there is nothing more to ask.
@@ -492,9 +519,7 @@ impl Native {
         }
         let layers = manifest["layers"].as_array().ok_or("this image has no layers")?.clone();
         let diffs: Vec<String> = config["rootfs"]["diff_ids"].as_array().into_iter().flatten().filter_map(|d| d.as_str().map(str::to_owned)).collect();
-        // These become folder names, so nothing but a real checksum may pass.
-        let checksum = |d: &String| d.strip_prefix("sha256:").is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
-        if layers.is_empty() || layers.len() != diffs.len() || !diffs.iter().all(checksum) {
+        if layers.is_empty() || layers.len() != diffs.len() || !diffs.iter().all(|d| is_checksum(d)) {
             return Err("the image's list of layers is not consistent".into());
         }
         let chains = chain_ids(&diffs);
@@ -606,23 +631,23 @@ impl Native {
         result?;
 
         let size = chains.iter().map(|c| self.layer_size(c)).sum();
-        self.pulled(name, &digest, Image { id, config, layers: chains, size, tags: vec![], digests: vec![], used: now() }, complete, &tell)
+        self.pulled(name, &digest, Arc::new(Image { id, config, layers: chains, size, tags: vec![], digests: vec![], used: now() }), complete, &tell)
     }
 
     /// Gives an image that is complete its name.
-    fn pulled(&self, name: &Ref, digest: &str, image: Image, complete: bool, tell: &dyn Fn(Value) -> bool) -> Res<()> {
+    fn pulled(&self, name: &Ref, digest: &str, image: Arc<Image>, complete: bool, tell: &dyn Fn(Value) -> bool) -> Res<()> {
         let by_digest = format!("{}@{digest}", name.name());
         {
             let mut images = self.images.lock().unwrap();
             let tag = (!name.tag.starts_with("sha256:")).then(|| name.full());
             for i in images.iter_mut() {
-                i.tags.retain(|t| Some(t) != tag.as_ref());
+                Arc::make_mut(i).tags.retain(|t| Some(t) != tag.as_ref());
             }
             let at = images.iter().position(|i| i.id == image.id).unwrap_or(images.len());
             if at == images.len() {
                 images.push(image);
             }
-            let i = &mut images[at];
+            let i = Arc::make_mut(&mut images[at]);
             i.tags.extend(tag);
             i.used = now();
             if !i.digests.contains(&by_digest) {
@@ -652,7 +677,9 @@ impl Native {
     /// Deletes layers that belong to nothing: from a download that was cut off, or a deletion that was.
     fn forget_strays(&self) {
         let mut used = self.layers_in_use();
-        used.extend(self.list().iter().map(|c| c.meta()).flat_map(|m| m.before.map_or(vec![], |b| b.layers).into_iter().chain(m.layers)));
+        for m in self.list().iter().map(|c| c.meta()) {
+            used.extend(m.before.iter().flat_map(|b| &b.layers).chain(&m.layers).cloned());
+        }
         for f in std::fs::read_dir(self.root.join("layers")).into_iter().flatten().flatten() {
             let (path, name) = (f.path(), f.file_name().to_string_lossy().into_owned());
             let chain = name.strip_suffix(".json").unwrap_or(&name);
@@ -670,7 +697,7 @@ impl Native {
         let mut out = Vec::new();
         if let Some(n) = named.filter(|n| image.tags.iter().any(|t| t != n)) {
             // Other names still use it, so only this name goes.
-            self.images.lock().unwrap().iter_mut().filter(|i| i.id == image.id).for_each(|i| i.tags.retain(|t| *t != n));
+            self.images.lock().unwrap().iter_mut().filter(|i| i.id == image.id).for_each(|i| Arc::make_mut(i).tags.retain(|t| *t != n));
             self.save_images()?;
             self.event("image", "untag", &image.id, json!({ "name": n }));
             return Ok(vec![json!({ "Untagged": n })]);
@@ -735,14 +762,16 @@ impl Native {
         self.list().iter().filter(|c| c.meta.lock().unwrap().mounts.iter().any(|m| m["Name"] == name)).map(|c| c.id.clone()).collect()
     }
 
-    fn remove_volume(&self, name: &str) -> Api<()> {
+    async fn remove_volume(&self, name: &str) -> Api<()> {
         self.volume(name)?;
         if let Some(user) = self.volume_users(name).first() {
             return Err(conflict(format!("remove {name}: volume is in use - [{user}]")));
         }
-        std::fs::remove_dir_all(self.root.join("volumes").join(name))?;
+        // Out of the way first, so that nobody starts to use it. Deleting many files takes long, and others are waiting for this thread.
+        let gone = self.root.join("downloads").join(new_id()?);
+        std::fs::rename(self.root.join("volumes").join(name), &gone)?;
         self.event("volume", "destroy", name, json!({ "driver": "local" }));
-        Ok(())
+        Ok(blocking(move || Ok(std::fs::remove_dir_all(gone)?)).await?)
     }
 
     // ---- Containers ----
@@ -771,7 +800,7 @@ impl Native {
         let mut mounts = self.make_mounts(&config, &host, &[])?;
         for from in strings(&host["VolumesFrom"]) {
             let (from, mode) = from.split_once(':').unwrap_or((&from, ""));
-            for mut m in self.find(from)?.meta().mounts {
+            for mut m in self.find(from)?.meta().mounts.clone() {
                 if !mounts.iter().any(|o: &Value| o["Destination"] == m["Destination"]) {
                     m["RW"] = json!(m["RW"] == true && mode != "ro");
                     mounts.push(m);
@@ -785,7 +814,7 @@ impl Native {
             let _ = std::fs::remove_dir_all(&dir);
             return Err(e.into());
         }
-        let c = Container::new(id, dir, Meta { name: name.clone(), created: now(), image: key, image_id: image.id, layers: image.layers, config, host, mounts, ports, nets, ..Default::default() });
+        let c = Container::new(id, dir, Meta { name: name.clone(), created: now(), image: key, image_id: image.id.clone(), layers: image.layers.clone(), config, host, mounts, ports, nets, ..Default::default() });
         {
             let mut all = self.containers.lock().unwrap();
             // Someone may have taken the name while the disk was made.
@@ -840,6 +869,7 @@ impl Native {
     /// Changes a container's ports, folders, variables and labels, which Docker cannot. It keeps its id, name and
     /// everything saved inside. If it does not start any more, it gets its old settings back.
     async fn edit(self: &Arc<Self>, c: &Arc<Container>, v: &Value) -> Api<()> {
+        c.settled().await;
         let old = c.meta();
         if old.host["AutoRemove"] == true && old.running {
             return Err(conflict("this container was started with --rm: changing it means stopping it, and then it would be deleted"));
@@ -875,14 +905,14 @@ impl Native {
             self.halt(c, c.stop_time()).await;
         }
         {
-            let _busy = c.busy.lock().await;
+            let _busy = c.at_rest().await.ok_or_else(|| conflict("the container started meanwhile. Nothing was changed"))?;
             c.change(|m| (m.config, m.host, m.ports, m.mounts, m.fill) = (config, host, ports, mounts, true));
         }
         if old.running
             && let Err(Fail(status, e)) = self.start(c).await
             && status != StatusCode::NOT_MODIFIED
         {
-            c.change(|m| (m.config, m.host, m.ports, m.mounts) = (old.config, old.host, old.ports, old.mounts));
+            c.change(|m| (m.config, m.host, m.ports, m.mounts) = (old.config.clone(), old.host.clone(), old.ports.clone(), old.mounts.clone()));
             let back = self.start(c).await.map_or_else(|e| format!(", and it does not start with its old settings either: {}", e.1), |()| ". It runs with its old settings again".into());
             return Err(conflict(format!("not changed: {e}{back}")));
         }
@@ -910,15 +940,9 @@ impl Native {
     }
 
     async fn start(self: &Arc<Self>, c: &Arc<Container>) -> Api<()> {
-        if c.running() {
-            return Err(Fail(StatusCode::NOT_MODIFIED, String::new()));
-        }
-        let busy = c.busy.clone().lock_owned().await;
+        let Some(busy) = c.at_rest().await else { return Err(Fail(StatusCode::NOT_MODIFIED, String::new())) };
         if c.gone.load(SeqCst) {
             return Err(missing(format!("No such container: {}", c.id)));
-        }
-        if c.running() {
-            return Err(Fail(StatusCode::NOT_MODIFIED, String::new()));
         }
         let r = self.launch(c, busy).await;
         if let Err(e) = &r {
@@ -936,7 +960,7 @@ impl Native {
         let mut m = c.meta();
         let mut listeners = Vec::new();
         let mut packets = Vec::new();
-        for (proto, ip, host, _) in &mut m.ports {
+        for (proto, ip, host, _) in &mut Arc::make_mut(&mut m).ports {
             if proto == "tcp" {
                 // Without an address, Linux listens for both kinds of addresses, unless it has no IPv6.
                 let both = if ip.is_empty() { tokio::net::TcpListener::bind(("::", *host)).await.ok() } else { None };
@@ -1059,7 +1083,7 @@ impl Native {
             .filter_map(|(n, p)| Some((n, p?)))
             .map(|(n, p)| {
                 let c = c.clone();
-                tokio::spawn(read_all(p, move |b| {
+                tokio::spawn(read_all(p, None, move |b| {
                     let c = c.clone();
                     async move { c.log.write(n, &b).map_err(|e| eprintln!("writing a log: {e}")).is_ok() }
                 }))
@@ -1092,7 +1116,7 @@ impl Native {
     /// Boxed, because a restart from in here leads back here.
     fn supervise(self: Arc<Self>, c: Arc<Container>, system: Arc<System>, process: Arc<Process>, output: Vec<tokio::task::JoinHandle<()>>, busy: OwnedMutexGuard<()>, undo: impl FnOnce() + Send + 'static) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
         Box::pin(async move {
-        let code = spawn_blocking(move || process.wait()).await.unwrap_or(255);
+        let code = process.ended().await;
         // The last output is usually already here. A child process can hold the pipe open, so do not wait forever.
         let drained = async {
             for o in output {
@@ -1256,7 +1280,7 @@ impl Native {
         // that does not make it unhealthy any earlier: then a failure only counts once per interval.
         let (mut pause, mut counted) = (Duration::from_millis(100), Instant::now() + grace);
         let (mut failures, mut healthy, mut history) = (0u64, false, VecDeque::new());
-        c.change(|m| m.health = json!({ "Status": "starting", "FailingStreak": 0, "Log": [] }));
+        c.note(|m| m.health = json!({ "Status": "starting", "FailingStreak": 0, "Log": [] }));
         loop {
             let starting = !healthy && failures < retries;
             tokio::time::sleep(if starting { pause.min(interval) } else { interval }).await;
@@ -1266,7 +1290,8 @@ impl Native {
             }
             let start = now();
             let asked = Instant::now();
-            let (code, text) = self.probe(&system, &meta.config, &command, timeout).await;
+            // On its own: this task ends together with the container, but the process must be collected.
+            let (code, text) = tokio::spawn(probe(system.clone(), meta.clone(), command.clone(), timeout)).await.unwrap_or((-1, String::new()));
             pause = (asked.elapsed() * 4).max(Duration::from_millis(100)).min(first); // a check that is much work gets more rest
             history.push_back(json!({ "Start": stamp(start), "End": stamp(now()), "ExitCode": code, "Output": text }));
             if history.len() > 5 {
@@ -1280,7 +1305,7 @@ impl Native {
                 counted = Instant::now();
             }
             let status = if code == 0 { "healthy" } else if failures >= retries { "unhealthy" } else { old.as_str() };
-            c.change(|m| m.health = json!({ "Status": status, "FailingStreak": failures, "Log": history }));
+            c.note(|m| m.health = json!({ "Status": status, "FailingStreak": failures, "Log": history }));
             if status != old {
                 self.container_event(&c, &format!("health_status: {status}"), Value::Null);
                 if status == "unhealthy" && wants_restart(&meta) {
@@ -1291,49 +1316,60 @@ impl Native {
         }
     }
 
-    async fn probe(&self, system: &Arc<System>, config: &Value, command: &run::Line, timeout: Duration) -> (i64, String) {
-        let spec = Spec { command_line: command.clone(), tty: false, stdin: false, ..main_process(config, &Value::Null) };
-        let s = system.clone();
-        let (process, pipes) = match blocking(move || s.run(&spec)).await {
-            Ok(p) => p,
-            Err(e) => return (-1, e.to_string()),
-        };
-        let (process, text) = (Arc::new(process), Arc::new(Mutex::new(Vec::new())));
-        for p in [pipes.stdout, pipes.stderr].into_iter().flatten() {
-            let text = text.clone();
-            tokio::spawn(read_all(p, move |b| {
-                let mut t = text.lock().unwrap();
-                if t.len() < 4096 {
-                    t.extend_from_slice(&b);
-                }
-                std::future::ready(true)
-            }));
+}
+
+/// Runs a container's health check once. Returns its exit code and what it said.
+async fn probe(system: Arc<System>, meta: Arc<Meta>, command: run::Line, timeout: Duration) -> (i64, String) {
+    let spec = Spec { command_line: command, tty: false, stdin: false, ..main_process(&meta.config, &Value::Null) };
+    let (process, pipes) = match blocking(move || system.run(&spec)).await {
+        Ok(p) => p,
+        Err(e) => return (-1, e.to_string()),
+    };
+    let text = Arc::new(Mutex::new(Vec::new()));
+    for p in [pipes.stdout, pipes.stderr].into_iter().flatten() {
+        let text = text.clone();
+        tokio::spawn(read_all(p, None, move |b| {
+            let mut t = text.lock().unwrap();
+            let room = 4096 - t.len();
+            t.extend_from_slice(&b[..b.len().min(room)]);
+            std::future::ready(true)
+        }));
+    }
+    let end = process.ended();
+    tokio::pin!(end);
+    match tokio::time::timeout(timeout, &mut end).await {
+        Ok(code) => {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            (code, String::from_utf8_lossy(&text.lock().unwrap()).into_owned())
         }
-        let p = process.clone();
-        match tokio::time::timeout(timeout, spawn_blocking(move || p.wait())).await {
-            Ok(code) => {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                (code.unwrap_or(-1), String::from_utf8_lossy(&text.lock().unwrap()).into_owned())
-            }
-            Err(_) => {
-                let _ = spawn_blocking(move || process.kill()).await;
-                (-1, format!("Health check exceeded timeout ({timeout:?})"))
-            }
+        Err(_) => {
+            process.kill();
+            let _ = tokio::time::timeout(Duration::from_secs(30), end).await;
+            (-1, format!("Health check exceeded timeout ({timeout:?})"))
         }
     }
 }
 
-/// Reads a pipe to its end. `take` returns false to stop early.
-async fn read_all<F: Future<Output = bool>>(mut pipe: impl AsyncRead + Unpin, mut take: impl FnMut(Bytes) -> F) {
+/// Lends out one large buffer, for whoever needs it only until the next wait. One for each connection would add up.
+fn with_buffer<T>(f: impl FnOnce(&mut [u8]) -> T) -> T {
+    thread_local!(static BUFFER: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; 64 << 10]));
+    BUFFER.with_borrow_mut(|b| f(b))
+}
+
+/// Reads a pipe to its end. `stream`: put Docker's framing in front of every piece. `take` returns false to stop early.
+async fn read_all<F: Future<Output = bool>>(mut pipe: impl AsyncRead + Unpin, stream: Option<u8>, mut take: impl FnMut(Bytes) -> F) {
+    use std::{pin::Pin, task::Poll};
     loop {
-        let mut buf = Vec::with_capacity(32 << 10);
-        match pipe.read_buf(&mut buf).await {
-            Ok(n) if n > 0 => {
-                if !take(buf.into()).await {
-                    return;
-                }
-            }
-            _ => return,
+        let piece = std::future::poll_fn(|cx| with_buffer(|b| {
+            let mut buf = tokio::io::ReadBuf::new(b);
+            Pin::new(&mut pipe).poll_read(cx, &mut buf).map(|r| match r {
+                Ok(()) if !buf.filled().is_empty() => Some(Bytes::from([stream.map(|s| api::head(s, buf.filled().len())).as_ref().map_or(&[][..], |h| h), buf.filled()].concat())),
+                _ => None,
+            })
+        }) as Poll<Option<Bytes>>).await;
+        let Some(piece) = piece else { return };
+        if !take(piece).await {
+            return;
         }
     }
 }
@@ -1364,6 +1400,11 @@ async fn forward_port(listener: tokio::net::TcpListener, to: net::Goal) {
 fn bar(done: u64, total: u64) -> String {
     let filled = (done.min(total) * 50).checked_div(total).unwrap_or(0) as usize;
     format!("[{}>{}] {:.1}MB/{:.1}MB", "=".repeat(filled), " ".repeat(50 - filled), done as f64 / 1e6, total as f64 / 1e6)
+}
+
+/// These become folder names, so nothing but a real checksum may pass.
+fn is_checksum(d: &str) -> bool {
+    d.strip_prefix("sha256:").is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// The names layer folders get: each one depends on everything below it, so equal layers are stored once.

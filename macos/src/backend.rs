@@ -78,6 +78,11 @@ impl Engine {
         Ok(Some(m))
     }
 
+    /// Hands a client's request to the engine.
+    pub async fn ask(&self, req: Request<Body>) -> Res<Response<Body>> {
+        forward(self.dial().await?, req).await
+    }
+
     pub async fn dial(&self) -> Res<Box<dyn Io>> {
         if let Some(m) = self.machine().await? {
             return Ok(Box::new(m.dial().await?));

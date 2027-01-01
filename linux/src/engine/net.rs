@@ -1,6 +1,6 @@
 //! Container networks: one bridge per network, address translation for the way out, and names for containers.
 use super::{
-    Api, Container, Fail, Meta, Native, bad, conflict, missing, netlink::{self, Netlink}, new_id, now, run::tool, save, stamp, strings, sys::{at, ok, setns},
+    Api, Container, Fail, Meta, Native, bad, conflict, missing, netlink::{self, Netlink}, new_id, now, run::tool, save, stamp, strings, sys::{at, ok, setns}, with_buffer,
 };
 use crate::Res;
 use hyper::StatusCode;
@@ -11,15 +11,17 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
+    task::Poll,
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, Interest},
-    net::{TcpListener, TcpStream, UdpSocket},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt, Interest, ReadBuf},
+    net::{TcpListener, TcpStream, UdpSocket, tcp::ReadHalf},
 };
 
 const CHAIN: &str = "CR8";
@@ -494,7 +496,7 @@ impl Native {
         let (udp, tcp) = (Arc::new(UdpSocket::from_std(udp)?), TcpListener::from_std(tcp)?);
         let (n, id) = (self.clone(), c.clone());
         let packets = tokio::spawn(async move {
-            let (mut open, mut buf) = (tokio::task::JoinSet::new(), vec![0; 65536]);
+            let (mut open, mut buf) = (tokio::task::JoinSet::new(), [0; 1500]); // a question is never longer
             loop {
                 tokio::select! {
                     r = udp.recv_from(&mut buf) => {
@@ -609,7 +611,7 @@ impl Native {
         Ok(out)
     }
 
-    pub(super) fn network_users(&self, name: &str) -> Vec<(String, Meta)> {
+    pub(super) fn network_users(&self, name: &str) -> Vec<(String, Arc<Meta>)> {
         self.list().iter().map(|c| (c.id.clone(), c.meta())).filter(|(_, m)| m.nets.contains_key(name)).collect()
     }
 
@@ -932,16 +934,49 @@ impl Goal {
         Ok(s)
     }
 
-    pub async fn serve(self, visitor_side: TcpStream, visitor: SocketAddr) {
-        let Ok(inside) = self.call(visitor).await else { return };
+    pub async fn serve(self, mut visitor_side: TcpStream, visitor: SocketAddr) {
+        let Ok(mut inside) = self.call(visitor).await else { return };
         let _ = (visitor_side.set_nodelay(true), inside.set_nodelay(true));
-        let _ = tokio::try_join!(flow(&visitor_side, &inside), flow(&inside, &visitor_side));
+        let ((from_visitor, to_visitor), (from_inside, to_inside)) = (visitor_side.split(), inside.split());
+        let _ = tokio::try_join!(flow(from_visitor, to_inside.as_ref()), flow(from_inside, to_visitor.as_ref()));
     }
 }
 
-/// Moves everything from one connection to another inside the kernel. The data never comes here, so an open
-/// connection costs next to no memory.
-async fn flow(from: &TcpStream, to: &TcpStream) -> std::io::Result<()> {
+/// Moves everything from one connection to another. Once there is much of it, that happens inside the kernel.
+async fn flow(mut reader: ReadHalf<'_>, to: &TcpStream) -> std::io::Result<()> {
+    let waits = |e: &std::io::Error| e.kind() == std::io::ErrorKind::WouldBlock;
+    // SAFETY: plain call. The other direction goes on until it ends as well.
+    let over = || ok(unsafe { libc::shutdown(to.as_raw_fd(), libc::SHUT_WR) }).map(drop);
+    // Small pieces, like most requests, are faster without a pipe, and a connection that is only open needs none.
+    loop {
+        let (n, rest) = std::future::poll_fn(|cx| with_buffer(|buf| {
+            let mut buf = ReadBuf::new(buf);
+            std::task::ready!(Pin::new(&mut reader).poll_read(cx, &mut buf))?;
+            let got = buf.filled();
+            // Nearly always all of it goes at once. Only what does not is kept.
+            let sent = match to.try_write(got) {
+                Err(e) if waits(&e) => 0,
+                sent => sent?,
+            };
+            Poll::Ready(std::io::Result::Ok((got.len(), got[sent..].to_vec())))
+        })).await?;
+        if n == 0 {
+            return over();
+        }
+        let mut rest = &rest[..];
+        while !rest.is_empty() {
+            to.writable().await?;
+            match to.try_write(rest) {
+                Ok(n) => rest = &rest[n..],
+                Err(e) if waits(&e) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if n >= 32 << 10 {
+            break;
+        }
+    }
+    let from: &TcpStream = reader.as_ref();
     let mut ends = [0; 2];
     // SAFETY: room for two descriptors, which are then ours alone.
     let (out, into) = unsafe {
@@ -952,14 +987,10 @@ async fn flow(from: &TcpStream, to: &TcpStream) -> std::io::Result<()> {
         // SAFETY: plain call; null means "at the current place".
         ok(unsafe { libc::splice(a, std::ptr::null_mut(), b, std::ptr::null_mut(), len, libc::SPLICE_F_NONBLOCK | libc::SPLICE_F_MOVE) } as libc::c_long)
     };
-    let waits = |e: &std::io::Error| e.kind() == std::io::ErrorKind::WouldBlock;
     loop {
         from.readable().await?;
         let mut left = match from.try_io(Interest::READABLE, || splice(from.as_raw_fd(), into.as_raw_fd(), 1 << 20)) {
-            Ok(0) => {
-                // SAFETY: plain call. The other direction goes on until it ends as well.
-                return ok(unsafe { libc::shutdown(to.as_raw_fd(), libc::SHUT_WR) }).map(drop);
-            }
+            Ok(0) => return over(),
             Ok(n) => n as usize,
             Err(e) if waits(&e) => continue,
             Err(e) => return Err(e),
@@ -990,9 +1021,11 @@ pub async fn forward_udp(engine: Arc<Native>, socket: UdpSocket, ip: String, por
     let socket = Arc::new(socket);
     let mut senders: HashMap<SocketAddr, (Arc<UdpSocket>, tokio::task::AbortHandle)> = HashMap::new();
     let mut open = tokio::task::JoinSet::new(); // dropped with this task, which ends the ones below
-    let mut buf = vec![0; 65536];
     loop {
-        let Ok((n, from)) = socket.recv_from(&mut buf).await else { continue };
+        if socket.readable().await.is_err() {
+            continue;
+        }
+        let Ok((packet, from)) = with_buffer(|buf| socket.try_recv_from(buf).map(|(n, from)| (buf[..n].to_vec(), from))) else { continue };
         if senders.get(&from).is_none_or(|(_, task)| task.is_finished()) {
             senders.retain(|_, (_, task)| !task.is_finished());
             while open.try_join_next().is_some() {}
@@ -1006,14 +1039,18 @@ pub async fn forward_udp(engine: Arc<Native>, socket: UdpSocket, ip: String, por
             let (out, back) = (Arc::new(out), socket.clone());
             let reader = out.clone();
             let task = open.spawn(async move {
-                let mut buf = vec![0; 65536];
-                while let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(90), reader.recv(&mut buf)).await {
-                    let _ = back.send_to(&buf[..n], from).await;
+                while let Ok(Ok(())) = tokio::time::timeout(Duration::from_secs(90), reader.readable()).await {
+                    let packet = match with_buffer(|buf| reader.try_recv(buf).map(|n| buf[..n].to_vec())) {
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                        Err(_) => return,
+                        Ok(p) => p,
+                    };
+                    let _ = back.send_to(&packet, from).await;
                 }
             });
             senders.insert(from, (out, task));
         }
-        let _ = senders[&from].0.send(&buf[..n]).await;
+        let _ = senders[&from].0.send(&packet).await;
     }
 }
 

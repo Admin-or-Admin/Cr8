@@ -25,6 +25,12 @@ pub struct Process {
 }
 
 impl Process {
+    #[cfg(target_os = "linux")]
+    pub async fn ended(&self) -> i64 {
+        let life = self.life.clone();
+        tokio::task::spawn_blocking(move || life.1.wait_while(life.0.lock().unwrap(), |code| code.is_none()).unwrap().unwrap()).await.unwrap()
+    }
+    #[cfg(windows)]
     pub fn wait(&self) -> i64 {
         self.life.1.wait_while(self.life.0.lock().unwrap(), |code| code.is_none()).unwrap().unwrap()
     }

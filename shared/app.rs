@@ -101,7 +101,7 @@ pub fn main() -> ExitCode {
 }
 
 pub fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio")
+    tokio::runtime::Builder::new_current_thread().thread_keep_alive(std::time::Duration::from_secs(2)).enable_all().build().expect("tokio")
 }
 
 /// On macOS a private socket needs umask, which counts for the whole process: files that other tests make meanwhile would be
