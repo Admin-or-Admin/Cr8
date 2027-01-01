@@ -43,11 +43,15 @@ pub async fn serve_tcp(m: Weak<Machine>, l: TcpListener, port: u16) {
 pub async fn serve_udp(m: Weak<Machine>, socket: Arc<UdpSocket>, port: u16) {
     let mut visitors: HashMap<SocketAddr, mpsc::Sender<Vec<u8>>> = HashMap::new();
     let mut lines = tokio::task::JoinSet::new();
-    let mut data = vec![0; 65536];
+    let mut data = vec![0; 2 + 65536];
     loop {
-        let Ok((n, from)) = socket.recv_from(&mut data).await else { continue };
-        while lines.try_join_next().is_some() {}
-        visitors.retain(|_, tx| !tx.is_closed());
+        // Each datagram travels behind its length.
+        let Ok((n, from)) = socket.recv_from(&mut data[2..]).await else { continue };
+        data[..2].copy_from_slice(&(n as u16).to_be_bytes());
+        if lines.try_join_next().is_some() {
+            while lines.try_join_next().is_some() {}
+            visitors.retain(|_, tx| !tx.is_closed());
+        }
         let tx = visitors.entry(from).or_insert_with(|| {
             let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
             let (m, socket) = (m.clone(), socket.clone());
@@ -60,8 +64,9 @@ pub async fn serve_udp(m: Weak<Machine>, socket: Arc<UdpSocket>, port: u16) {
                 }
                 let (mut back, mut into) = io.into_split();
                 let answers = async {
+                    let mut d = vec![];
                     while let Ok(n) = back.read_u16().await {
-                        let mut d = vec![0; n as usize];
+                        d.resize(n as usize, 0);
                         if back.read_exact(&mut d).await.is_err() {
                             break;
                         }
@@ -70,9 +75,7 @@ pub async fn serve_udp(m: Weak<Machine>, socket: Arc<UdpSocket>, port: u16) {
                 };
                 let questions = async {
                     while let Ok(Some(d)) = tokio::time::timeout(Duration::from_secs(60), rx.recv()).await {
-                        let mut line = (d.len() as u16).to_be_bytes().to_vec();
-                        line.extend(d);
-                        if into.write_all(&line).await.is_err() {
+                        if into.write_all(&d).await.is_err() {
                             break;
                         }
                     }
@@ -81,7 +84,7 @@ pub async fn serve_udp(m: Weak<Machine>, socket: Arc<UdpSocket>, port: u16) {
             });
             tx
         });
-        let _ = tx.try_send(data[..n].to_vec());
+        let _ = tx.try_send(data[..n + 2].to_vec());
     }
 }
 

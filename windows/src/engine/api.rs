@@ -215,11 +215,11 @@ impl Native {
 
             ("GET", ["images", "json"]) => {
                 let f = Filters::read(&req)?;
-                let images = self.images.lock().unwrap().clone();
+                let images = self.images.lock().unwrap();
                 let named = |t: &str, w: &str| t == w || t.rsplit_once(':').is_some_and(|(name, _)| name == w);
                 let hit = |i: &Image| f.any("reference", |w| i.tags.iter().any(|t| named(t, w))) && f.any("dangling", |w| (w == "true" || w == "1") == i.tags.is_empty()) && f.labels(&i.config["config"]["Labels"]);
                 let shown = images.iter().filter(|i| hit(i)).map(|i| {
-                    let mut v = self.image_summary(i, false);
+                    let mut v = self.image_summary(i, None);
                     // Someone who asks for a name wants only that name.
                     v["RepoTags"] = json!(i.tags.iter().filter(|t| f.any("reference", |w| named(t, w))).collect::<Vec<_>>());
                     v
@@ -497,8 +497,13 @@ impl Native {
             if let Some(p) = p {
                 let tx = tx.clone();
                 output.spawn(read_all(p, move |b| {
-                    let tx = tx.clone();
-                    async move { detached || tx.send(if tty { b } else { frame(n, &b) }).await.is_ok() }
+                    let (tx, b) = (tx.clone(), (!detached).then(|| if tty { Bytes::copy_from_slice(b) } else { frame(n, b) }));
+                    async move {
+                        match b {
+                            Some(b) => tx.send(b).await.is_ok(),
+                            None => true,
+                        }
+                    }
                 }));
             }
         }
@@ -537,7 +542,7 @@ impl Native {
     }
 
     fn shown(&self, c: &Container, all: bool, f: &Filters) -> bool {
-        let m = c.meta();
+        let m = c.meta.lock().unwrap();
         let state = status(&m).0;
         (all || m.running)
             && f.any("id", |w| c.id.starts_with(w))
@@ -624,7 +629,7 @@ impl Native {
         // Subscribe before reading the past, under the same lock, so nothing falls in between.
         let (past, mut live) = {
             let p = self.past.lock().unwrap();
-            (p.iter().cloned().collect::<Vec<_>>(), self.events.subscribe())
+            (if since.is_empty() { vec![] } else { p.iter().cloned().collect::<Vec<_>>() }, self.events.subscribe())
         };
         tokio::spawn(async move {
             let line = |e: &Value| Bytes::from(format!("{e}\n"));
@@ -680,15 +685,19 @@ impl Native {
         self.layers_in_use().iter().map(|l| self.layer_size(l)).sum()
     }
 
-    fn image_summary(&self, i: &Image, shared: bool) -> Value {
-        let others: HashSet<String> = if shared { self.images.lock().unwrap().iter().filter(|o| o.id != i.id).flat_map(|o| o.layers.clone()).collect() } else { HashSet::new() };
-        let common: i64 = if shared { i.layers.iter().filter(|l| others.contains(*l)).map(|l| self.layer_size(l) as i64).sum() } else { -1 };
-        let users = if shared { self.list().iter().filter(|c| c.meta.lock().unwrap().image_id == i.id).count() as i64 } else { -1 };
+    fn image_summary(&self, i: &Image, uses: Option<&HashMap<&str, usize>>) -> Value {
+        let common: i64 = uses.map_or(-1, |u| i.layers.iter().filter(|l| u[l.as_str()] > 1).map(|l| self.layer_size(l) as i64).sum());
+        let users = if uses.is_some() { self.list().iter().filter(|c| c.meta.lock().unwrap().image_id == i.id).count() as i64 } else { -1 };
         json!({ "Id": i.id, "ParentId": "", "RepoTags": i.tags, "RepoDigests": i.digests, "Created": created_at(i), "Size": i.size, "VirtualSize": i.size, "SharedSize": common, "Containers": users, "Labels": i.config["config"]["Labels"], "LastUsed": i.used / 1_000_000_000 })
     }
 
     fn usage(&self) -> Value {
         let images = self.images.lock().unwrap().clone();
+        // In how many images each layer is.
+        let mut uses = HashMap::new();
+        for l in images.iter().flat_map(|i| &i.layers) {
+            *uses.entry(l.as_str()).or_default() += 1;
+        }
         let volumes: Vec<Value> = self.volumes().into_iter().map(|mut v| {
             let users = self.volume_users(v["Name"].as_str().unwrap_or("")).len();
             v["UsageData"] = json!({ "RefCount": users, "Size": folder_size(Path::new(v["Mountpoint"].as_str().unwrap_or(""))) });
@@ -697,17 +706,17 @@ impl Native {
         let containers: Vec<Value> = self.list().iter().map(|c| {
             let mut v = summary(c);
             v["SizeRw"] = json!(disk_size(c));
-            let m = c.meta();
+            let m = c.meta.lock().unwrap();
             v["LastUsed"] = json!(m.finished.max(m.created) / 1_000_000_000);
             v
         }).collect();
         let cache: Vec<Value> = vec![];
-        json!({ "LayersSize": self.layers_size(), "Images": images.iter().map(|i| self.image_summary(i, true)).collect::<Vec<_>>(), "Containers": containers, "Volumes": volumes, "BuildCache": cache })
+        json!({ "LayersSize": self.layers_size(), "Images": images.iter().map(|i| self.image_summary(i, Some(&uses))).collect::<Vec<_>>(), "Containers": containers, "Volumes": volumes, "BuildCache": cache })
     }
 
     fn info(&self) -> Value {
         let list = self.list();
-        let count = |s: &str| list.iter().filter(|c| status(&c.meta()).0 == s).count();
+        let count = |s: &str| list.iter().filter(|c| status(&c.meta.lock().unwrap()).0 == s).count();
         let (running, paused) = (count("running"), count("paused"));
         json!({ "ID": NETWORK_ID, "Containers": list.len(), "ContainersRunning": running, "ContainersPaused": paused, "ContainersStopped": list.len() - running - paused, "Images": self.images.lock().unwrap().len(),
             "Driver": DRIVER, "DriverStatus": [["Cr8", env!("CARGO_PKG_VERSION")]], "Plugins": { "Volume": ["local"], "Network": ["nat"], "Authorization": null, "Log": ["json-file"] }, "NCPU": std::thread::available_parallelism().map_or(1, |n| n.get()), "MemTotal": platform::memory_total(),
@@ -767,14 +776,14 @@ fn port_list(m: &Meta) -> Vec<Value> {
 }
 
 fn summary(c: &Container) -> Value {
-    let m = c.meta();
+    let m = c.meta.lock().unwrap();
     let (state, text) = status(&m);
     json!({ "Id": c.id, "Names": [format!("/{}", m.name)], "Image": m.image, "ImageID": m.image_id, "Command": command_line(&arguments(&m.config)), "Created": m.created / 1_000_000_000, "Ports": port_list(&m), "Labels": m.config["Labels"].as_object().cloned().unwrap_or_default(), "State": state, "Status": text,
         "HostConfig": { "NetworkMode": m.host["NetworkMode"].as_str().filter(|n| !n.is_empty()).unwrap_or("default") }, "NetworkSettings": { "Networks": network(&m) }, "Mounts": m.mounts })
 }
 
 fn details(c: &Container) -> Value {
-    let m = c.meta();
+    let m = c.meta.lock().unwrap();
     let args = arguments(&m.config);
     let mut state = json!({ "Status": status(&m).0, "Running": m.running, "Paused": m.paused, "Restarting": false, "OOMKilled": m.starved, "Dead": false, "Pid": m.pid, "ExitCode": m.exit_code, "Error": m.error, "StartedAt": stamp(m.started), "FinishedAt": stamp(m.finished) });
     if !m.health.is_null() {
@@ -863,15 +872,19 @@ pub async fn follow(c: Arc<Container>, want: Wanted, tx: mpsc::Sender<Bytes>) {
     let waits = want.follow && (want.live || c.running());
     let mut reader = c.log.reader(want.live);
     let mut fresh = [true; 3];
-    let mut show = |r: &log::Record| -> Option<Bytes> {
+    let mut show = |r: &log::Record, out: &mut Vec<u8>| {
         let n = (r.stream as usize).min(2);
         let starts_line = std::mem::replace(&mut fresh[n], r.data.ends_with(b"\n"));
         if !(if r.stream == 2 { want.stderr } else { want.stdout }) || want.since.is_some_and(|t| r.time < t) || want.until.is_some_and(|t| r.time > t) {
-            return None;
+            return;
         }
-        let mut data = if want.times && starts_line { format!("{} ", stamp(r.time)).into_bytes() } else { vec![] };
-        data.extend(&r.data);
-        Some(if tty { data.into() } else { frame(r.stream, &data) })
+        let time = if want.times && starts_line { stamp(r.time) + " " } else { String::new() };
+        if !tty {
+            out.extend([r.stream, 0, 0, 0]);
+            out.extend(((time.len() + r.data.len()) as u32).to_be_bytes());
+        }
+        out.extend_from_slice(time.as_bytes());
+        out.extend_from_slice(&r.data);
     };
     let mut first = true;
     loop {
@@ -891,9 +904,7 @@ pub async fn follow(c: Arc<Container>, want: Wanted, tx: mpsc::Sender<Bytes>) {
             first = false;
             // Joined, so a busy log is not sent line by line.
             let mut out = Vec::new();
-            for b in batch.iter().filter_map(&mut show) {
-                out.extend_from_slice(&b);
-            }
+            batch.iter().for_each(|r| show(r, &mut out));
             if !out.is_empty() && tx.send(out.into()).await.is_err() {
                 return;
             }

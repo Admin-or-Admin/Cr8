@@ -187,15 +187,13 @@ impl Container {
         self.meta.lock().unwrap().clone()
     }
     fn change(&self, f: impl FnOnce(&mut Meta)) {
-        let copy = {
-            let mut m = self.meta.lock().unwrap();
-            f(&mut m);
-            m.clone()
-        };
+        let mut m = self.meta.lock().unwrap();
+        f(&mut m);
+        // Saved under the lock: two changes at once would otherwise write the same file, or the older one last.
         if !self.gone.load(SeqCst)
-            && let Err(e) = save(&self.dir.join("container.json"), &copy)
+            && let Err(e) = save(&self.dir.join("container.json"), &*m)
         {
-            eprintln!("saving container {}: {e}", copy.name);
+            eprintln!("saving container {}: {e}", m.name);
         }
     }
     fn running(&self) -> bool {
@@ -235,8 +233,8 @@ pub struct Native {
     containers: Mutex<Vec<Arc<Container>>>,
     images: Mutex<Vec<Image>>,
     execs: Mutex<HashMap<String, Arc<Exec>>>,
-    past: Mutex<VecDeque<Value>>,
-    events: broadcast::Sender<Value>,
+    past: Mutex<VecDeque<Arc<Value>>>,
+    events: broadcast::Sender<Arc<Value>>,
     pulling: tokio::sync::Mutex<()>,
     /// Set while the engine shuts down, so nothing is restarted.
     closing: AtomicBool,
@@ -422,6 +420,7 @@ impl Native {
             e["from"] = e["Actor"]["Attributes"]["image"].clone();
         }
         let mut past = self.past.lock().unwrap();
+        let e = Arc::new(e);
         if past.len() >= 1024 {
             past.pop_front();
         }
@@ -430,11 +429,16 @@ impl Native {
     }
 
     fn container_event(&self, c: &Container, action: &str, extra: Value) {
-        let m = c.meta();
-        let mut a = m.config["Labels"].as_object().cloned().unwrap_or_default();
-        a.insert("image".into(), json!(m.image));
-        a.insert("name".into(), json!(m.name));
-        a.extend(extra.as_object().cloned().unwrap_or_default());
+        let mut a = {
+            let m = c.meta.lock().unwrap();
+            let mut a = m.config["Labels"].as_object().cloned().unwrap_or_default();
+            a.insert("image".into(), json!(m.image));
+            a.insert("name".into(), json!(m.name));
+            a
+        };
+        if let Value::Object(extra) = extra {
+            a.extend(extra);
+        }
         self.event("container", action, &c.id, a.into());
     }
 
@@ -1037,8 +1041,7 @@ impl Native {
             .map(|(n, p)| {
                 let c = c.clone();
                 tokio::spawn(read_all(p, move |b| {
-                    let c = c.clone();
-                    async move { c.log.write(n, &b).map_err(|e| eprintln!("writing a log: {e}")).is_ok() }
+                    std::future::ready(c.log.write(n, b).map_err(|e| eprintln!("writing a log: {e}")).is_ok())
                 }))
             })
             .collect();
@@ -1304,7 +1307,7 @@ impl Native {
             tokio::spawn(read_all(p, move |b| {
                 let mut t = text.lock().unwrap();
                 if t.len() < 4096 {
-                    t.extend_from_slice(&b);
+                    t.extend_from_slice(b);
                 }
                 std::future::ready(true)
             }));
@@ -1324,12 +1327,12 @@ impl Native {
 }
 
 /// Reads a pipe to its end. `take` returns false to stop early.
-async fn read_all<F: Future<Output = bool>>(mut pipe: impl AsyncRead + Unpin, mut take: impl FnMut(Bytes) -> F) {
+async fn read_all<F: Future<Output = bool>>(mut pipe: impl AsyncRead + Unpin, mut take: impl FnMut(&[u8]) -> F) {
+    let mut buf = vec![0; 32 << 10];
     loop {
-        let mut buf = Vec::with_capacity(32 << 10);
-        match pipe.read_buf(&mut buf).await {
+        match pipe.read(&mut buf).await {
             Ok(n) if n > 0 => {
-                if !take(buf.into()).await {
+                if !take(&buf[..n]).await {
                     return;
                 }
             }

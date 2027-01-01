@@ -208,15 +208,13 @@ impl Container {
         self.meta.lock().unwrap().clone()
     }
     fn change(&self, f: impl FnOnce(&mut Meta)) {
-        let copy = {
-            let mut m = self.meta.lock().unwrap();
-            f(&mut m);
-            m.clone()
-        };
+        let mut m = self.meta.lock().unwrap();
+        f(&mut m);
+        // Saved under the lock: two changes at once would otherwise write the same file, or the older one last.
         if !self.gone.load(SeqCst)
-            && let Err(e) = save(&self.dir.join("container.json"), &copy)
+            && let Err(e) = save(&self.dir.join("container.json"), &*m)
         {
-            eprintln!("saving container {}: {e}", copy.name);
+            eprintln!("saving container {}: {e}", m.name);
         }
     }
     fn running(&self) -> bool {
@@ -256,8 +254,8 @@ pub struct Native {
     containers: Mutex<Vec<Arc<Container>>>,
     images: Mutex<Vec<Image>>,
     execs: Mutex<HashMap<String, Arc<Exec>>>,
-    past: Mutex<VecDeque<Value>>,
-    events: broadcast::Sender<Value>,
+    past: Mutex<VecDeque<Arc<Value>>>,
+    events: broadcast::Sender<Arc<Value>>,
     /// Downloads share this. Whoever deletes layers, or makes some that nothing refers to yet, has it alone.
     pulling: tokio::sync::RwLock<()>,
     /// Layers that are being downloaded, so that two images with the same one do not both write it.
@@ -408,6 +406,7 @@ impl Native {
             e["id"] = json!(id);
             e["from"] = e["Actor"]["Attributes"]["image"].clone();
         }
+        let e = Arc::new(e);
         let mut past = self.past.lock().unwrap();
         if past.len() >= 1024 {
             past.pop_front();
@@ -417,11 +416,16 @@ impl Native {
     }
 
     fn container_event(&self, c: &Container, action: &str, extra: Value) {
-        let m = c.meta();
-        let mut a = m.config["Labels"].as_object().cloned().unwrap_or_default();
-        a.insert("image".into(), json!(m.image));
-        a.insert("name".into(), json!(m.name));
-        a.extend(extra.as_object().cloned().unwrap_or_default());
+        let mut a = {
+            let m = c.meta.lock().unwrap();
+            let mut a = m.config["Labels"].as_object().cloned().unwrap_or_default();
+            a.insert("image".into(), json!(m.image));
+            a.insert("name".into(), json!(m.name));
+            a
+        };
+        if let Value::Object(extra) = extra {
+            a.extend(extra);
+        }
         self.event("container", action, &c.id, a.into());
     }
 
@@ -482,7 +486,7 @@ impl Native {
             return self.pulled(name, &digest, i, true, &tell);
         }
         if let Some(list) = manifest["manifests"].as_array() {
-                let best = choose(list, arch)?;
+            let best = choose(list, arch)?;
             manifest = reg.manifest(&best)?.0;
         }
         let id = manifest["config"]["digest"].as_str().ok_or("this image has no configuration")?.to_owned();
@@ -492,9 +496,7 @@ impl Native {
         }
         let layers = manifest["layers"].as_array().ok_or("this image has no layers")?.clone();
         let diffs: Vec<String> = config["rootfs"]["diff_ids"].as_array().into_iter().flatten().filter_map(|d| d.as_str().map(str::to_owned)).collect();
-        // These become folder names, so nothing but a real checksum may pass.
-        let checksum = |d: &String| d.strip_prefix("sha256:").is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
-        if layers.is_empty() || layers.len() != diffs.len() || !diffs.iter().all(checksum) {
+        if layers.is_empty() || layers.len() != diffs.len() || !diffs.iter().all(|d| is_checksum(d)) {
             return Err("the image's list of layers is not consistent".into());
         }
         let chains = chain_ids(&diffs);
@@ -1060,8 +1062,7 @@ impl Native {
             .map(|(n, p)| {
                 let c = c.clone();
                 tokio::spawn(read_all(p, move |b| {
-                    let c = c.clone();
-                    async move { c.log.write(n, &b).map_err(|e| eprintln!("writing a log: {e}")).is_ok() }
+                    std::future::ready(c.log.write(n, b).map_err(|e| eprintln!("writing a log: {e}")).is_ok())
                 }))
             })
             .collect();
@@ -1304,7 +1305,7 @@ impl Native {
             tokio::spawn(read_all(p, move |b| {
                 let mut t = text.lock().unwrap();
                 if t.len() < 4096 {
-                    t.extend_from_slice(&b);
+                    t.extend_from_slice(b);
                 }
                 std::future::ready(true)
             }));
@@ -1324,12 +1325,12 @@ impl Native {
 }
 
 /// Reads a pipe to its end. `take` returns false to stop early.
-async fn read_all<F: Future<Output = bool>>(mut pipe: impl AsyncRead + Unpin, mut take: impl FnMut(Bytes) -> F) {
+async fn read_all<F: Future<Output = bool>>(mut pipe: impl AsyncRead + Unpin, mut take: impl FnMut(&[u8]) -> F) {
+    let mut buf = vec![0; 32 << 10];
     loop {
-        let mut buf = Vec::with_capacity(32 << 10);
-        match pipe.read_buf(&mut buf).await {
+        match pipe.read(&mut buf).await {
             Ok(n) if n > 0 => {
-                if !take(buf.into()).await {
+                if !take(&buf[..n]).await {
                     return;
                 }
             }
@@ -1364,6 +1365,11 @@ async fn forward_port(listener: tokio::net::TcpListener, to: net::Goal) {
 fn bar(done: u64, total: u64) -> String {
     let filled = (done.min(total) * 50).checked_div(total).unwrap_or(0) as usize;
     format!("[{}>{}] {:.1}MB/{:.1}MB", "=".repeat(filled), " ".repeat(50 - filled), done as f64 / 1e6, total as f64 / 1e6)
+}
+
+/// These become folder names, so nothing but a real checksum may pass.
+fn is_checksum(d: &str) -> bool {
+    d.strip_prefix("sha256:").is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// The names layer folders get: each one depends on everything below it, so equal layers are stored once.

@@ -142,7 +142,8 @@ impl Registry {
         let mut r = Registry { base: format!("{scheme}://{host}/v2/{}", image.repo), image: image.clone(), auth: String::new(), login, access: "pull", line: Line::default() };
         let mut passes = PASSES.lock().unwrap();
         passes.retain(|p| p.2 > Instant::now());
-        r.auth = passes.iter().find(|p| p.0 == r.pass()).map(|p| p.1.clone()).unwrap_or_default();
+        let pass = r.pass();
+        r.auth = passes.iter().find(|p| p.0 == pass).map(|p| p.1.clone()).unwrap_or_default();
         r
     }
 
@@ -185,7 +186,9 @@ impl Registry {
         let auth = format!("Bearer {token}");
         // A minute is what the rules promise at least. Half of it is left for whatever is being downloaded.
         let good = Duration::from_secs(v["expires_in"].as_u64().unwrap_or(60).min(3600) / 2);
-        PASSES.lock().unwrap().push((self.pass(), auth.clone(), Instant::now() + good));
+        let (pass, mut passes) = (self.pass(), PASSES.lock().unwrap());
+        passes.retain(|p| p.0 != pass); // the registry refused it before its time
+        passes.push((pass, auth.clone(), Instant::now() + good));
         Ok(auth)
     }
 
@@ -284,10 +287,9 @@ impl Registry {
 }
 
 pub fn hex(b: &[u8]) -> String {
-    b.iter().map(|b| format!("{b:02x}")).collect()
+    b.iter().flat_map(|b| [b >> 4, b & 15]).map(|d| char::from_digit(d as u32, 16).unwrap()).collect()
 }
 
-/// Both the normal and the URL-safe alphabet, with or without padding.
 #[cfg(test)]
 mod tests {
     use super::*;
