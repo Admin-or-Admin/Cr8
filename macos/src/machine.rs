@@ -714,7 +714,7 @@ fn copy_sparse(from: &Path, to: &Path) -> Res<()> {
     let size = a.metadata()?.len();
     b.set_len(size)?;
     let each = |f: &mut dyn FnMut(&[u8], u64) -> Res<()>| -> Res<()> {
-        let (mut at, mut buf) = (0i64, vec![0; 4 << 20]);
+        let (mut at, mut buf) = (0i64, vec![0; 256 << 10]);
         loop {
             // SAFETY: plain calls on a descriptor we own.
             let start = unsafe { libc::lseek(a.as_raw_fd(), at, libc::SEEK_DATA) };
@@ -737,7 +737,7 @@ fn copy_sparse(from: &Path, to: &Path) -> Res<()> {
     };
     each(&mut |data, at| Ok(b.write_all_at(data, at)?))?;
     b.sync_all()?;
-    let mut copy = vec![0; 4 << 20];
+    let mut copy = vec![0; 256 << 10];
     each(&mut |data, at| {
         b.read_exact_at(&mut copy[..data.len()], at)?;
         if copy[..data.len()] == *data { Ok(()) } else { Err("the copy is not the same as the original".into()) }

@@ -116,7 +116,11 @@ pub async fn json_body(res: Response<Incoming>) -> Res<Value> {
 
 /// Percent-encodes one URL component.
 pub fn enc(s: &str) -> String {
-    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { out.push(b as char) } else { out += &format!("%{b:02X}") }
+    }
+    out
 }
 
 /// Reads one value from a query string.

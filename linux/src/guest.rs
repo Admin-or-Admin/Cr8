@@ -214,8 +214,9 @@ async fn connect(engine: &Arc<Engine>, mut io: Line) -> Res<()> {
     udp.connect(("127.0.0.1", port)).await?;
     let (mut from, mut to) = tokio::io::split(io);
     let inward = async {
+        let mut data = vec![];
         loop {
-            let mut data = vec![0; from.read_u16().await? as usize];
+            data.resize(from.read_u16().await? as usize, 0);
             from.read_exact(&mut data).await?;
             let _ = udp.send(&data).await;
         }

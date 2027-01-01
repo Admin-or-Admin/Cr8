@@ -13,7 +13,7 @@ const LIMIT: u64 = 10 << 20;
 
 pub struct Log {
     path: PathBuf,
-    /// The open file, its size, and how often it was replaced.
+    /// The open file and its size.
     file: Mutex<Option<(File, u64)>>,
     pub changed: watch::Sender<u64>,
 }
@@ -57,8 +57,7 @@ impl Log {
         let (f, size) = slot.as_mut().unwrap();
         f.write_all(&out)?;
         *size += out.len() as u64;
-        drop(slot);
-        // The upper half counts replaced files, the lower half writes.
+        // The upper half counts replaced files, the lower half writes. Still under the lock, or a new reader opens the new file and takes it for the old one.
         self.changed.send_modify(|v| *v = ((*v >> 32) + replaced) << 32 | (*v + 1) & 0xffff_ffff);
         Ok(())
     }
@@ -79,7 +78,6 @@ impl Log {
                 _ => {}
             }
         }
-        drop(slot);
         self.changed.send_modify(|v| *v = ((*v >> 32) + 1) << 32);
         Ok(())
     }
@@ -108,16 +106,17 @@ pub struct Reader<'a> {
 }
 
 impl Reader<'_> {
+    /// Takes more from the oldest file, if it has any.
+    fn read(&mut self) -> bool {
+        let had = self.pending.len();
+        let _ = self.files.first_mut().map(|f| f.take(256 << 10).read_to_end(&mut self.pending));
+        self.pending.len() > had
+    }
+
     /// Everything written since the last call, up to about 1 MB at a time.
     pub fn next(&mut self) -> Vec<Record> {
-        let mut buf = vec![0; 256 << 10];
         while self.pending.len() < 1 << 20 {
-            let n = match self.files.first_mut() {
-                Some(f) => f.read(&mut buf).unwrap_or(0),
-                None => 0,
-            };
-            if n > 0 {
-                self.pending.extend(&buf[..n]);
+            if self.read() {
                 continue;
             }
             if self.files.len() > 1 {
@@ -127,10 +126,7 @@ impl Reader<'_> {
             // The end of the newest file we know. Move on only if it was replaced since; what it still got is read above.
             let version = *self.log.changed.borrow() >> 32;
             if self.files.is_empty() || version != self.version {
-                if let Some(f) = self.files.first_mut()
-                    && let Ok(n @ 1..) = f.read(&mut buf)
-                {
-                    self.pending.extend(&buf[..n]);
+                if self.read() {
                     continue;
                 }
                 match File::open(&self.log.path) {

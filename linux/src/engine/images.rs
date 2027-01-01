@@ -9,17 +9,62 @@ use super::{
 use crate::http::{Body, empty, query, reply};
 use http_body_util::BodyExt;
 use hyper::{Method, Request, Response, body::Incoming};
-use std::{fs::File, io::Write, os::unix::fs::MetadataExt};
+use std::{fs::File, io::{BufWriter, Write}, os::unix::fs::MetadataExt};
 
-/// Sends what is written to it to a client. Fails once the client is gone.
-struct Sink(mpsc::Sender<Bytes>);
-impl Write for Sink {
+const PIECE: usize = 64 << 10;
+
+/// Sends what is written to it to a client, from a thread that may wait. Fails once the client is gone.
+/// Without `finish` the client sees that what it got is not whole.
+pub(super) struct Out {
+    have: Vec<u8>,
+    to: Option<http_body_util::channel::Sender<Bytes, crate::Error>>,
+    runtime: tokio::runtime::Handle,
+}
+impl Out {
+    pub(super) fn new() -> (Out, Body) {
+        let (tx, body) = http_body_util::channel::Channel::new(8);
+        (Out { have: Vec::with_capacity(PIECE), to: Some(tx), runtime: tokio::runtime::Handle::current() }, body.boxed_unsync())
+    }
+    pub(super) fn finish(mut self) -> std::io::Result<()> {
+        self.flush()?;
+        self.to = None;
+        Ok(())
+    }
+}
+impl Write for Out {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.blocking_send(Bytes::copy_from_slice(b)).map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+        if self.have.len() + b.len() > PIECE {
+            self.flush()?;
+        }
+        self.have.extend_from_slice(b);
         Ok(b.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(to) = self.to.as_mut().filter(|_| !self.have.is_empty()) {
+            let piece = std::mem::replace(&mut self.have, Vec::with_capacity(PIECE));
+            self.runtime.block_on(to.send_data(piece.into())).map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+        }
         Ok(())
+    }
+}
+impl Drop for Out {
+    fn drop(&mut self) {
+        if let Some(to) = self.to.take() {
+            to.abort("the archive is not complete".into());
+        }
+    }
+}
+
+/// Writes and calculates the checksum in one go.
+struct Both<W>(W, Sha256);
+impl<W: Write> Write for Both<W> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.write_all(b)?;
+        self.1.update(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
     }
 }
 
@@ -75,14 +120,27 @@ impl Native {
     /// Writes an upload to disk first, because unpacking is slow work for another thread.
     pub(super) async fn spool(&self, req: Request<Incoming>) -> Res<Scratch> {
         let path = self.passing()?;
-        let mut file = tokio::fs::File::create(&path.0).await?;
-        let mut body = req.into_body();
-        while let Some(frame) = body.frame().await {
-            if let Ok(data) = frame?.into_data() {
-                file.write_all(&data).await?;
+        let (mut file, mut body) = (File::create(&path.0)?, req.into_body());
+        let (tx, mut rx) = mpsc::channel::<Bytes>(16);
+        let written = blocking(move || {
+            while let Some(data) = rx.blocking_recv() {
+                file.write_all(&data)?;
             }
-        }
-        file.flush().await?;
+            Ok(())
+        });
+        let arrived = async move {
+            while let Some(frame) = body.frame().await {
+                if let Ok(data) = frame?.into_data()
+                    && tx.send(data).await.is_err()
+                {
+                    break; // the writer says why
+                }
+            }
+            Res::Ok(())
+        };
+        let (written, arrived) = tokio::join!(written, arrived);
+        written?;
+        arrived?;
         Ok(path)
     }
 
@@ -93,7 +151,7 @@ impl Native {
             return blocking(move || f(Root::Process(s.main()?))).await;
         }
         let busy = c.busy.clone().lock_owned().await;
-        let (disk, parents) = (c.disk(), self.layer_dirs(&c.meta().layers));
+        let (disk, parents) = (c.disk(), self.layer_dirs(&c.meta.lock().unwrap().layers));
         blocking(move || {
             let _busy = busy; // so that it cannot start or go away meanwhile
             let root = layer::mount(&disk, &parents, false)?;
@@ -138,12 +196,15 @@ impl Native {
 
     /// Streams a file or folder of a container as an archive. The whole disk is `/`.
     pub(super) fn send_files(self: &Arc<Self>, c: Arc<Container>, path: PathBuf) -> Body {
-        let (tx, body) = feed();
+        let (mut out, body) = Out::new();
         let n = self.clone();
         tokio::spawn(async move {
             // "/etc/." asks for the contents without the folder's name; Rust drops that dot, so look at the text.
             let name = if path.as_os_str().to_string_lossy().ends_with("/.") { PathBuf::new() } else { path.file_name().map(PathBuf::from).unwrap_or_default() };
-            let sent = n.in_container(&c, move |root| inside(root, || layer::pack(Sink(tx), &[(path, name)], &How::default())));
+            let sent = n.in_container(&c, move |root| {
+                inside(root, || layer::pack(&mut out, &[(path, name)], &How::default()))?;
+                Ok(out.finish()?)
+            });
             if let Err(e) = sent.await {
                 eprintln!("copying from a container: {e}");
             }
@@ -158,13 +219,23 @@ impl Native {
             None => diff.trim_start_matches("sha256:").to_owned(),
             Some(b) => hex(&Sha256::digest(format!("sha256:{b} {diff}"))),
         };
-        let (to, note) = (self.layer_dir(&chain), self.root.join("layers").join(format!("{chain}.json")));
+        self.keep_layer(dir, &chain)?;
+        Ok((chain, diff))
+    }
+
+    fn layer_note(&self, chain: &str) -> PathBuf {
+        self.root.join("layers").join(format!("{chain}.json"))
+    }
+
+    /// Makes a folder the layer with this name, unless there is one.
+    fn keep_layer(&self, dir: &Path, chain: &str) -> Res<()> {
+        let (to, note) = (self.layer_dir(chain), self.layer_note(chain));
         if !note.exists() {
             layer::remove_tree(&to)?;
             std::fs::rename(dir, &to)?;
             save(&note, &json!({ "size": api::folder_size(&to) }))?;
         }
-        Ok((chain, diff))
+        Ok(())
     }
 
     /// Stores an image under these names and returns its id.
@@ -250,8 +321,10 @@ impl Native {
         let n = self.clone();
         let (chain, diff) = blocking(move || {
             let dir = n.scratch()?;
-            layer::unpack_layer(File::open(&upload.0)?, None, &dir.0, |_| true)?;
-            n.commit_layer(&dir.0, None)
+            let (_, diff) = layer::unpack_layer(File::open(&upload.0)?, None, &dir.0, |_| true)?;
+            let chain = diff.trim_start_matches("sha256:").to_owned();
+            n.keep_layer(&dir.0, &chain)?;
+            Ok((chain, diff))
         })
         .await
         .map_err(bad)?;
@@ -272,9 +345,9 @@ impl Native {
                 None => wanted.push((i, tag)),
             }
         }
-        let (tx, body) = feed();
+        let (mut out, body) = Out::new();
         let n = self.clone();
-        tokio::spawn(blocking(move || {
+        let sent = blocking(move || {
             let dir = n.scratch()?;
             std::fs::create_dir(&dir.0)?;
             let (mut list, mut done) = (vec![], HashMap::<String, String>::new());
@@ -283,7 +356,7 @@ impl Native {
                 for l in &image.layers {
                     let file = format!("{l}.tar");
                     if !done.contains_key(l) {
-                        done.insert(l.clone(), n.write_layer(l, File::create(dir.0.join(&file))?)?);
+                        done.insert(l.clone(), n.write_layer(l, BufWriter::with_capacity(PIECE, File::create(dir.0.join(&file))?))?);
                     }
                     diffs.push(done[l].clone());
                     files.push(file);
@@ -295,26 +368,21 @@ impl Native {
                 list.push(json!({ "Config": name, "RepoTags": tags, "Layers": files }));
             }
             std::fs::write(dir.0.join("manifest.json"), serde_json::to_vec(&list)?)?;
-            layer::pack(Sink(tx), &[(dir.0.clone(), PathBuf::new())], &How::default())
-        }));
+            layer::pack(&mut out, &[(dir.0.clone(), PathBuf::new())], &How::default())?;
+            Ok(out.finish()?)
+        });
+        tokio::spawn(async move {
+            if let Err(e) = sent.await {
+                eprintln!("saving images: {e}");
+            }
+        });
         Ok(streaming("application/x-tar", body))
     }
 
     /// Writes a layer as an archive and returns its checksum. It can differ from the one it was downloaded with,
     /// because the order of files in an archive is not kept; the files themselves are the same.
-    fn write_layer(&self, name: &str, mut out: impl Write) -> Res<String> {
-        struct Both<'a, W>(&'a mut W, Sha256);
-        impl<W: Write> Write for Both<'_, W> {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                self.0.write_all(b)?;
-                self.1.update(b);
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                self.0.flush()
-            }
-        }
-        let mut both = Both(&mut out, Sha256::new());
+    fn write_layer(&self, name: &str, out: impl Write) -> Res<String> {
+        let mut both = Both(out, Sha256::new());
         layer::pack(&mut both, &[(self.layer_dir(name), PathBuf::new())], &How { layer: true, ..Default::default() })?;
         Ok(format!("sha256:{}", hex(&both.1.finalize())))
     }
@@ -334,25 +402,16 @@ impl Native {
             for i in list {
                 let config: Value = serde_json::from_reader(open(i["Config"].as_str().unwrap_or(""))?)?;
                 let (files, diffs) = (strings(&i["Layers"]), strings(&config["rootfs"]["diff_ids"]));
-                if config["os"] != OS || !runs(config["architecture"].as_str().unwrap_or("")) || files.len() != diffs.len() {
+                if config["os"] != OS || !runs(config["architecture"].as_str().unwrap_or("")) || files.len() != diffs.len() || !diffs.iter().all(|d| is_checksum(d)) {
                     return Err(format!("this image is not made for {OS} on {ARCH}, or it is damaged").into());
                 }
-                let mut chains: Vec<String> = vec![];
-                for (file, diff) in files.iter().zip(&diffs) {
-                    let to = n.scratch()?;
-                    layer::import(open(file)?, None, &to.0, &[], diff, |_| true)?;
-                    let below = chains.last().cloned();
-                    let (chain, own) = n.commit_layer(&to.0, below.as_ref())?;
-                    if own != *diff {
-                        // Keep the name everyone else has for this layer, so a later download finds it.
-                        let right = chain_ids(&diffs[..=chains.len()]).pop().unwrap();
-                        if right != chain {
-                            n.rename_layer(&chain, &right)?;
-                        }
-                        chains.push(right);
-                        continue;
+                let chains = chain_ids(&diffs);
+                for ((file, diff), chain) in files.iter().zip(&diffs).zip(&chains) {
+                    if !n.layer_note(chain).exists() {
+                        let to = n.scratch()?;
+                        layer::import(open(file)?, None, &to.0, &[], diff, |_| true)?;
+                        n.keep_layer(&to.0, chain)?;
                     }
-                    chains.push(chain);
                 }
                 let tags = strings(&i["RepoTags"]).iter().map(|t| Ok(Ref::parse(t)?.full())).collect::<Res<Vec<_>>>()?;
                 let id = n.add_image(config, chains, &tags)?;
@@ -363,21 +422,6 @@ impl Native {
         .await
         .map_err(bad)?;
         Ok(reply(&json!({ "stream": names.iter().map(|n| format!("{n}\n")).collect::<String>() })))
-    }
-
-    fn rename_layer(&self, from: &str, to: &str) -> Res<()> {
-        let dir = self.root.join("layers");
-        if self.layers_in_use().contains(from) {
-            return Err("this layer is already used under another name; remove the image that uses it first".into());
-        }
-        let (old, new) = (dir.join(format!("{from}.json")), dir.join(format!("{to}.json")));
-        if new.exists() {
-            std::fs::remove_file(old)?;
-            return layer::remove_tree(&dir.join(from));
-        }
-        layer::remove_tree(&dir.join(to))?;
-        std::fs::rename(dir.join(from), dir.join(to))?;
-        Ok(std::fs::rename(old, new)?)
     }
 
     pub(super) fn push(self: &Arc<Self>, name: &str, tag: &str, login: String) -> Api<Response<Body>> {
@@ -406,18 +450,21 @@ impl Native {
                 return Err("cancelled".into());
             }
             let file = self.passing()?;
-            let mut zip = flate2::write::GzEncoder::new(File::create(&file.0)?, flate2::Compression::fast());
+            let mut zip = flate2::write::GzEncoder::new(Both(File::create(&file.0)?, Sha256::new()), flate2::Compression::fast());
             diffs.push(self.write_layer(l, &mut zip)?);
-            zip.finish()?;
+            let Both(zipped, hash) = zip.finish()?;
+            let (digest, size) = (format!("sha256:{}", hex(&hash.finalize())), zipped.metadata()?.len());
             tell(json!({ "status": "Pushing", "progressDetail": {}, "id": label }));
-            let (digest, size, new) = reg.upload(&file.0)?;
+            let new = reg.upload(&file.0, &digest)?;
             tell(json!({ "status": if new { "Pushed" } else { "Layer already exists" }, "progressDetail": {}, "id": label }));
             layers.push(json!({ "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": digest, "size": size }));
         }
         config["rootfs"]["diff_ids"] = json!(diffs);
         let file = self.passing()?;
-        std::fs::write(&file.0, serde_json::to_vec(&config)?)?;
-        let (digest, size, _) = reg.upload(&file.0)?;
+        let raw = serde_json::to_vec(&config)?;
+        let (digest, size) = (format!("sha256:{}", hex(&Sha256::digest(&raw))), raw.len());
+        std::fs::write(&file.0, raw)?;
+        reg.upload(&file.0, &digest)?;
         let manifest = json!({ "schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json", "config": { "mediaType": "application/vnd.oci.image.config.v1+json", "digest": digest, "size": size }, "layers": layers });
         let raw = serde_json::to_vec(&manifest)?;
         std::fs::write(&file.0, &raw)?;
@@ -426,5 +473,23 @@ impl Native {
         tell(json!({ "status": format!("{}: digest: {digest} size: {}", name.tag, raw.len()) }));
         tell(json!({ "progressDetail": {}, "aux": { "Tag": name.tag, "Digest": digest, "Size": raw.len() } }));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_client_sees_that_an_archive_is_cut() {
+        for whole in [true, false] {
+            let (mut out, body) = Out::new();
+            let sent = blocking(move || {
+                out.write_all(&vec![7; PIECE + 1])?;
+                if whole { Ok(out.finish()?) } else { Err("the disk broke".into()) }
+            });
+            let (_, got) = tokio::join!(sent, body.collect());
+            assert_eq!(got.ok().map(|b| b.to_bytes().len()), whole.then_some(PIECE + 1));
+        }
     }
 }

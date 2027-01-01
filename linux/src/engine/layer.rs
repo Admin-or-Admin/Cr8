@@ -232,23 +232,25 @@ pub(super) fn set_xattr(path: &Path, name: &std::ffi::CStr, value: &[u8]) -> io:
 
 pub(super) fn xattrs(path: &Path) -> io::Result<Vec<(String, Vec<u8>)>> {
     let p = text(path)?;
-    let mut names = vec![0u8; 65536];
-    // SAFETY: the buffer is as long as we say.
-    let n = match ok(unsafe { libc::llistxattr(p.as_ptr(), names.as_mut_ptr().cast(), names.len()) } as i64) {
+    // SAFETY: a length of zero only asks for the size. Most files have none, which costs no buffer then.
+    match ok(unsafe { libc::llistxattr(p.as_ptr(), std::ptr::null_mut(), 0) } as i64) {
+        Ok(0) => return Ok(vec![]),
         Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => return Ok(vec![]),
-        n => n? as usize,
+        n => n?,
     };
+    let (mut names, mut value) = (vec![0u8; 65536], vec![0u8; 65536]);
+    // SAFETY: the buffer is as long as we say.
+    let n = ok(unsafe { libc::llistxattr(p.as_ptr(), names.as_mut_ptr().cast(), names.len()) } as i64)? as usize;
     let mut out = vec![];
     for name in names[..n].split(|b| *b == 0).filter(|n| !n.is_empty()) {
         let Ok(name) = std::str::from_utf8(name) else { continue };
         if name.starts_with("trusted.") || name.starts_with("user.overlay.") || name == "security.selinux" {
             continue;
         }
-        let (c, mut value) = (text(name)?, vec![0u8; 65536]);
+        let c = text(name)?;
         // SAFETY: as above.
         let n = ok(unsafe { libc::lgetxattr(p.as_ptr(), c.as_ptr(), value.as_mut_ptr().cast(), value.len()) } as i64)?;
-        value.truncate(n as usize);
-        out.push((name.to_owned(), value));
+        out.push((name.to_owned(), value[..n as usize].to_vec()));
     }
     out.sort();
     Ok(out)
@@ -363,9 +365,9 @@ fn make_folders(path: &Path, owner: Option<(u32, u32)>) -> Res<()> {
     Ok(())
 }
 
-/// Writes files and folders, each under the given name, as an archive.
+/// Writes files and folders, each under the given name, as an archive. In small pieces, so `out` should collect them where each costs something.
 pub fn pack(out: impl Write, items: &[(PathBuf, PathBuf)], how: &How) -> Res<()> {
-    let mut b = tar::Builder::new(BufWriter::with_capacity(1 << 16, out));
+    let mut b = tar::Builder::new(out);
     let mut links = HashMap::new();
     for (path, name) in items {
         pack_one(&mut b, path, name, how, &mut links)?;
@@ -496,7 +498,7 @@ pub fn changes(disk: &Path, parents: &[PathBuf]) -> Res<Vec<(u8, PathBuf)>> {
 pub fn transfer(from: Root, items: &[(PathBuf, PathBuf)], to: Root, folder: &Path, how: &How) -> Res<()> {
     let (r, w) = io::pipe()?;
     std::thread::scope(|s| {
-        let reading = s.spawn(move || inside(from, move || pack(w, items, how)));
+        let reading = s.spawn(move || inside(from, move || pack(BufWriter::with_capacity(1 << 16, w), items, how)));
         let written = inside(to, move || extract(BufReader::with_capacity(1 << 16, r), folder, how));
         // The first problem on the reading side is usually the cause of any on the other.
         reading.join().map_err(|_| "copying ended unexpectedly")??;

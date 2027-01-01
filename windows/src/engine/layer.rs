@@ -270,8 +270,9 @@ fn unpack(mut blob: File, dest: &Path, work: &Path, parents: &[PathBuf], diff_id
     blob.rewind()?;
     let total = blob.metadata()?.len();
     let position = blob.try_clone()?;
-    let plain: Box<dyn Read> = if magic == [0x1f, 0x8b] { Box::new(MultiGzDecoder::new(BufReader::with_capacity(1 << 20, blob))) } else { Box::new(blob) };
-    let mut archive = tar::Archive::new(BufReader::with_capacity(1 << 20, Counted(plain, Sha256::new())));
+    let plain: Box<dyn Read> = if magic == [0x1f, 0x8b] { Box::new(MultiGzDecoder::new(BufReader::with_capacity(128 << 10, blob))) } else { Box::new(blob) };
+    // Small enough to stay in the processor's cache, where the next step finds the data again.
+    let mut archive = tar::Archive::new(BufReader::with_capacity(128 << 10, Counted(plain, Sha256::new())));
 
     let mut size = 0;
     let mut dirs: Vec<(String, FILE_BASIC_INFO)> = Vec::new();
@@ -351,7 +352,7 @@ fn unpack(mut blob: File, dest: &Path, work: &Path, parents: &[PathBuf], diff_id
             let how = if is_dir && !name.contains('\\') { FILE_OPEN_IF } else { FILE_CREATE };
             let file = root.file(&name, everything, how, if is_dir { FILE_DIRECTORY_FILE } else { 0 }).map_err(failed)?;
             set_info(&file, &info).map_err(failed)?;
-            Box::new(BufWriter::with_capacity(256 << 10, Restore { file, security: 1, context: null_mut() }))
+            Box::new(BufWriter::with_capacity(64 << 10, Restore { file, security: 1, context: null_mut() }))
         } else {
             if is_dir && symlink {
                 // Windows wants the folder to appear only after its description is complete.
@@ -363,9 +364,9 @@ fn unpack(mut blob: File, dest: &Path, work: &Path, parents: &[PathBuf], diff_id
             set_info(&file, &FILE_BASIC_INFO { FileAttributes: 0, ..info }).map_err(failed)?;
             added.insert(name.clone());
             if below(&name, "Hives") && !is_dir {
-                Box::new(BufWriter::with_capacity(256 << 10, Restore { file, security: 0, context: null_mut() }))
+                Box::new(BufWriter::with_capacity(64 << 10, Restore { file, security: 0, context: null_mut() }))
             } else {
-                let mut w = BufWriter::with_capacity(256 << 10, file);
+                let mut w = BufWriter::with_capacity(64 << 10, file);
                 w.write_all(&attributes.to_le_bytes())?;
                 Box::new(w)
             }

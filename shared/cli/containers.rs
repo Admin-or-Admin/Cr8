@@ -647,27 +647,29 @@ pub async fn raw(path: &str, body: Value) -> Res<Raw> {
 /// Takes the engine's output apart: which stream each piece belongs to.
 #[derive(Default)]
 pub struct Streams {
+    /// A header that has not arrived completely.
     have: Vec<u8>,
     stream: u8,
     left: usize,
 }
 
 impl Streams {
-    pub fn add(&mut self, data: &[u8], mut each: impl FnMut(u8, &[u8])) {
-        self.have.extend_from_slice(data);
-        let mut at = 0;
-        while at < self.have.len() {
+    pub fn add(&mut self, mut data: &[u8], mut each: impl FnMut(u8, &[u8])) {
+        while !data.is_empty() {
             if self.left == 0 {
-                let Some(head) = self.have[at..].first_chunk::<8>() else { break };
-                (self.stream, self.left) = (head[0], u32::from_be_bytes([head[4], head[5], head[6], head[7]]) as usize);
-                at += 8;
+                let (head, rest) = data.split_at(data.len().min(8 - self.have.len()));
+                self.have.extend_from_slice(head);
+                data = rest;
+                if let [stream, _, _, _, a, b, c, d] = self.have[..] {
+                    (self.stream, self.left) = (stream, u32::from_be_bytes([a, b, c, d]) as usize);
+                    self.have.clear();
+                }
                 continue;
             }
-            let n = self.left.min(self.have.len() - at);
-            each(self.stream, &self.have[at..at + n]);
-            (self.left, at) = (self.left - n, at + n);
+            let (now, rest) = data.split_at(self.left.min(data.len()));
+            each(self.stream, now);
+            (self.left, data) = (self.left - now.len(), rest);
         }
-        self.have.drain(..at);
     }
 }
 

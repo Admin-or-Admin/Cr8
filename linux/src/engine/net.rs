@@ -543,9 +543,10 @@ impl Native {
         if let Some(found) = self.addresses(c, &name) {
             return Some(answer(&question[..end], if kind == 1 { &found } else { &[] }));
         }
-        let m = c.meta();
-        let own = strings(&m.host["Dns"]).iter().filter_map(|s| s.parse().ok()).collect();
-        let nets: Vec<Net> = m.nets.keys().filter_map(|n| self.nets.find(n).ok()).collect();
+        let (own, nets): (_, Vec<Net>) = {
+            let m = c.meta.lock().unwrap();
+            (strings(&m.host["Dns"]).iter().filter_map(|s| s.parse().ok()).collect(), m.nets.keys().filter_map(|n| self.nets.find(n).ok()).collect())
+        };
         for s in servers(&nets, own, || resolvers().0) {
             if let Ok(Some(a)) = tokio::time::timeout(Duration::from_secs(4), ask_both(SocketAddr::new(s, 53), &question, stream)).await {
                 // More than fits into a packet for sure: "ask again over TCP".
@@ -565,10 +566,10 @@ impl Native {
 
     /// Containers with this name on a network they share with `c`. The default network has no names, as with Docker.
     fn addresses(&self, c: &Container, name: &str) -> Option<Vec<Ipv4Addr>> {
-        let mine: HashSet<String> = c.meta().nets.keys().filter(|n| *n != DEFAULT).cloned().collect();
+        let mine: HashSet<String> = c.meta.lock().unwrap().nets.keys().filter(|n| *n != DEFAULT).cloned().collect();
         let mut out = vec![];
         for o in self.list().iter().filter(|o| o.running()) {
-            let m = o.meta();
+            let m = o.meta.lock().unwrap();
             for (net, end) in m.nets.iter().filter(|(n, _)| mine.contains(*n)) {
                 let plain = name.strip_suffix(&format!(".{}", net.to_lowercase())).unwrap_or(name);
                 let is = |n: &str| n.eq_ignore_ascii_case(plain);
@@ -610,7 +611,7 @@ impl Native {
     }
 
     pub(super) fn network_users(&self, name: &str) -> Vec<(String, Meta)> {
-        self.list().iter().map(|c| (c.id.clone(), c.meta())).filter(|(_, m)| m.nets.contains_key(name)).collect()
+        self.list().iter().filter(|c| c.meta.lock().unwrap().nets.contains_key(name)).map(|c| (c.id.clone(), c.meta())).collect()
     }
 
     pub(super) fn network_list(&self) -> Vec<Value> {

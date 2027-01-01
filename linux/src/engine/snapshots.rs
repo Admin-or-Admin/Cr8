@@ -162,18 +162,15 @@ impl Native {
     /// A snapshot as a .tar.gz.
     pub(super) fn pack_snapshot(&self, volume: &str, id: &str) -> Api<crate::http::Body> {
         let files = self.snapshot(volume, id)?.0.join("_data");
-        let (tx, body) = http_body_util::channel::Channel::<Bytes, crate::Error>::new(8);
-        let mut out = Out(tx, tokio::runtime::Handle::current());
+        let (out, body) = images::Out::new();
         spawn_blocking(move || {
-            let mut zip = flate2::write::GzEncoder::new(&mut out, flate2::Compression::fast());
-            let done = layer::pack(&mut zip, &[(files, PathBuf::from("."))], &layer::How::default()).and_then(|()| Ok(zip.try_finish()?));
-            drop(zip);
-            // Whoever reads it must see that it is not whole.
+            let mut zip = flate2::write::GzEncoder::new(out, flate2::Compression::fast());
+            let done = layer::pack(&mut zip, &[(files, PathBuf::from("."))], &layer::How::default()).and_then(|()| Ok(zip.finish()?.finish()?));
             if let Err(e) = done {
-                out.0.abort(e);
+                eprintln!("packing a snapshot: {e}");
             }
         });
-        Ok(http_body_util::BodyExt::boxed_unsync(body))
+        Ok(body)
     }
 
     /// The other way: such an archive becomes a snapshot, which can then be gone back to. The volume need not exist.
@@ -224,18 +221,6 @@ impl Native {
             save(&new.join("snapshot.json"), &s)?;
         }
         let _ = std::fs::remove_dir(self.snapshots_of(volume));
-        Ok(())
-    }
-}
-
-/// Sends what is written to it, from a thread that may wait.
-struct Out(http_body_util::channel::Sender<Bytes, crate::Error>, tokio::runtime::Handle);
-impl Write for Out {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.1.block_on(self.0.send_data(Bytes::copy_from_slice(b))).map_err(|_| std::io::ErrorKind::BrokenPipe)?;
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
 }
@@ -379,7 +364,7 @@ fn looks_same(a: &Path, m: &Metadata, b: &Path, o: &Metadata) -> Res<bool> {
 /// Compared for real: a program that writes through memory can change a file without a new time on it.
 fn same_content(a: &Path, b: &Path) -> Res<bool> {
     let (mut a, mut b) = (File::open(a)?, File::open(b)?);
-    let (mut x, mut y) = (vec![0u8; 256 << 10], vec![0u8; 256 << 10]);
+    let (mut x, mut y) = (vec![0u8; 64 << 10], vec![0u8; 64 << 10]);
     loop {
         let n = a.read(&mut x)?;
         if n == 0 {
