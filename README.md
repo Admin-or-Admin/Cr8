@@ -718,13 +718,7 @@ Both ran the same Windows images.
 Starting takes the same time, because nearly all of it is Windows itself. About 5 seconds are Windows preparing the disk of a
 new container; for one that already exists, that step takes 0.75 seconds. With 10 at once, Docker was a little faster.
 
-**Docker Desktop** normally runs Linux images on Windows, in a virtual machine. That is different work, so this does not compare speed:
-its Linux `hello-world` took 4.5 s, faster than any Windows container here. The difference is in what stays in memory:
-
-| | Cr8 | Docker Desktop | Difference |
-|---|---:|---:|---|
-| Memory when idle | **1.1 MB** | 268 MB | about 240 times less |
-| Memory after a few runs | **2.4 MB** | 2,067 MB | about 860 times less |
+Measured separately, the service used 1.1 MB when idle and 2.4 MB after a few runs.
 
 ### Other things we measured
 
@@ -805,3 +799,5 @@ If you publish your own version, give it another name and logo.
 The window uses Qt under the LGPL 3; its license is in [window/qt-license](window/qt-license).
 The icons of the three systems come from [Devicon](https://github.com/devicons/devicon) under the [MIT License](docs/icons/LICENSE); the logos belong to their owners.
 Cr8 is not made by or connected to Docker, Inc., Apple, Microsoft or the Linux Foundation.
+Docker and the Docker logo are trademarks or registered trademarks of Docker, Inc. in the United States and/or other countries.
+Docker, Inc. and other parties may also have trademark rights in other terms used herein.

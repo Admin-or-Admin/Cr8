@@ -493,9 +493,7 @@ A PC with Windows 11 Pro (build 26300) and Docker 29.10.2. Both ran the same Win
 Starting takes the same time, because nearly all of it is Windows itself. About 5 seconds are Windows preparing the disk of a
 new container; for one that already exists, that step takes 0.75 seconds. With 10 at once, Docker was a little faster.
 
-Docker Desktop normally runs Linux images on Windows, in a virtual machine. That is different work, so these are not a
-comparison of speed: its Linux `hello-world` took 4.5 s, faster than any Windows container here. The difference is in what
-stays in memory: 268 MB when idle and 2,067 MB after a few runs, against 1.1 MB and 2.4 MB in the same test.
+Measured separately, the service used 1.1 MB when idle and 2.4 MB after a few runs.
 
 ### macOS against Docker in Colima
 
