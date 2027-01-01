@@ -23,6 +23,8 @@ use tokio::{
 };
 
 const CHAIN: &str = "CR8";
+/// What containers want from this computer itself, and not from someone behind it.
+const TO_US: &str = "CR8-IN";
 /// One bit that nobody else is known to use, and a routing table of our own.
 const MARK: &str = "0x2000000/0x2000000";
 const TABLE: &str = "2375";
@@ -135,8 +137,8 @@ impl Nets {
         while tool("ip", &["rule", "del", "fwmark", MARK, "lookup", TABLE], "", None).is_ok() {}
         let _ = tool("ip", &["route", "flush", "table", TABLE], "", None);
         self.real.store(false, Relaxed);
-        for (table, hook) in [("filter", "FORWARD"), ("nat", "POSTROUTING"), ("mangle", "PREROUTING")] {
-            for args in [&["-D", hook, "-j", CHAIN][..], &["-F", CHAIN], &["-X", CHAIN]] {
+        for (table, hook, chain) in [("filter", "FORWARD", CHAIN), ("filter", "INPUT", TO_US), ("nat", "POSTROUTING", CHAIN), ("mangle", "PREROUTING", CHAIN)] {
+            for args in [&["-D", hook, "-j", chain][..], &["-F", chain], &["-X", chain]] {
                 let _ = tool("iptables", &[&["-w", "-t", table], args].concat(), "", None);
             }
         }
@@ -225,6 +227,11 @@ impl Nets {
         let _ = link.delete(&b);
         let [w, x, y, z] = net.gateway.octets();
         at(link.bridge(&b, [2, 0xbd, w, x, y, z]), "creating the network's bridge")?;
+        // Linux gives every bridge an IPv6 address by itself. Published ports listen there too, and our rules are only for IPv4.
+        let six = format!("/proc/sys/net/ipv6/conf/{b}/disable_ipv6");
+        if net.internal && Path::new(&six).exists() {
+            at(std::fs::write(six, "1"), "closing the internal network")?;
+        }
         at(link.address(netlink::index(&b)?, net.gateway, net.prefix), "giving the bridge its address")?;
         up.insert(net.id.clone());
         drop(up);
@@ -232,16 +239,19 @@ impl Nets {
     }
 
     /// Writes all firewall rules at once: containers of one network see each other and the outside, networks do not see each other.
+    /// From an internal network nothing gets out, and also not to this computer, where the published ports of all others are.
     fn rules(&self) -> Res<()> {
         let up = self.up.lock().unwrap(); // held until the end, so that two changes do not mix
         let nets: Vec<Net> = self.list.lock().unwrap().iter().filter(|n| up.contains(&n.id)).cloned().collect();
-        let mut t = format!("*filter\n:{CHAIN} - [0:0]\n");
+        let mut t = format!("*filter\n:{CHAIN} - [0:0]\n:{TO_US} - [0:0]\n");
         for b in nets.iter().map(Net::bridge) {
             t += &format!("-A {CHAIN} -i {b} -o {b} -j ACCEPT\n");
         }
         t += &format!("-A {CHAIN} -i cr8-+ -o cr8-+ -j DROP\n");
         for b in nets.iter().filter(|n| n.internal).map(Net::bridge) {
             t += &format!("-A {CHAIN} -i {b} -j DROP\n-A {CHAIN} -o {b} -j DROP\n");
+            // Answers may pass: the container's own published ports are called from here.
+            t += &format!("-A {TO_US} -i {b} -m conntrack ! --ctstate RELATED,ESTABLISHED -j DROP\n");
         }
         t += &format!("-A {CHAIN} -i cr8-+ -j ACCEPT\n-A {CHAIN} -o cr8-+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n-A {CHAIN} -o cr8-+ -j DROP\nCOMMIT\n");
         t += &format!("*nat\n:{CHAIN} - [0:0]\n");
@@ -250,14 +260,15 @@ impl Nets {
         }
         t += "COMMIT\n";
         tool("iptables-restore", &["-w", "--noflush"], &t, None)?;
-        let hook = |table, hook| match tool("iptables", &["-w", "-t", table, "-C", hook, "-j", CHAIN], "", None) {
+        let hook = |table, hook, chain| match tool("iptables", &["-w", "-t", table, "-C", hook, "-j", chain], "", None) {
             Ok(()) => Ok(()),
-            Err(_) => tool("iptables", &["-w", "-t", table, "-I", hook, "-j", CHAIN], "", None),
+            Err(_) => tool("iptables", &["-w", "-t", table, "-I", hook, "-j", chain], "", None),
         };
-        hook("filter", "FORWARD")?;
-        hook("nat", "POSTROUTING")?;
+        hook("filter", "FORWARD", CHAIN)?;
+        hook("filter", "INPUT", TO_US)?;
+        hook("nat", "POSTROUTING", CHAIN)?;
         if !self.real.load(Relaxed) {
-            match self.real_visitors().and_then(|()| hook("mangle", "PREROUTING")) {
+            match self.real_visitors().and_then(|()| hook("mangle", "PREROUTING", CHAIN)) {
                 Ok(()) => self.real.store(true, Relaxed),
                 Err(e) => eprintln!("containers see the gateway's address instead of their visitors': {e}"),
             }
@@ -389,6 +400,15 @@ fn resolvers() -> (Vec<IpAddr>, String) {
         servers.push([1, 1, 1, 1].into());
     }
     (servers, words("search").pop().or_else(|| words("domain").pop()).unwrap_or_default())
+}
+
+/// Who may be asked about names that are not containers. We ask in place of the container, so one without a way out must not
+/// get answers from outside: what it asks for could carry its data there. It only gets servers in its own networks.
+fn servers(nets: &[Net], own: Vec<IpAddr>, ours: impl FnOnce() -> Vec<IpAddr>) -> Vec<IpAddr> {
+    if nets.iter().any(|n| !n.internal) {
+        return if own.is_empty() { ours() } else { own };
+    }
+    own.into_iter().filter(|s| matches!(s, IpAddr::V4(ip) if nets.iter().any(|n| n.contains(*ip) && n.gateway != *ip))).collect()
 }
 
 impl Native {
@@ -523,9 +543,10 @@ impl Native {
         if let Some(found) = self.addresses(c, &name) {
             return Some(answer(&question[..end], if kind == 1 { &found } else { &[] }));
         }
-        let own = strings(&c.meta().host["Dns"]);
-        let servers = if own.is_empty() { resolvers().0 } else { own.iter().filter_map(|s| s.parse().ok()).collect() };
-        for s in servers {
+        let m = c.meta();
+        let own = strings(&m.host["Dns"]).iter().filter_map(|s| s.parse().ok()).collect();
+        let nets: Vec<Net> = m.nets.keys().filter_map(|n| self.nets.find(n).ok()).collect();
+        for s in servers(&nets, own, || resolvers().0) {
             if let Ok(Some(a)) = tokio::time::timeout(Duration::from_secs(4), ask_both(SocketAddr::new(s, 53), &question, stream)).await {
                 // More than fits into a packet for sure: "ask again over TCP".
                 if !stream && a.len() > 512 && a.len() > room(&question, end) {
@@ -1019,6 +1040,19 @@ mod tests {
         for cut in 0..a.len() {
             addresses_in(&a[..cut]); // must not panic
         }
+    }
+
+    #[test]
+    fn internal_networks_ask_nobody_outside() {
+        let net = |n: u8, internal| Net { id: String::new(), name: String::new(), first: [10, 210, n, 0].into(), prefix: 24, gateway: [10, 210, n, 1].into(), internal, labels: json!({}), options: json!({}), created: 0 };
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let ask = |nets: &[Net], own: &[&str]| servers(nets, own.iter().map(|s| ip(s)).collect(), || vec![ip("192.168.1.1")]);
+        assert_eq!(ask(&[net(1, false)], &[]), [ip("192.168.1.1")]);
+        assert_eq!(ask(&[net(1, false)], &["1.1.1.1"]), [ip("1.1.1.1")]);
+        assert_eq!(ask(&[net(1, true), net(2, false)], &[]), [ip("192.168.1.1")], "the other network leads out");
+        assert!(ask(&[net(1, true)], &[]).is_empty() && ask(&[], &[]).is_empty());
+        let own = ["1.1.1.1", "::1", "127.0.0.1", "10.210.2.5", "10.210.1.1", "10.210.1.5"];
+        assert_eq!(ask(&[net(1, true)], &own), [ip("10.210.1.5")], "only a server in its network, and not this computer");
     }
 
     #[test]
