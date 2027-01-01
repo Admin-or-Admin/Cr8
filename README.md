@@ -261,6 +261,7 @@ lists does not count. While that happens:
 With `--page 3000`, open `http://localhost:3000` in any browser, as always. The page reloads itself when the new version answers. A page that was
 open before needs one reload by hand first. This is only so on your computer and while hot reload is on; other visitors get the page unchanged.
 `--page 8000:3000` shows it at a second address instead, and leaves port 3000 alone.
+What the page asks the project's other services then goes through that address too, so logging in works even if they only accept requests from port 3000.
 
 `develop.watch` in compose files works too, with `sync`, `sync+restart`, `sync+exec`, `restart` and `rebuild`. With `sync`, changed files are copied
 into the running container without any build. Changes to the compose file and `.env` are applied as well. `cr8 compose stop` and `down` also end hot reload.
