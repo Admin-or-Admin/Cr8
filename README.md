@@ -327,6 +327,9 @@ your clone. The window shows them under "Show how Cr8 builds it", where one clic
 - **Check:** says when a network has the same addresses as your Wi-Fi or VPN, when other computers can connect to a database, when a
   container cannot start because its network was deleted, and when containers cannot find each other by name.
 
+A network made with `--internal` (in compose files `internal: true`) is closed: its containers reach each other, but not the internet, your computer, or the
+published ports of other containers, and they only find the names of containers. Ports that they publish themselves still work.
+
 There you can also **test a connection** from a container to another one, to the internet or to this computer. If it fails, Cr8 says why: no network in common,
 nothing listens on that port and on which it does, the program only listens on 127.0.0.1, or names do not work. It uses `bash`, `curl` or `nc` in the
 container; without any of them it says what the settings tell.

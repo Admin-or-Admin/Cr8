@@ -62,6 +62,17 @@ networks() {
   same "reached by name in its network" "$(run --network one $image ping -c 1 -W 2 other >/dev/null; echo $?)" 0
   run --network two $image ping -c 1 -W 1 "$($cr8 inspect -f '{{.NetworkSettings.Networks.one.IPAddress}}' other)" >/dev/null; same "and not from another one" $? 1
   $cr8 rm -f other >/dev/null; $cr8 network rm one two >/dev/null
+  # An internal network: its containers see each other, and nothing else.
+  $cr8 network create --internal shut >/dev/null; $cr8 run -d --name open -p 7190:80 "${serve[@]}" >/dev/null; $cr8 run -d --name closed --network shut -p 7191:80 "${serve[@]}" >/dev/null
+  local link; link=cr8-$($cr8 network inspect -f '{{.Id}}' shut | cut -c1-11); local us; us=$($cr8 network inspect -f '{{range .IPAM.Config}}{{.Gateway}}{{end}}' shut)
+  same "a published port" "$(curl -s --retry 9 --retry-connrefused -m 5 http://127.0.0.1:7190)" page
+  same "a published port of an internal network" "$(curl -s --retry 9 --retry-connrefused -m 5 http://127.0.0.1:7191)" page
+  same "reached by name in an internal network" "$(run --network shut $image wget -T 3 -qO- http://closed)" page
+  has "the gateway is known" "$us" '^[0-9.]+$'
+  same "but not the published ports of others" "$(run --network shut $image wget -T 2 -qO- "http://$us:7190" 2>/dev/null)" ""
+  same "also not over IPv6" "$(ip -o link show dev "$link" | wc -l)$(ip -6 addr show dev "$link")" 1
+  has "and no names from outside" "$(run --network shut $image nslookup example.com 2>&1)" SERVFAIL
+  $cr8 rm -f open closed >/dev/null; $cr8 network rm shut >/dev/null
 }
 
 devices() {
